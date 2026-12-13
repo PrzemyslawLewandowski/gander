@@ -190,6 +190,7 @@ pub enum NetEvent {
     PeerStoppedShare,
     KeyframeRequested,
     IncomingVideoFrame(VideoFrame),
+    UnauthorizedAttempt(EndpointId),
     StatusNotice(String),
 }
 
@@ -399,6 +400,7 @@ impl P2pNode {
 struct ActiveSession {
     conn: Connection,
     is_initiator: bool,
+    started_at: Instant,
     ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -441,9 +443,7 @@ async fn run_node_supervisor(
                             if expected != Some(remote) {
                                 warn!("rejecting unauthorized peer connection from {remote}");
                                 conn.close(VarInt::from_u32(1), b"unauthorized");
-                                let _ = event_tx.send(NetEvent::StatusNotice(format!(
-                                    "Rejected unauthorized connection from {remote}"
-                                )));
+                                let _ = event_tx.send(NetEvent::UnauthorizedAttempt(remote));
                                 return;
                             }
                             let _ = conn_tx.send((conn, false));
@@ -484,19 +484,24 @@ async fn run_node_supervisor(
         let conn_tx = conn_in_tx.clone();
         tokio::spawn(async move {
             let mut backoff = Duration::from_millis(500);
+            let mut last_attempt = Instant::now() - Duration::from_secs(60);
             loop {
                 // Wait until a peer is configured AND we are not currently connected.
                 let peer_id = loop {
                     if *connected_rx.borrow() {
+                        let connected_at = Instant::now();
                         tokio::select! {
                             res = connected_rx.changed() => {
                                 if res.is_err() { return; }
                             }
                             res = peer_rx.changed() => {
                                 if res.is_err() { return; }
+                                backoff = Duration::from_millis(500);
                             }
                         }
-                        backoff = Duration::from_millis(500);
+                        if connected_at.elapsed() >= Duration::from_secs(2) {
+                            backoff = Duration::from_millis(500);
+                        }
                         continue;
                     }
                     if let Some(pid) = *peer_rx.borrow() {
@@ -506,6 +511,20 @@ async fn run_node_supervisor(
                         return;
                     }
                 };
+
+                // Enforce backoff if the previous dial/session ended in < 2s (e.g. rejected by unpaired peer).
+                if last_attempt.elapsed() < Duration::from_secs(2) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = peer_rx.changed() => { backoff = Duration::from_millis(500); }
+                        _ = connected_rx.changed(), if *connected_rx.borrow() => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                    if *connected_rx.borrow() {
+                        continue;
+                    }
+                }
+                last_attempt = Instant::now();
 
                 let target: EndpointAddr = {
                     let guard = hint.lock().await;
@@ -526,7 +545,6 @@ async fn run_node_supervisor(
                 match dial_res {
                     Some(Ok(Ok(conn))) => {
                         info!("connected outbound to peer {}", conn.remote_id());
-                        backoff = Duration::from_millis(500);
                         let _ = conn_tx.send((conn, true));
                         // Give supervisor a moment to flip connected_watch before looping.
                         tokio::select! {
@@ -542,7 +560,7 @@ async fn run_node_supervisor(
                             _ = peer_rx.changed() => { backoff = Duration::from_millis(500); }
                             _ = connected_rx.changed() => {}
                         }
-                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        backoff = (backoff * 2).min(Duration::from_secs(10));
                     }
                     Some(Err(_elapsed)) => {
                         debug!("dial to {peer_id} timed out");
@@ -552,7 +570,7 @@ async fn run_node_supervisor(
                             _ = peer_rx.changed() => { backoff = Duration::from_millis(500); }
                             _ = connected_rx.changed() => {}
                         }
-                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        backoff = (backoff * 2).min(Duration::from_secs(10));
                     }
                     None => {
                         backoff = Duration::from_millis(500);
@@ -666,6 +684,7 @@ async fn run_node_supervisor(
                     ActiveSession {
                         conn,
                         is_initiator,
+                        started_at: Instant::now(),
                         ctrl_tx,
                         task,
                     },
@@ -673,13 +692,18 @@ async fn run_node_supervisor(
             }
 
             Some(ended_id) = session_done_rx.recv() => {
-                if active.as_ref().is_some_and(|(id, _)| *id == ended_id) {
+                if let Some((id, sess)) = active.as_ref()
+                    && *id == ended_id
+                {
+                    let lived = sess.started_at.elapsed();
                     active = None;
                     *shared_video_tx.lock().await = None;
                     stats.set_max_datagram_size(None);
                     let _ = connected_watch_tx.send(false);
                     let _ = event_tx.send(NetEvent::ConnStateChanged(ConnState::Offline));
-                    dial_wake.notify_one();
+                    if lived >= Duration::from_secs(2) {
+                        dial_wake.notify_one();
+                    }
                 }
             }
         }

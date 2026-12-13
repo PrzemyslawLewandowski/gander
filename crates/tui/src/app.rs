@@ -32,12 +32,22 @@ pub enum NoticeLevel {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeTag {
+    General,
+    UnauthorizedPeer,
+}
+
 #[derive(Debug, Clone)]
 pub enum TimelineItem {
     /// Index into `ChatStore::messages()`.
     Chat(usize),
     /// Transient in-session notice (not written to `history.jsonl`).
-    Notice { level: NoticeLevel, text: String },
+    Notice {
+        level: NoticeLevel,
+        tag: NoticeTag,
+        text: String,
+    },
 }
 
 pub struct App {
@@ -50,6 +60,8 @@ pub struct App {
     pub conn_state: ConnState,
     pub codecs: NegotiatedCodecs,
     pub timeline: Vec<TimelineItem>,
+    pub pending_unauthorized_peer: Option<EndpointId>,
+    pub rejected_peers: Vec<EndpointId>,
     pub input: String,
     pub cursor: usize,
     pub scroll_from_bottom: usize,
@@ -82,10 +94,51 @@ impl App {
     }
 
     fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
+        self.push_tagged_notice(level, NoticeTag::General, text);
+    }
+
+    fn push_tagged_notice(
+        &mut self,
+        level: NoticeLevel,
+        tag: NoticeTag,
+        text: impl Into<String>,
+    ) {
         self.timeline.push(TimelineItem::Notice {
             level,
+            tag,
             text: text.into(),
         });
+    }
+
+    fn clear_unauthorized_notice(&mut self) {
+        self.pending_unauthorized_peer = None;
+        self.timeline.retain(|item| {
+            !matches!(
+                item,
+                TimelineItem::Notice {
+                    tag: NoticeTag::UnauthorizedPeer,
+                    ..
+                }
+            )
+        });
+    }
+
+    fn pair_peer(&mut self, peer_id: EndpointId) {
+        if let Err(e) = self.config.set_peer_id(&self.paths, peer_id) {
+            self.push_notice(
+                NoticeLevel::Error,
+                format!("Failed to save config.toml: {e}"),
+            );
+            return;
+        }
+        self.rejected_peers.retain(|id| *id != peer_id);
+        self.clear_unauthorized_notice();
+        self.p2p.set_peer(Some(peer_id));
+        self.push_notice(
+            NoticeLevel::Info,
+            format!("Saved peer {peer_id} and connecting..."),
+        );
+        self.set_toast("Peer updated");
     }
 
     fn flush_outbox(&mut self) {
@@ -259,6 +312,9 @@ impl App {
                 ParsedCommand::Id => {
                     let id = self.p2p.local_id().to_string();
                     self.push_notice(NoticeLevel::Info, format!("Local EndpointId: {id}"));
+                    if copy_to_clipboard(&id).await.is_ok() {
+                        self.set_toast("Copied EndpointId to clipboard");
+                    }
                     self.scroll_from_bottom = 0;
                 }
                 ParsedCommand::AddPeer(arg) => {
@@ -267,27 +323,62 @@ impl App {
                         return;
                     }
                     match EndpointId::from_str(arg) {
-                        Ok(peer_id) => {
-                            if let Err(e) = self.config.set_peer_id(&self.paths, peer_id) {
-                                self.push_notice(
-                                    NoticeLevel::Error,
-                                    format!("Failed to save config.toml: {e}"),
-                                );
-                            } else {
-                                self.p2p.set_peer(Some(peer_id));
-                                self.push_notice(
-                                    NoticeLevel::Info,
-                                    format!("Saved peer {peer_id} and reconnecting..."),
-                                );
-                                self.set_toast("Peer updated");
-                            }
-                        }
+                        Ok(peer_id) => self.pair_peer(peer_id),
                         Err(e) => {
                             self.push_notice(
                                 NoticeLevel::Error,
                                 format!("Invalid EndpointId '{arg}': {e}"),
                             );
                         }
+                    }
+                    self.scroll_from_bottom = 0;
+                }
+                ParsedCommand::AcceptPeer(arg) => {
+                    if !arg.is_empty() {
+                        match EndpointId::from_str(arg) {
+                            Ok(peer_id) => self.pair_peer(peer_id),
+                            Err(e) => {
+                                self.push_notice(
+                                    NoticeLevel::Error,
+                                    format!("Invalid EndpointId '{arg}': {e}"),
+                                );
+                            }
+                        }
+                    } else if let Some(peer_id) = self.pending_unauthorized_peer {
+                        self.pair_peer(peer_id);
+                    } else {
+                        self.set_toast("No pending unauthorized peer");
+                    }
+                    self.scroll_from_bottom = 0;
+                }
+                ParsedCommand::RejectPeer => {
+                    if let Some(peer_id) = self.pending_unauthorized_peer.take() {
+                        if !self.rejected_peers.contains(&peer_id) {
+                            self.rejected_peers.push(peer_id);
+                        }
+                        self.clear_unauthorized_notice();
+                        self.set_toast("Rejected & muted peer for this session");
+                    } else {
+                        self.set_toast("No pending unauthorized peer");
+                    }
+                }
+                ParsedCommand::RejectedPeers => {
+                    if self.rejected_peers.is_empty() {
+                        self.push_notice(
+                            NoticeLevel::Info,
+                            "No rejected peers in this session.",
+                        );
+                    } else {
+                        let list = self
+                            .rejected_peers
+                            .iter()
+                            .map(|id| format!("  {id}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.push_notice(
+                            NoticeLevel::Info,
+                            format!("Rejected peers (this session):\n{list}"),
+                        );
                     }
                     self.scroll_from_bottom = 0;
                 }
@@ -326,7 +417,7 @@ impl App {
                 ParsedCommand::Help => {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "Commands: /share, /stop, /id, /add-peer <id>, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
+                        "Commands: /share, /stop, /id, /add-peer <id>, /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
                     );
                     self.scroll_from_bottom = 0;
                 }
@@ -422,9 +513,14 @@ impl App {
         {
             Ok(()) => {
                 let _ = self.p2p.send_start_share(tx_codec, fps, 0, 0);
+                let hint = if cfg!(target_os = "linux") {
+                    " (check Wayland screen picker if prompted)"
+                } else {
+                    ""
+                };
                 self.push_notice(
                     NoticeLevel::Info,
-                    format!("Started screen sharing ({tx_codec} @ {fps} fps)."),
+                    format!("Started screen sharing ({tx_codec} @ {fps} fps){hint}."),
                 );
             }
             Err(e) => {
@@ -471,6 +567,7 @@ impl App {
             }
             NetEvent::SessionReady(codecs) => {
                 self.codecs = codecs;
+                self.clear_unauthorized_notice();
                 self.flush_outbox();
             }
             NetEvent::IncomingChat { id, ts, body } => {
@@ -542,6 +639,22 @@ impl App {
                     .send_frame_to_viewer(frame.pts_ns, frame.flags, frame.data)
                     .await;
             }
+            NetEvent::UnauthorizedAttempt(remote) => {
+                if self.rejected_peers.contains(&remote)
+                    || self.pending_unauthorized_peer == Some(remote)
+                {
+                    return;
+                }
+                self.clear_unauthorized_notice();
+                self.pending_unauthorized_peer = Some(remote);
+                self.push_tagged_notice(
+                    NoticeLevel::Warning,
+                    NoticeTag::UnauthorizedPeer,
+                    format!(
+                        "Unauthorized connection from {remote}. Run /accept-peer to pair or /reject-peer to ignore."
+                    ),
+                );
+            }
             NetEvent::StatusNotice(msg) => {
                 self.push_notice(NoticeLevel::Warning, msg);
             }
@@ -606,6 +719,7 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
     if let Some(warning) = missing_hw_warning(&local_caps) {
         timeline.push(TimelineItem::Notice {
             level: NoticeLevel::Warning,
+            tag: NoticeTag::General,
             text: warning,
         });
     }
@@ -613,6 +727,7 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
     if peer_id.is_none() {
         timeline.push(TimelineItem::Notice {
             level: NoticeLevel::Info,
+            tag: NoticeTag::General,
             text: format!(
                 "No peer configured yet. Your EndpointId: {}\nPair using `/add-peer <peer_id>` or `gander --add-peer <peer_id>`.",
                 p2p.local_id()
@@ -630,6 +745,8 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
         conn_state: ConnState::Offline,
         codecs: NegotiatedCodecs::default(),
         timeline,
+        pending_unauthorized_peer: None,
+        rejected_peers: Vec::new(),
         input: String::new(),
         cursor: 0,
         scroll_from_bottom: 0,
@@ -738,4 +855,119 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gander_core::SecretKey;
+    use gander_core::config::VideoConfig;
+    use tempfile::TempDir;
+
+    async fn test_app(tmp: &TempDir) -> App {
+        let paths = AppPaths::from_roots(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("run"),
+        );
+        paths.ensure_dirs().unwrap();
+        let secret_key = SecretKey::generate();
+        let config = AppConfig::load_or_init(&paths).unwrap();
+        let store = ChatStore::open(paths.history_jsonl_path()).unwrap();
+        let local_caps = Capabilities::default();
+        let (p2p, _rx) = P2pNode::spawn(P2pConfig {
+            secret_key,
+            peer_id: None,
+            local_caps: local_caps.clone(),
+            video_config: VideoConfig::default(),
+            use_n0_preset: false,
+            relay_mode: None,
+            enable_mdns: false,
+        })
+        .await
+        .unwrap();
+        let (worker, _wrx) = VideoWorkerManager::new(paths.clone());
+
+        App {
+            paths,
+            config,
+            store,
+            p2p,
+            worker,
+            local_caps,
+            conn_state: ConnState::Offline,
+            codecs: NegotiatedCodecs::default(),
+            timeline: Vec::new(),
+            pending_unauthorized_peer: None,
+            rejected_peers: Vec::new(),
+            input: String::new(),
+            cursor: 0,
+            scroll_from_bottom: 0,
+            terminal_focused: true,
+            cmd_selected: 0,
+            cmd_popup_dismissed: false,
+            toast: None,
+            should_quit: false,
+        }
+    }
+
+    fn unauthorized_notice_count(app: &App) -> usize {
+        app.timeline
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    TimelineItem::Notice {
+                        tag: NoticeTag::UnauthorizedPeer,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn unauthorized_warning_shows_once_and_clears_on_accept_or_reject() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let rogue_id = SecretKey::generate().public();
+        let friend_id = SecretKey::generate().public();
+
+        // Repeated unauthorized attempts from the same peer produce only ONE warning.
+        app.handle_net_event(NetEvent::UnauthorizedAttempt(rogue_id))
+            .await;
+        app.handle_net_event(NetEvent::UnauthorizedAttempt(rogue_id))
+            .await;
+        assert_eq!(unauthorized_notice_count(&app), 1);
+        assert_eq!(app.pending_unauthorized_peer, Some(rogue_id));
+
+        // `/reject-peer` clears warning, mutes peer, and `/rejected-peers` lists it.
+        app.execute_input("/reject-peer").await;
+        assert_eq!(unauthorized_notice_count(&app), 0);
+        assert_eq!(app.pending_unauthorized_peer, None);
+        assert_eq!(app.rejected_peers, vec![rogue_id]);
+
+        // Further attempts from the rejected peer stay muted.
+        app.handle_net_event(NetEvent::UnauthorizedAttempt(rogue_id))
+            .await;
+        assert_eq!(unauthorized_notice_count(&app), 0);
+
+        app.execute_input("/rejected-peers").await;
+        assert!(app.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice { text, .. } if text.contains(&rogue_id.to_string())
+        )));
+
+        // New peer attempt shows warning once, and `/accept-peer` pairs it & clears the warning.
+        app.handle_net_event(NetEvent::UnauthorizedAttempt(friend_id))
+            .await;
+        assert_eq!(unauthorized_notice_count(&app), 1);
+
+        app.execute_input("/accept-peer").await;
+        assert_eq!(unauthorized_notice_count(&app), 0);
+        assert_eq!(app.pending_unauthorized_peer, None);
+        assert_eq!(app.config.peer_id().unwrap(), Some(friend_id));
+
+        app.p2p.shutdown().await;
+    }
 }

@@ -146,6 +146,12 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
                             "keyframe": frame.is_keyframe(),
                         }));
                     }
+                    NetEvent::UnauthorizedAttempt(remote) => {
+                        emit(json!({
+                            "event": "status_notice",
+                            "message": format!("Rejected unauthorized connection from {remote}"),
+                        }));
+                    }
                     NetEvent::StatusNotice(message) => {
                         emit(json!({
                             "event": "status_notice",

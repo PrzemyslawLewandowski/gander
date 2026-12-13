@@ -97,9 +97,15 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(app.timeline.len());
+    // Only materialize & wrap a bounded tail window of timeline items so CPU & memory stay O(1)
+    // regardless of how long the chat history grows.
+    let viewport_h = area.height as usize;
+    let window_items = (viewport_h * 4 + app.scroll_from_bottom).max(120);
+    let start_idx = app.timeline.len().saturating_sub(window_items);
 
-    for item in &app.timeline {
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(app.timeline.len() - start_idx);
+
+    for item in &app.timeline[start_idx..] {
         match item {
             TimelineItem::Chat(msg_idx) => {
                 if let Some(msg) = app.store.messages().get(*msg_idx) {
@@ -144,7 +150,7 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
                     }
                 }
             }
-            TimelineItem::Notice { level, text } => {
+            TimelineItem::Notice { level, text, .. } => {
                 let (prefix, style) = match level {
                     NoticeLevel::Info => ("· ", Style::default().fg(Color::DarkGray)),
                     NoticeLevel::Warning => (
@@ -175,7 +181,6 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
         })
         .sum();
 
-    let viewport_h = area.height as usize;
     let max_scroll = total_visual_lines.saturating_sub(viewport_h);
     let scroll_y = max_scroll.saturating_sub(app.scroll_from_bottom) as u16;
 

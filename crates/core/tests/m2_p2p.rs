@@ -232,9 +232,9 @@ async fn unauthorized_peer_is_rejected_immediately() {
 
     let conn = rogue_ep.connect(node_a.local_addr(), ALPN).await.unwrap();
 
-    // Peer A must close the connection immediately and emit a rejection notice (never SessionReady).
-    let notice = recv_until(&mut rx_a, 10, |ev| match ev {
-        NetEvent::StatusNotice(msg) if msg.contains("Rejected unauthorized") => Some(msg),
+    // Peer A must close the connection immediately and emit UnauthorizedAttempt (never SessionReady).
+    let rejected_id = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::UnauthorizedAttempt(id) => Some(id),
         NetEvent::SessionReady(_) => panic!("unauthorized peer must never reach SessionReady"),
         NetEvent::ConnStateChanged(ConnState::DirectP2p) => {
             panic!("unauthorized peer must never mark connection active")
@@ -242,7 +242,7 @@ async fn unauthorized_peer_is_rejected_immediately() {
         _ => None,
     })
     .await;
-    assert!(notice.contains(&rogue_ep.id().to_string()));
+    assert_eq!(rejected_id, rogue_ep.id());
 
     // Verify the rogue client observes connection closure.
     let close_err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
@@ -251,5 +251,60 @@ async fn unauthorized_peer_is_rejected_immediately() {
     assert!(!close_err.to_string().is_empty());
 
     rogue_ep.close().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn unpaired_dial_backoff_does_not_spin() {
+    let key_a = SecretKey::generate();
+    let key_b = SecretKey::generate();
+    let id_a = key_a.public();
+
+    // Peer A has no peer configured yet (`None`), while Peer B keeps trying to dial Peer A.
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peer_id: None,
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+    })
+    .await
+    .unwrap();
+
+    let (node_b, _rx_b) = P2pNode::spawn(P2pConfig {
+        secret_key: key_b,
+        peer_id: Some(id_a),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+    })
+    .await
+    .unwrap();
+
+    node_b.connect_addr(node_a.local_addr());
+
+    // Collect UnauthorizedAttempt events over 1.6s: with 500ms -> 1s -> 2s backoff,
+    // Peer B must not spin (should see 1..=3 attempts, never dozens).
+    let mut attempts = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), rx_a.recv()).await {
+            Ok(Some(NetEvent::UnauthorizedAttempt(_))) => attempts += 1,
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+
+    assert!(
+        (1..=3).contains(&attempts),
+        "expected 1..=3 throttled attempts in 1.6s, got {attempts}"
+    );
+
+    node_b.shutdown().await;
     node_a.shutdown().await;
 }

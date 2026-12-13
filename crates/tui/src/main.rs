@@ -125,18 +125,21 @@ mod tests {
     fn slash_command_matching_and_parsing() {
         // Bare `/` returns all commands.
         let all = matching_commands("/");
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 11);
 
         // Prefix match prioritized before substring match.
         let s_matches: Vec<&str> = matching_commands("/s").into_iter().map(|c| c.name).collect();
-        assert_eq!(s_matches, vec!["/share", "/stop", "/stats"]);
+        assert_eq!(s_matches, vec!["/share", "/stop", "/stats", "/rejected-peers"]);
 
-        // Substring match works too (e.g. `/peer` matches `/add-peer`).
+        // Substring match works too (e.g. `/peer` matches all peer commands).
         let peer_matches: Vec<&str> = matching_commands("/peer")
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(peer_matches, vec!["/add-peer"]);
+        assert_eq!(
+            peer_matches,
+            vec!["/add-peer", "/accept-peer", "/reject-peer", "/rejected-peers"]
+        );
 
         // Once arguments start (whitespace present), popup closes.
         assert!(matching_commands("/add-peer abc").is_empty());
@@ -150,6 +153,9 @@ mod tests {
             parse_command("/add-peer  xyz123 "),
             Some(ParsedCommand::AddPeer("xyz123"))
         );
+        assert_eq!(parse_command("/accept-peer"), Some(ParsedCommand::AcceptPeer("")));
+        assert_eq!(parse_command("/reject-peer"), Some(ParsedCommand::RejectPeer));
+        assert_eq!(parse_command("/rejected-peers"), Some(ParsedCommand::RejectedPeers));
         assert_eq!(parse_command("/copy"), Some(ParsedCommand::Copy));
         assert_eq!(parse_command("/stats"), Some(ParsedCommand::Stats));
         assert_eq!(parse_command("/quit"), Some(ParsedCommand::Quit));
