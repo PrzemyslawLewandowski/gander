@@ -30,14 +30,20 @@ impl AppPaths {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local").join("share"));
 
+        let config_dir = config_base.join("gander");
+        let data_dir = data_base.join("gander");
+
+        // On Linux, $XDG_RUNTIME_DIR is a user-owned 0o700 tmpfs directory.
+        // On macOS (or headless environments without XDG_RUNTIME_DIR), place sockets inside
+        // ~/.config/gander/run (0o700) rather than shared /tmp to prevent local socket squatting.
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map(|dir| PathBuf::from(dir).join("gander"))
+            .unwrap_or_else(|| config_dir.join("run"));
 
         Ok(Self {
-            config_dir: config_base.join("gander"),
-            data_dir: data_base.join("gander"),
+            config_dir,
+            data_dir,
             runtime_dir,
         })
     }
@@ -75,10 +81,11 @@ impl AppPaths {
         self.runtime_dir.join(format!("gander-{pid}-{seq}.sock"))
     }
 
-    /// Ensure config and data directories exist with private permissions (`0o700` on Unix).
+    /// Ensure config, data, and runtime socket directories exist with private permissions (`0o700`).
     pub fn ensure_dirs(&self) -> Result<()> {
         ensure_private_dir(&self.config_dir)?;
         ensure_private_dir(&self.data_dir)?;
+        ensure_private_dir(&self.runtime_dir)?;
         Ok(())
     }
 }
