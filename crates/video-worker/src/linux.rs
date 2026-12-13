@@ -1,22 +1,56 @@
 use crate::common::{
-    WorkerArgs, WorkerMode, attach_appsink, get_appsrc, parser_element, run_ipc_pipeline_loop,
+    PipelineRunOpts, PipelineStopReason, WorkerArgs, WorkerMode, attach_appsink,
+    attach_appsink_counted, get_appsrc, parser_element, run_ipc_pipeline_loop, run_pipeline_on_ipc,
     sw_decoder_element, sw_encoder_element,
 };
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use gander_core::codec::Codec;
+use gander_core::ipc::{IpcMessage, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::{AppPaths, write_private_file};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::os::fd::AsRawFd;
+use std::time::Duration;
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
+
+/// Hold `pipewiresrc` briefly in `State::Paused` before `State::Playing` so Sway/wlroots finishes
+/// the initial `ext-image-copy-capture-v1` frame while the stream is paused. Works around an
+/// upstream `xdg-desktop-portal-wlr` 0.8.4 bug where `STREAMING -> PAUSED` clears `pw_buffer`
+/// without destroying the in-flight `ext_frame`, crashing the portal if `PAUSED -> STREAMING`
+/// arrives before the first vblank completes.
+const PIPEWIRE_PAUSED_SETTLE: Duration = Duration::from_millis(120);
+const PIPEWIRE_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(300);
+const MAX_PIPEWIRE_STARTUP_RETRIES: usize = 2;
 
 pub async fn run_linux(args: WorkerArgs) -> Result<()> {
     gst::init()?;
     match args.mode {
         WorkerMode::Tx => run_tx(args).await,
         WorkerMode::Rx => run_rx(args).await,
+    }
+}
+
+pub(crate) fn is_transient_pipewire_startup_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("pipewiresrc") && lower.contains("target not found")
+}
+
+async fn sleep_or_stop(reader: &mut OwnedReadHalf, delay: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return false,
+            ipc_res = read_ipc_msg(reader) => {
+                match ipc_res {
+                    Ok(Some(IpcMessage::Stop)) | Ok(None) | Err(_) => return true,
+                    Ok(Some(_)) => {}
+                }
+            }
+        }
     }
 }
 
@@ -34,91 +68,210 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
              appsink name=sink sync=false drop=true max-buffers=8",
             args.fps
         );
-        return launch_tx_pipeline(&args, &pipeline_str).await;
+        let pipeline = build_tx_pipeline(&args, &pipeline_str)?;
+        let (tx, rx) = mpsc::channel(32);
+        let appsink = attach_appsink(&pipeline, tx)?;
+        return run_ipc_pipeline_loop(&args.socket, pipeline, Some(appsink), None, rx, None).await;
     }
 
     let paths = AppPaths::resolve()?;
     let token_path = paths.wayland_token_path();
-    let saved_token = std::fs::read_to_string(&token_path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let mut ipc_pair: Option<(OwnedReadHalf, OwnedWriteHalf)> = None;
 
-    let proxy = Screencast::new()
-        .await
-        .context("failed to connect to xdg-desktop-portal Screencast")?;
-    let session = proxy
-        .create_session()
-        .await
-        .context("failed to create Wayland screencast session")?;
+    for attempt in 0..=MAX_PIPEWIRE_STARTUP_RETRIES {
+        let saved_token = std::fs::read_to_string(&token_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-    proxy
-        .select_sources(
-            &session,
-            CursorMode::Embedded,
-            SourceType::Monitor | SourceType::Window,
-            false,
-            saved_token.as_deref(),
-            PersistMode::ExplicitlyRevoked,
+        let portal_res: Result<_> = async {
+            let proxy = Screencast::new()
+                .await
+                .context("failed to connect to xdg-desktop-portal Screencast")?;
+            let session = proxy
+                .create_session()
+                .await
+                .context("failed to create Wayland screencast session")?;
+
+            proxy
+                .select_sources(
+                    &session,
+                    CursorMode::Embedded,
+                    SourceType::Monitor | SourceType::Window,
+                    false,
+                    saved_token.as_deref(),
+                    PersistMode::ExplicitlyRevoked,
+                )
+                .await
+                .context("Wayland portal select_sources failed")?;
+
+            let response = proxy
+                .start(&session, None)
+                .await
+                .context("Wayland portal start failed")?
+                .response()
+                .context("Wayland portal screencast cancelled or denied")?;
+
+            if let Some(new_token) = response.restore_token() {
+                let _ = write_private_file(&token_path, format!("{new_token}\n").as_bytes());
+            }
+
+            let stream = response
+                .streams()
+                .first()
+                .context("Wayland portal returned no video streams")?;
+            let node_id = stream.pipe_wire_node_id();
+            let pw_fd = proxy
+                .open_pipe_wire_remote(&session)
+                .await
+                .context("failed to open PipeWire remote fd")?;
+            Ok((proxy, session, node_id, pw_fd))
+        }
+        .await;
+
+        let (_proxy, session, node_id, pw_fd) = match portal_res {
+            Ok(v) => v,
+            Err(err) => {
+                if attempt > 0 && attempt < MAX_PIPEWIRE_STARTUP_RETRIES {
+                    tracing::warn!(
+                        "Wayland portal reconnect failed on retry attempt {}/{}: {err:#}; retrying...",
+                        attempt + 1,
+                        MAX_PIPEWIRE_STARTUP_RETRIES + 1
+                    );
+                    if let Some((reader, _)) = ipc_pair.as_mut()
+                        && sleep_or_stop(reader, PIPEWIRE_STARTUP_RETRY_DELAY).await
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if let Some((_, writer)) = ipc_pair.as_mut() {
+                    let _ = write_ipc_msg(writer, &IpcMessage::Error(format!("{err:#}"))).await;
+                }
+                return Err(err);
+            }
+        };
+
+        if ipc_pair.is_none() {
+            let stream = UnixStream::connect(&args.socket)
+                .await
+                .with_context(|| format!("failed to connect to UDS {}", args.socket.display()))?;
+            ipc_pair = Some(stream.into_split());
+        }
+        let (reader, writer) = ipc_pair.as_mut().expect("ipc_pair initialized above");
+
+        let parse = parser_element(args.choice.codec);
+        let pipeline_str = if args.choice.hw {
+            let enc = match args.choice.codec {
+                Codec::Av1 => "vaav1enc",
+                Codec::Hevc => "vah265enc",
+                Codec::H264 => "vah264enc",
+            };
+            format!(
+                "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
+                 video/x-raw,max-framerate={}/1 ! vapostproc ! {enc} name=enc ! \
+                 {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8",
+                pw_fd.as_raw_fd(),
+                args.fps
+            )
+        } else {
+            let enc = sw_encoder_element(args.bitrate_kbps, args.threads)?;
+            format!(
+                "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
+                 video/x-raw,max-framerate={}/1 ! videoscale ! \
+                 video/x-raw,height=[1,{}] ! videoconvert ! {enc} ! \
+                 {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
+                pw_fd.as_raw_fd(),
+                args.fps,
+                args.max_height
+            )
+        };
+
+        let pipeline = build_tx_pipeline(&args, &pipeline_str)?;
+        // PipeWire + xdg-desktop-portal-wlr stamps buffer PTS with raw CLOCK_MONOTONIC uptime;
+        // after our Paused settle, GstPipeline's base_time is also CLOCK_MONOTONIC, which would
+        // cause GstBaseSrc::do_sync to wait for `base_time + pts` (~system uptime). Since
+        // pipewiresrc is already paced live by PipeWire and appsink uses sync=false, disable
+        // pipeline clock synchronization on this capture pipeline.
+        pipeline.use_clock(None::<&gst::Clock>);
+        attach_corrupted_buffer_drop_probe(&pipeline);
+        let (tx, rx) = mpsc::channel(32);
+        let (appsink, frame_counter) = attach_appsink_counted(&pipeline, tx)?;
+
+        let reason = run_pipeline_on_ipc(
+            reader,
+            writer,
+            pipeline,
+            PipelineRunOpts {
+                appsink: Some(appsink),
+                appsrc: None,
+                out_rx: rx,
+                extra_stop_rx: None,
+                tx_frame_counter: Some(frame_counter),
+                paused_settle: Some(PIPEWIRE_PAUSED_SETTLE),
+            },
         )
-        .await
-        .context("Wayland portal select_sources failed")?;
+        .await?;
 
-    let response = proxy
-        .start(&session, None)
-        .await
-        .context("Wayland portal start failed")?
-        .response()
-        .context("Wayland portal screencast cancelled or denied")?;
+        drop(pw_fd);
+        let _ = session.close().await;
 
-    if let Some(new_token) = response.restore_token() {
-        let _ = write_private_file(&token_path, format!("{new_token}\n").as_bytes());
+        match reason {
+            PipelineStopReason::Error {
+                message,
+                tx_frames_sent: 0,
+            } if is_transient_pipewire_startup_error(&message)
+                && attempt < MAX_PIPEWIRE_STARTUP_RETRIES =>
+            {
+                tracing::warn!(
+                    "PipeWire/portal startup error before first frame (attempt {}/{}): {message}; retrying after {:?}...",
+                    attempt + 1,
+                    MAX_PIPEWIRE_STARTUP_RETRIES + 1,
+                    PIPEWIRE_STARTUP_RETRY_DELAY
+                );
+                if sleep_or_stop(reader, PIPEWIRE_STARTUP_RETRY_DELAY).await {
+                    break;
+                }
+            }
+            PipelineStopReason::Error { message, .. } => {
+                tracing::error!("{message}");
+                let _ = write_ipc_msg(writer, &IpcMessage::Error(message)).await;
+                break;
+            }
+            PipelineStopReason::Stopped
+            | PipelineStopReason::Eos
+            | PipelineStopReason::ViewerClosed => break,
+        }
     }
 
-    let stream = response
-        .streams()
-        .first()
-        .context("Wayland portal returned no video streams")?;
-    let node_id = stream.pipe_wire_node_id();
-    let pw_fd = proxy
-        .open_pipe_wire_remote(&session)
-        .await
-        .context("failed to open PipeWire remote fd")?;
-
-    let parse = parser_element(args.choice.codec);
-    let pipeline_str = if args.choice.hw {
-        let enc = match args.choice.codec {
-            Codec::Av1 => "vaav1enc",
-            Codec::Hevc => "vah265enc",
-            Codec::H264 => "vah264enc",
-        };
-        format!(
-            "pipewiresrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
-             video/x-raw,max-framerate={}/1 ! vapostproc ! {enc} name=enc ! \
-             {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8",
-            pw_fd.as_raw_fd(),
-            args.fps
-        )
-    } else {
-        let enc = sw_encoder_element(args.bitrate_kbps, args.threads)?;
-        format!(
-            "pipewiresrc fd={} path={node_id} do-timestamp=true keepalive-time=1000 ! \
-             video/x-raw,max-framerate={}/1 ! videoscale ! \
-             video/x-raw,height=[1,{}] ! videoconvert ! {enc} ! \
-             {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
-            pw_fd.as_raw_fd(),
-            args.fps,
-            args.max_height
-        )
-    };
-
-    let res = launch_tx_pipeline(&args, &pipeline_str).await;
-    drop(pw_fd);
-    let _ = session.close().await;
-    res
+    Ok(())
 }
 
-async fn launch_tx_pipeline(args: &WorkerArgs, pipeline_str: &str) -> Result<()> {
+/// Drop empty or `CORRUPTED` buffers emitted by `pipewiresrc` (e.g. the aborted initial frame
+/// returned by `xdg-desktop-portal-wlr` across `STREAMING -> PAUSED`) before they reach VA-API.
+fn attach_corrupted_buffer_drop_probe(pipeline: &gst::Pipeline) {
+    let Some(pwsrc) = pipeline.by_name("pwsrc") else {
+        return;
+    };
+    let Some(pad) = pwsrc.static_pad("src") else {
+        return;
+    };
+    pad.add_probe(gst::PadProbeType::BUFFER, |_pad, info| {
+        if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data
+            && (buf.flags().contains(gst::BufferFlags::CORRUPTED) || buf.size() == 0)
+        {
+            tracing::debug!(
+                "dropping corrupted/empty PipeWire startup buffer (size={}, flags={:?})",
+                buf.size(),
+                buf.flags()
+            );
+            return gst::PadProbeReturn::Drop;
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+fn build_tx_pipeline(args: &WorkerArgs, pipeline_str: &str) -> Result<gst::Pipeline> {
     tracing::info!("linux TX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(pipeline_str)?
         .downcast::<gst::Pipeline>()
@@ -142,9 +295,7 @@ async fn launch_tx_pipeline(args: &WorkerArgs, pipeline_str: &str) -> Result<()>
         parse_el.set_property("config-interval", -1i32);
     }
 
-    let (tx, rx) = mpsc::channel(32);
-    let appsink = attach_appsink(&pipeline, tx)?;
-    run_ipc_pipeline_loop(&args.socket, pipeline, Some(appsink), None, rx, None).await
+    Ok(pipeline)
 }
 
 async fn run_rx(args: WorkerArgs) -> Result<()> {
@@ -173,4 +324,72 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
     let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
     let (_tx, rx) = mpsc::channel(1);
     run_ipc_pipeline_loop(&args.socket, pipeline, None, Some(appsrc), rx, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_transient_pipewire_target_not_found_startup_error() {
+        let real_err = "GStreamer error: stream error: target not found \
+                        (../pipewire/src/gst/gstpipewiresrc.c(933): on_state_changed (): \
+                        /GstPipeline:pipeline0/GstPipeWireSrc:pipewiresrc0)";
+        assert!(is_transient_pipewire_startup_error(real_err));
+        assert!(!is_transient_pipewire_startup_error(
+            "GStreamer error: Output window was closed (gstwaylandsink.c)"
+        ));
+        assert!(!is_transient_pipewire_startup_error(
+            "GStreamer error: Internal data stream error (not-negotiated)"
+        ));
+    }
+
+    #[test]
+    fn corrupted_buffer_probe_drops_corrupted_and_empty_keeps_valid() {
+        use gstreamer_app::{AppSink, AppSrc};
+
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("appsrc name=pwsrc ! appsink name=sink sync=false")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        attach_corrupted_buffer_drop_probe(&pipeline);
+
+        let src = pipeline
+            .by_name("pwsrc")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        let sink = pipeline
+            .by_name("sink")
+            .unwrap()
+            .downcast::<AppSink>()
+            .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        // 1. Corrupted non-empty buffer -> dropped
+        let mut corrupted = gst::Buffer::from_slice(vec![1u8, 2, 3, 4]);
+        corrupted
+            .get_mut()
+            .unwrap()
+            .set_flags(gst::BufferFlags::CORRUPTED);
+        src.push_buffer(corrupted).unwrap();
+
+        // 2. Empty buffer -> dropped
+        src.push_buffer(gst::Buffer::new()).unwrap();
+
+        // 3. Valid buffer -> passes through
+        src.push_buffer(gst::Buffer::from_slice(vec![9u8, 8, 7]))
+            .unwrap();
+        src.end_of_stream().unwrap();
+
+        let sample = sink
+            .try_pull_sample(gst::ClockTime::from_seconds(1))
+            .expect("expected valid buffer to pass probe");
+        let map = sample.buffer().unwrap().map_readable().unwrap();
+        assert_eq!(map.as_slice(), &[9u8, 8, 7]);
+        assert!(sink.try_pull_sample(gst::ClockTime::from_mseconds(50)).is_none());
+
+        let _ = pipeline.set_state(gst::State::Null);
+    }
 }
