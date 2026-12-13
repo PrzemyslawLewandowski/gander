@@ -84,6 +84,7 @@ pub fn attach_appsink(pipeline: &gst::Pipeline, tx: mpsc::Sender<IpcMessage>) ->
         .downcast::<AppSink>()
         .map_err(|_| anyhow::anyhow!("element `sink` is not an AppSink"))?;
 
+    let mut sample_count: u64 = 0;
     appsink.set_callbacks(
         AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -93,6 +94,13 @@ pub fn attach_appsink(pipeline: &gst::Pipeline, tx: mpsc::Sender<IpcMessage>) ->
                 let pts_ns = buffer.pts().map(|t| t.nseconds()).unwrap_or(0);
                 let is_kf = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                 let flags = if is_kf { FRAME_FLAG_KEYFRAME } else { 0 };
+                sample_count += 1;
+                if sample_count == 1 || sample_count.is_multiple_of(120) {
+                    tracing::info!(
+                        "TX appsink frame #{sample_count}: {} bytes, keyframe={is_kf}",
+                        map.len()
+                    );
+                }
                 let msg = IpcMessage::VideoFrame {
                     pts_ns,
                     flags,
@@ -184,6 +192,7 @@ pub async fn run_ipc_pipeline_loop(
     });
 
     let mut extra_stop_rx = extra_stop_rx;
+    let mut rx_frames: u64 = 0;
 
     loop {
         tokio::select! {
@@ -205,8 +214,16 @@ pub async fn run_ipc_pipeline_loop(
                             force_keyframe(sink);
                         }
                     }
-                    Ok(Some(IpcMessage::VideoFrame { pts_ns, data, .. })) => {
+                    Ok(Some(IpcMessage::VideoFrame { pts_ns, flags, data })) => {
                         if let Some(ref src) = appsrc {
+                            rx_frames += 1;
+                            if rx_frames == 1 || rx_frames.is_multiple_of(120) {
+                                tracing::info!(
+                                    "RX appsrc frame #{rx_frames}: {} bytes, keyframe={}",
+                                    data.len(),
+                                    (flags & FRAME_FLAG_KEYFRAME) != 0
+                                );
+                            }
                             push_frame_to_appsrc(src, pts_ns, &data);
                         }
                     }

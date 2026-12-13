@@ -178,7 +178,6 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     window.setContentView(Some(&view));
     let _ = window.makeFirstResponder(Some(&view));
     window.makeKeyAndOrderFront(None);
-    window.toggleFullScreen(None);
 
     // Bind `osxvideosink` to our NSView via GstVideoOverlay.
     if let Some(vsink) = pipeline.by_name("vsink")

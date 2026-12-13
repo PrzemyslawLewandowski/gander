@@ -93,7 +93,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             Codec::H264 => "vah264enc",
         };
         format!(
-            "pipewiresrc fd={} path={node_id} do-timestamp=true keepalive-time=1000 ! \
+            "pipewiresrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
              video/x-raw,max-framerate={}/1 ! vapostproc ! {enc} name=enc ! \
              {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8",
             pw_fd.as_raw_fd(),
@@ -163,7 +163,7 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
     };
 
     let pipeline_str = format!(
-        "appsrc name=src ! {parse} ! {dec} ! waylandsink fullscreen=true sync=false"
+        "appsrc name=src ! {parse} ! {dec} ! waylandsink sync=false"
     );
     tracing::info!("linux RX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(&pipeline_str)?
