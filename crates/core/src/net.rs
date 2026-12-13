@@ -6,7 +6,7 @@ use crate::protocol::{
 };
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use iroh::endpoint::{Connection, RecvStream, SendDatagramError, SendStream, VarInt, presets};
+use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 /// Maximum number of queued outgoing video frames before stale delta frames are dropped.
-const VIDEO_TX_QUEUE_CAP: usize = 2;
+const VIDEO_TX_QUEUE_CAP: usize = 32;
 
 /// Connection status displayed in the TUI top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -823,44 +823,16 @@ async fn run_session(
         });
     }
 
-    // 6. Video writer task: QUIC datagram fast-path for small frames, stream fallback for larger frames.
+    // 6. Video writer task: send frames in strict encode order on dedicated STREAM_VIDEO
+    // (separate from STREAM_CONTROL so chat never experiences head-of-line blocking).
     {
-        let conn = conn.clone();
         let stats = Arc::clone(&stats);
         tasks.spawn(async move {
-            let mut datagrams_enabled = conn.max_datagram_size().is_some();
             while let Some(frame) = vid_out_rx.recv().await {
                 let encoded_len = frame.encoded_len();
-                let mut sent_via_dgram = false;
-
-                if datagrams_enabled
-                    && let Some(max_dgram) = conn.max_datagram_size()
-                    && encoded_len <= max_dgram
-                {
-                    let raw = frame.encode_bytes();
-                    match conn.send_datagram(raw) {
-                        Ok(()) => {
-                            stats.frames_tx_datagram.fetch_add(1, Ordering::Relaxed);
-                            stats.bytes_tx.fetch_add(encoded_len as u64, Ordering::Relaxed);
-                            sent_via_dgram = true;
-                        }
-                        Err(SendDatagramError::UnsupportedByPeer | SendDatagramError::Disabled) => {
-                            datagrams_enabled = false;
-                        }
-                        Err(SendDatagramError::TooLarge) => {
-                            // Fall through to reliable video stream below.
-                        }
-                        Err(SendDatagramError::ConnectionLost(e)) => {
-                            return Err(e.into());
-                        }
-                    }
-                }
-
-                if !sent_via_dgram {
-                    write_video_frame(&mut vid_send, &frame).await?;
-                    stats.frames_tx_stream.fetch_add(1, Ordering::Relaxed);
-                    stats.bytes_tx.fetch_add(encoded_len as u64, Ordering::Relaxed);
-                }
+                write_video_frame(&mut vid_send, &frame).await?;
+                stats.frames_tx_stream.fetch_add(1, Ordering::Relaxed);
+                stats.bytes_tx.fetch_add(encoded_len as u64, Ordering::Relaxed);
             }
             let _ = vid_send.finish();
             Ok(())

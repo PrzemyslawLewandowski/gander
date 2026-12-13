@@ -207,7 +207,7 @@ impl VideoWorkerManager {
         } else {
             Duration::from_secs(5)
         };
-        let (ipc_tx, ipc_rx) = mpsc::channel::<IpcMessage>(8);
+        let (ipc_tx, ipc_rx) = mpsc::channel::<IpcMessage>(32);
         let event_tx = self.event_tx.clone();
         let bridge_task = tokio::spawn(async move {
             match tokio::time::timeout(accept_timeout, listener.accept()).await {

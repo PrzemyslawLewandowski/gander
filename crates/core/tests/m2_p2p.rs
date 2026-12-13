@@ -172,17 +172,11 @@ async fn p2p_loopback_handshake_outbox_and_video_transport() {
     assert!(received_frames.iter().any(|f| f.is_keyframe() && f.data == large_keyframe));
     assert!(received_frames.iter().any(|f| !f.is_keyframe() && f.data == small_delta));
 
-    // Verify stats recorded both stream and (when supported) datagram transfers.
+    // Verify stats recorded strict in-order stream delivery for both frames.
     let stats_a = node_a.stats();
     let stats_b = node_b.stats();
-    assert_eq!(stats_a.frames_tx_stream + stats_a.frames_tx_datagram, 2);
-    assert_eq!(stats_b.frames_rx_stream + stats_b.frames_rx_datagram, 2);
-    assert!(stats_a.frames_tx_stream >= 1);
-    assert!(stats_b.frames_rx_stream >= 1);
-    if stats_a.max_datagram_size.is_some_and(|m| m >= 200) {
-        assert_eq!(stats_a.frames_tx_datagram, 1);
-        assert_eq!(stats_b.frames_rx_datagram, 1);
-    }
+    assert_eq!(stats_a.frames_tx_stream, 2);
+    assert_eq!(stats_b.frames_rx_stream, 2);
     assert!(stats_a.bytes_tx > 64 * 1024);
     assert!(stats_b.bytes_rx > 64 * 1024);
 

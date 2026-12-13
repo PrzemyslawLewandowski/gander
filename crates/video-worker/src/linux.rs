@@ -21,6 +21,22 @@ pub async fn run_linux(args: WorkerArgs) -> Result<()> {
 }
 
 async fn run_tx(args: WorkerArgs) -> Result<()> {
+    if std::env::var_os("GANDER_FAKE_VIDEO").is_some() {
+        let parse = parser_element(args.choice.codec);
+        let enc = match args.choice.codec {
+            Codec::Av1 => "vaav1enc",
+            Codec::Hevc => "vah265enc",
+            Codec::H264 => "vah264enc",
+        };
+        let pipeline_str = format!(
+            "videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate={}/1 ! \
+             vapostproc ! {enc} name=enc ! {parse} name=parse ! \
+             appsink name=sink sync=false drop=true max-buffers=8",
+            args.fps
+        );
+        return launch_tx_pipeline(&args, &pipeline_str).await;
+    }
+
     let paths = AppPaths::resolve()?;
     let token_path = paths.wayland_token_path();
     let saved_token = std::fs::read_to_string(&token_path)
@@ -79,7 +95,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         format!(
             "pipewiresrc fd={} path={node_id} do-timestamp=true keepalive-time=1000 ! \
              video/x-raw,max-framerate={}/1 ! vapostproc ! {enc} name=enc ! \
-             {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
+             {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8",
             pw_fd.as_raw_fd(),
             args.fps
         )
@@ -96,8 +112,15 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         )
     };
 
+    let res = launch_tx_pipeline(&args, &pipeline_str).await;
+    drop(pw_fd);
+    let _ = session.close().await;
+    res
+}
+
+async fn launch_tx_pipeline(args: &WorkerArgs, pipeline_str: &str) -> Result<()> {
     tracing::info!("linux TX pipeline: {pipeline_str}");
-    let pipeline = gst::parse::launch(&pipeline_str)?
+    let pipeline = gst::parse::launch(pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
@@ -119,14 +142,9 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         parse_el.set_property("config-interval", -1i32);
     }
 
-    let (tx, rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel(32);
     let appsink = attach_appsink(&pipeline, tx)?;
-
-    // Keep `_session` and `pw_fd` alive for the full duration of `run_ipc_pipeline_loop`.
-    let res = run_ipc_pipeline_loop(&args.socket, pipeline, Some(appsink), None, rx, None).await;
-    drop(pw_fd);
-    let _ = session.close().await;
-    res
+    run_ipc_pipeline_loop(&args.socket, pipeline, Some(appsink), None, rx, None).await
 }
 
 async fn run_rx(args: WorkerArgs) -> Result<()> {
