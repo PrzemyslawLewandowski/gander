@@ -16,6 +16,7 @@ gander-core.workspace = true
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true
+libc = "0.2"
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

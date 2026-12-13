@@ -1,0 +1,210 @@
+use crate::common::{
+    WorkerArgs, WorkerMode, attach_appsink, codec_caps_str, get_appsrc, parser_element,
+    run_ipc_pipeline_loop, sw_decoder_element, sw_encoder_element,
+};
+use anyhow::{Result, bail};
+use gander_core::codec::Codec;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_video::prelude::*;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSResponder,
+    NSScreen, NSView, NSWindow, NSWindowStyleMask,
+};
+use objc2_foundation::{NSNotification, NSObjectProtocol, NSRect};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use tokio::sync::mpsc;
+
+pub fn run_macos(args: WorkerArgs) -> Result<()> {
+    gst::init()?;
+    match args.mode {
+        WorkerMode::Tx => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(run_tx(args))
+        }
+        WorkerMode::Rx => gst::macos_main(move || {
+            if let Err(e) = run_rx_main_thread(args) {
+                eprintln!("gander-video-worker macOS RX error: {e:#}");
+            }
+        }),
+    }
+}
+
+async fn run_tx(args: WorkerArgs) -> Result<()> {
+    let parse = parser_element(args.choice.codec);
+    let pipeline_str = if args.choice.hw {
+        let enc = match args.choice.codec {
+            Codec::Hevc => format!(
+                "vtenc_h265 realtime=true allow-frame-reordering=false bitrate={}",
+                args.bitrate_kbps
+            ),
+            Codec::H264 => format!(
+                "vtenc_h264 realtime=true allow-frame-reordering=false bitrate={}",
+                args.bitrate_kbps
+            ),
+            Codec::Av1 => bail!("Apple Silicon M1-M4 lack hardware AV1 encoders"),
+        };
+        format!(
+            "macosscreencapturesrc ! video/x-raw,framerate={}/1 ! videoconvert ! \
+             {enc} ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
+            args.fps
+        )
+    } else {
+        let enc = sw_encoder_element(args.bitrate_kbps, args.threads)?;
+        format!(
+            "macosscreencapturesrc ! video/x-raw,framerate={}/1 ! videoscale ! \
+             video/x-raw,height=[1,{}] ! videoconvert ! {enc} ! \
+             {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
+            args.fps, args.max_height
+        )
+    };
+
+    let pipeline = gst::parse::launch(&pipeline_str)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
+
+    if let Some(parse_el) = pipeline.by_name("parse")
+        && parse_el.has_property("config-interval", None)
+    {
+        parse_el.set_property("config-interval", -1i32);
+    }
+
+    let (tx, rx) = mpsc::channel(8);
+    let appsink = attach_appsink(&pipeline, tx)?;
+    run_ipc_pipeline_loop(&args.socket, pipeline, Some(appsink), None, rx, None).await
+}
+
+struct ViewerIvars {
+    close_tx: RefCell<Option<mpsc::UnboundedSender<()>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView, NSResponder, objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ViewerIvars]
+    struct GanderVideoView;
+
+    unsafe impl NSObjectProtocol for GanderVideoView {}
+
+    impl GanderVideoView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let key_code = event.keyCode();
+            // macOS virtual key codes: 53 = Esc, 3 = F
+            if key_code == 53 {
+                if let Some(tx) = self.ivars().close_tx.borrow().as_ref() {
+                    let _ = tx.send(());
+                }
+                if let Some(win) = self.window() {
+                    win.close();
+                }
+            } else if key_code == 3 {
+                if let Some(win) = self.window() {
+                    win.toggleFullScreen(None);
+                }
+            }
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            if let Some(tx) = self.ivars().close_tx.borrow().as_ref() {
+                let _ = tx.send(());
+            }
+        }
+    }
+);
+
+impl GanderVideoView {
+    fn new(mtm: MainThreadMarker, frame: NSRect, close_tx: mpsc::UnboundedSender<()>) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(ViewerIvars {
+            close_tx: RefCell::new(Some(close_tx)),
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
+fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
+    let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("not on macOS main thread"))?;
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    let parse = parser_element(args.choice.codec);
+    let caps = codec_caps_str(args.choice.codec);
+    let dec = if args.choice.hw {
+        "vtdec_hw".to_string()
+    } else {
+        if args.choice.codec != Codec::H264 {
+            bail!("software RX fallback only supports H.264");
+        }
+        sw_decoder_element(args.threads)?
+    };
+
+    let pipeline_str = format!(
+        "appsrc name=src ! {caps} ! {parse} ! {dec} ! osxvideosink name=vsink sync=false"
+    );
+    let pipeline = gst::parse::launch(&pipeline_str)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
+
+    let appsrc = get_appsrc(&pipeline)?;
+    let (close_tx, close_rx) = mpsc::unbounded_channel::<()>();
+
+    let frame = NSScreen::mainScreen(mtm)
+        .map(|s| s.frame())
+        .unwrap_or_else(|| NSRect::new(Default::default(), objc2_foundation::NSSize::new(1280.0, 720.0)));
+
+    let view = GanderVideoView::new(mtm, frame, close_tx);
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::Miniaturizable;
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            frame,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    window.setContentView(Some(&view));
+    let _ = window.makeFirstResponder(Some(&view));
+    window.makeKeyAndOrderFront(None);
+    window.toggleFullScreen(None);
+
+    // Bind `osxvideosink` to our NSView via GstVideoOverlay.
+    if let Some(vsink) = pipeline.by_name("vsink")
+        && let Ok(overlay) = vsink.downcast::<gstreamer_video::VideoOverlay>()
+    {
+        let view_ptr: *const GanderVideoView = Retained::as_ptr(&view);
+        unsafe {
+            overlay.set_window_handle(view_ptr as *mut c_void as usize);
+        }
+    }
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (_tx, rx) = mpsc::channel(1);
+        let _ = rt.block_on(run_ipc_pipeline_loop(
+            &args.socket,
+            pipeline,
+            None,
+            Some(appsrc),
+            rx,
+            Some(close_rx),
+        ));
+        std::process::exit(0);
+    });
+
+    app.run();
+    Ok(())
+}
