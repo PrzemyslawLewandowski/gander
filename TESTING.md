@@ -69,7 +69,23 @@ rm -rf /tmp/gander-a /tmp/gander-b
 
 ---
 
-## 3. Video Probe & Codec Benchmarks (M4)
+## 3. Docker Compose Network Integration Tests
+
+Runs 6 multi-container network scenarios against `gander --headless` and a local `iroh-relay` container:
+1. Air-gapped LAN (no internet, mDNS only)
+2. Strict firewall / forced local relay
+3. Live `Relay` → `Connected P2P` upgrade mid-session
+4. Congested cellular link (`tc netem` 15% loss, 180ms ± 40ms jitter, 1 Mbps)
+5. Mid-session blackout + process restart `Outbox` recovery
+6. Rogue peer spoof / unauthorized rejection
+
+```bash
+./tests/docker/run_scenarios.sh
+```
+
+---
+
+## 4. Video Probe & Codec Benchmarks (M4)
 
 ```bash
 # Inspect detected hardware & software GStreamer codecs

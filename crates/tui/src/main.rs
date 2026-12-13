@@ -1,5 +1,6 @@
 mod app;
 mod commands;
+mod headless;
 mod platform;
 mod ui;
 mod worker;
@@ -7,6 +8,7 @@ mod worker;
 use anyhow::{Context, Result, bail};
 use gander_core::config::{AppConfig, load_or_create_secret_key};
 use gander_core::paths::AppPaths;
+use gander_core::{RelayMap, RelayMode, RelayUrl};
 use std::str::FromStr;
 
 fn print_help() {
@@ -17,7 +19,14 @@ fn print_help() {
            gander                    Launch interactive TUI\n\
            gander --id               Print local EndpointId and exit\n\
            gander --add-peer <id>    Save peer EndpointId to config.toml and exit\n\
+           gander --headless         Run headless JSON-line mode (for automated tests)\n\
            gander --help             Show this help\n\
+         \n\
+         HEADLESS / NETWORK FLAGS:\n\
+           --relay-url <url>         Use a custom iroh-relay URL (e.g. http://relay:3340)\n\
+           --no-relay                Disable relays (LAN mDNS only)\n\
+           --no-n0                   Disable public N0 DNS/Pkarr lookup (use Minimal preset)\n\
+           --no-mdns                 Disable LAN mDNS discovery\n\
          \n\
          TUI SHORTCUTS:\n\
            Enter      Send message / execute command\n\
@@ -31,6 +40,42 @@ fn print_help() {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--headless") {
+        let mut relay_mode: Option<RelayMode> = None;
+        let mut use_n0_preset = true;
+        let mut enable_mdns = true;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--headless" => {}
+                "--no-n0" => use_n0_preset = false,
+                "--no-mdns" => enable_mdns = false,
+                "--no-relay" => relay_mode = Some(RelayMode::Disabled),
+                "--relay-url" => {
+                    let url_str = args
+                        .get(i + 1)
+                        .context("--relay-url requires a <url> argument")?;
+                    let url = RelayUrl::from_str(url_str)
+                        .with_context(|| format!("invalid relay URL '{url_str}'"))?;
+                    relay_mode = Some(RelayMode::Custom(RelayMap::from(url)));
+                    i += 1;
+                }
+                other => bail!("unknown argument in --headless mode: '{other}'"),
+            }
+            i += 1;
+        }
+        let paths = AppPaths::resolve()?;
+        return headless::run_headless(
+            paths,
+            headless::HeadlessOptions {
+                relay_mode,
+                use_n0_preset,
+                enable_mdns,
+            },
+        )
+        .await;
+    }
 
     match args.as_slice() {
         [] => {

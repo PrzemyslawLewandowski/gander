@@ -7,7 +7,7 @@ use crate::protocol::{
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendDatagramError, SendStream, VarInt, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
 use std::fmt;
@@ -157,8 +157,10 @@ pub struct P2pConfig {
     pub local_caps: Capabilities,
     pub video_config: VideoConfig,
     /// Use `iroh::endpoint::presets::N0` (public N0 relays + DNS/Pkarr lookup).
-    /// Set to `false` only in offline loopback tests (`presets::Minimal`).
+    /// Set to `false` in offline loopback or isolated Docker tests (`presets::Minimal`).
     pub use_n0_preset: bool,
+    /// Optional explicit relay mode override (e.g., `RelayMode::Disabled` or a local `iroh-relay`).
+    pub relay_mode: Option<RelayMode>,
     /// Enable local LAN mDNS peer discovery without internet access.
     pub enable_mdns: bool,
 }
@@ -331,11 +333,15 @@ impl P2pNode {
     pub async fn spawn(
         config: P2pConfig,
     ) -> Result<(P2pHandle, mpsc::UnboundedReceiver<NetEvent>)> {
-        let builder = if config.use_n0_preset {
+        let mut builder = if config.use_n0_preset {
             Endpoint::builder(presets::N0)
         } else {
             Endpoint::builder(presets::Minimal)
         };
+
+        if let Some(relay_mode) = config.relay_mode {
+            builder = builder.relay_mode(relay_mode);
+        }
 
         let endpoint = builder
             .secret_key(config.secret_key)

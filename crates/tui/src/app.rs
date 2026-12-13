@@ -592,6 +592,7 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
         local_caps: local_caps.clone(),
         video_config: config.video.clone(),
         use_n0_preset: true,
+        relay_mode: None,
         enable_mdns: true,
     })
     .await?;

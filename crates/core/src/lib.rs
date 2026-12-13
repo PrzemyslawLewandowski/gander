@@ -6,4 +6,4 @@ pub mod paths;
 pub mod protocol;
 pub mod storage;
 
-pub use iroh::{EndpointAddr, EndpointId, SecretKey};
+pub use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};

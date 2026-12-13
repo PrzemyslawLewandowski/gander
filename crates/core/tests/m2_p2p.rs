@@ -62,6 +62,7 @@ async fn p2p_loopback_handshake_outbox_and_video_transport() {
         local_caps: caps_intel,
         video_config: VideoConfig::default(),
         use_n0_preset: false,
+        relay_mode: None,
         enable_mdns: false,
     })
     .await
@@ -73,6 +74,7 @@ async fn p2p_loopback_handshake_outbox_and_video_transport() {
         local_caps: caps_mac_m3,
         video_config: VideoConfig::default(),
         use_n0_preset: false,
+        relay_mode: None,
         enable_mdns: false,
     })
     .await
@@ -214,6 +216,7 @@ async fn unauthorized_peer_is_rejected_immediately() {
         local_caps: Capabilities::default(),
         video_config: VideoConfig::default(),
         use_n0_preset: false,
+        relay_mode: None,
         enable_mdns: false,
     })
     .await

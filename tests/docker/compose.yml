@@ -1,0 +1,57 @@
+services:
+  relay:
+    build:
+      context: ../..
+      dockerfile: tests/docker/relay.Dockerfile
+    networks:
+      wan-net:
+        ipv4_address: 172.30.0.10
+
+  peer-a:
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile
+    cap_add:
+      - NET_ADMIN
+    networks:
+      wan-net:
+        ipv4_address: 172.30.0.11
+      lan-net:
+        ipv4_address: 172.31.3.11
+
+  peer-b:
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile
+    cap_add:
+      - NET_ADMIN
+    networks:
+      wan-net:
+        ipv4_address: 172.30.0.12
+      lan-net:
+        ipv4_address: 172.31.3.12
+
+  rogue-peer:
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile
+    cap_add:
+      - NET_ADMIN
+    networks:
+      wan-net:
+        ipv4_address: 172.30.0.13
+      lan-net:
+        ipv4_address: 172.31.3.13
+
+networks:
+  wan-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  lan-net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.3.0/24
