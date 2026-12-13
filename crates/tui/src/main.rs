@@ -1,3 +1,136 @@
-fn main() {
-    println!("gander TUI (implemented in M3)");
+mod app;
+mod commands;
+mod platform;
+mod ui;
+mod worker;
+
+use anyhow::{Context, Result, bail};
+use gander_core::config::{AppConfig, load_or_create_secret_key};
+use gander_core::paths::AppPaths;
+use std::str::FromStr;
+
+fn print_help() {
+    println!(
+        "gander - ultra-lightweight P2P terminal messenger & screen sharing\n\
+         \n\
+         USAGE:\n\
+           gander                    Launch interactive TUI\n\
+           gander --id               Print local EndpointId and exit\n\
+           gander --add-peer <id>    Save peer EndpointId to config.toml and exit\n\
+           gander --help             Show this help\n\
+         \n\
+         TUI SHORTCUTS:\n\
+           Enter      Send message / execute command\n\
+           /          Open live slash-command matcher (/share, /stop, /id, /add-peer, /copy, /stats, /help, /quit)\n\
+           Ctrl+S     Start / stop screen sharing (one-way takeover if viewing)\n\
+           Ctrl+Y     Copy latest message (or URL within it) to clipboard\n\
+           Ctrl+Q     Quit"
+    );
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    match args.as_slice() {
+        [] => {
+            let paths = AppPaths::resolve()?;
+            app::run_tui(paths).await
+        }
+        [flag] if flag == "--help" || flag == "-h" => {
+            print_help();
+            Ok(())
+        }
+        [flag] if flag == "--id" => {
+            let paths = AppPaths::resolve()?;
+            let key = load_or_create_secret_key(&paths)?;
+            println!("{}", key.public());
+            Ok(())
+        }
+        [flag, peer_str] if flag == "--add-peer" => {
+            let peer_id = gander_core::EndpointId::from_str(peer_str.trim())
+                .with_context(|| format!("invalid EndpointId '{peer_str}'"))?;
+            let paths = AppPaths::resolve()?;
+            let mut cfg = AppConfig::load_or_init(&paths)?;
+            cfg.set_peer_id(&paths, peer_id)?;
+            println!(
+                "Saved peer_endpoint_id = {peer_id} to {}",
+                paths.config_toml_path().display()
+            );
+            Ok(())
+        }
+        [flag] if flag == "--add-peer" => {
+            bail!("--add-peer requires an <endpoint_id> argument");
+        }
+        other => {
+            bail!(
+                "unknown arguments: {:?}. Run `gander --help` for usage.",
+                other
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::commands::{ParsedCommand, matching_commands, parse_command};
+    use crate::platform::{extract_copy_target, format_local_hhmm};
+
+    #[test]
+    fn slash_command_matching_and_parsing() {
+        // Bare `/` returns all commands.
+        let all = matching_commands("/");
+        assert_eq!(all.len(), 8);
+
+        // Prefix match prioritized before substring match.
+        let s_matches: Vec<&str> = matching_commands("/s").into_iter().map(|c| c.name).collect();
+        assert_eq!(s_matches, vec!["/share", "/stop", "/stats"]);
+
+        // Substring match works too (e.g. `/peer` matches `/add-peer`).
+        let peer_matches: Vec<&str> = matching_commands("/peer")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(peer_matches, vec!["/add-peer"]);
+
+        // Once arguments start (whitespace present), popup closes.
+        assert!(matching_commands("/add-peer abc").is_empty());
+        assert!(matching_commands("hello").is_empty());
+
+        // Parsing checks.
+        assert_eq!(parse_command("/share"), Some(ParsedCommand::Share));
+        assert_eq!(parse_command("/stop"), Some(ParsedCommand::Stop));
+        assert_eq!(parse_command("/id"), Some(ParsedCommand::Id));
+        assert_eq!(
+            parse_command("/add-peer  xyz123 "),
+            Some(ParsedCommand::AddPeer("xyz123"))
+        );
+        assert_eq!(parse_command("/copy"), Some(ParsedCommand::Copy));
+        assert_eq!(parse_command("/stats"), Some(ParsedCommand::Stats));
+        assert_eq!(parse_command("/quit"), Some(ParsedCommand::Quit));
+        assert_eq!(parse_command("plain text"), None);
+    }
+
+    #[test]
+    fn url_extraction_for_ctrl_y() {
+        assert_eq!(
+            extract_copy_target("check https://iroh.computer/docs."),
+            ("https://iroh.computer/docs", true)
+        );
+        assert_eq!(
+            extract_copy_target("see (http://localhost:8080/test)!"),
+            ("http://localhost:8080/test", true)
+        );
+        assert_eq!(
+            extract_copy_target("plain message without link"),
+            ("plain message without link", false)
+        );
+    }
+
+    #[test]
+    fn local_hhmm_format() {
+        let formatted = format_local_hhmm(1_700_000_000);
+        assert_eq!(formatted.len(), 5);
+        assert_eq!(&formatted[2..3], ":");
+    }
 }

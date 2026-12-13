@@ -1,0 +1,313 @@
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use gander_core::codec::{Capabilities, CodecChoice};
+use gander_core::config::VideoConfig;
+use gander_core::ipc::{IpcMessage, read_ipc_msg, write_ipc_msg};
+use gander_core::paths::AppPaths;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+
+static SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Current one-way screen-sharing state (at most one worker active per machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareMode {
+    Idle,
+    Sharing,
+    Viewing,
+}
+
+/// Events coming back from the active `gander-video-worker` subprocess over UDS.
+#[derive(Debug)]
+pub enum WorkerEvent {
+    CapturedFrame {
+        pts_ns: u64,
+        flags: u8,
+        data: Bytes,
+    },
+    ViewerClosed,
+    Error(String),
+    Exited,
+}
+
+/// Resolve the path to the companion `gander-video-worker` binary:
+/// first look beside our own executable, then fall back to `$PATH`.
+pub fn resolve_worker_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("gander-video-worker");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("gander-video-worker")
+}
+
+/// Probe hardware & software GStreamer codecs once at startup by invoking
+/// `gander-video-worker --probe`. Keeps `gander` (TUI) completely free of GStreamer linkage.
+pub async fn probe_capabilities() -> Capabilities {
+    let bin = resolve_worker_binary();
+    let fut = Command::new(&bin)
+        .arg("--probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+
+    match tokio::time::timeout(Duration::from_secs(3), fut).await {
+        Ok(Ok(output)) if output.status.success() => {
+            match serde_json::from_slice::<Capabilities>(&output.stdout) {
+                Ok(caps) => caps,
+                Err(e) => {
+                    debug!("gander-video-worker --probe returned non-JSON output: {e}");
+                    Capabilities::default()
+                }
+            }
+        }
+        Ok(Ok(output)) => {
+            debug!("gander-video-worker --probe exited with {}", output.status);
+            Capabilities::default()
+        }
+        Ok(Err(e)) => {
+            debug!("could not execute {}: {e}", bin.display());
+            Capabilities::default()
+        }
+        Err(_) => {
+            warn!("gander-video-worker --probe timed out");
+            Capabilities::default()
+        }
+    }
+}
+
+/// Manages at most one ephemeral `gander-video-worker` process communicating over a private UDS.
+pub struct VideoWorkerManager {
+    paths: AppPaths,
+    mode: ShareMode,
+    socket_path: Option<PathBuf>,
+    child: Option<Child>,
+    ipc_tx: Option<mpsc::Sender<IpcMessage>>,
+    bridge_task: Option<tokio::task::JoinHandle<()>>,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+}
+
+impl VideoWorkerManager {
+    pub fn new(paths: AppPaths) -> (Self, mpsc::UnboundedReceiver<WorkerEvent>) {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                paths,
+                mode: ShareMode::Idle,
+                socket_path: None,
+                child: None,
+                ipc_tx: None,
+                bridge_task: None,
+                event_tx,
+            },
+            event_rx,
+        )
+    }
+
+    pub fn mode(&self) -> ShareMode {
+        self.mode
+    }
+
+    /// Spawn `gander-video-worker` in TX or RX mode, automatically stopping any existing worker
+    /// first (enforcing one-way screen-sharing takeover semantics).
+    pub async fn start(
+        &mut self,
+        mode: ShareMode,
+        choice: CodecChoice,
+        video_cfg: &VideoConfig,
+    ) -> Result<()> {
+        if mode == ShareMode::Idle {
+            self.stop().await;
+            return Ok(());
+        }
+
+        // One-way takeover: always stop any active worker before launching the new mode.
+        self.stop().await;
+        self.paths.ensure_dirs()?;
+
+        let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sock_path = self.paths.worker_socket_path(std::process::id(), seq);
+        if sock_path.exists() {
+            let _ = std::fs::remove_file(&sock_path);
+        }
+
+        let listener = UnixListener::bind(&sock_path)
+            .with_context(|| format!("failed to bind worker socket {}", sock_path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let mode_arg = match mode {
+            ShareMode::Sharing => "tx",
+            ShareMode::Viewing => "rx",
+            ShareMode::Idle => unreachable!(),
+        };
+
+        let (fps, bitrate) = if choice.hw {
+            (video_cfg.fps, video_cfg.bitrate_kbps)
+        } else {
+            (video_cfg.sw_fps, video_cfg.sw_bitrate_kbps)
+        };
+
+        let bin = resolve_worker_binary();
+        let child = Command::new(&bin)
+            .args([
+                "--mode",
+                mode_arg,
+                "--codec",
+                choice.codec.as_str(),
+                "--hw",
+                if choice.hw { "true" } else { "false" },
+                "--socket",
+                &sock_path.to_string_lossy(),
+                "--fps",
+                &fps.to_string(),
+                "--bitrate",
+                &bitrate.to_string(),
+                "--max-height",
+                &video_cfg.sw_max_height.to_string(),
+                "--threads",
+                &video_cfg.sw_threads.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("failed to spawn {}", bin.display()))?;
+
+        let (ipc_tx, ipc_rx) = mpsc::channel::<IpcMessage>(8);
+        let event_tx = self.event_tx.clone();
+        let bridge_task = tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(5), listener.accept()).await {
+                Ok(Ok((stream, _))) => {
+                    run_uds_bridge(stream, ipc_rx, event_tx.clone()).await;
+                }
+                Ok(Err(e)) => {
+                    let _ = event_tx.send(WorkerEvent::Error(format!(
+                        "video worker socket accept failed: {e}"
+                    )));
+                }
+                Err(_) => {
+                    let _ = event_tx.send(WorkerEvent::Error(
+                        "video worker did not connect to Unix socket in time".into(),
+                    ));
+                }
+            }
+            let _ = event_tx.send(WorkerEvent::Exited);
+        });
+
+        self.mode = mode;
+        self.socket_path = Some(sock_path);
+        self.child = Some(child);
+        self.ipc_tx = Some(ipc_tx);
+        self.bridge_task = Some(bridge_task);
+        Ok(())
+    }
+
+    pub async fn send_frame_to_viewer(&self, pts_ns: u64, flags: u8, data: Bytes) {
+        if self.mode != ShareMode::Viewing {
+            return;
+        }
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.try_send(IpcMessage::VideoFrame { pts_ns, flags, data });
+        }
+    }
+
+    pub async fn request_keyframe(&self) {
+        if self.mode != ShareMode::Sharing {
+            return;
+        }
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(IpcMessage::RequestKeyframe).await;
+        }
+    }
+
+    /// Gracefully stop the active worker, wait briefly for exit, kill if needed, and remove `.sock`.
+    pub async fn stop(&mut self) {
+        if let Some(tx) = self.ipc_tx.take() {
+            let _ = tx.send(IpcMessage::Stop).await;
+        }
+        if let Some(mut child) = self.child.take()
+            && tokio::time::timeout(Duration::from_millis(800), child.wait())
+                .await
+                .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        if let Some(task) = self.bridge_task.take() {
+            task.abort();
+        }
+        if let Some(path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        self.mode = ShareMode::Idle;
+    }
+}
+
+async fn run_uds_bridge(
+    stream: UnixStream,
+    mut ipc_rx: mpsc::Receiver<IpcMessage>,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+) {
+    let (mut reader, mut writer) = stream.into_split();
+
+    let write_task = tokio::spawn(async move {
+        while let Some(msg) = ipc_rx.recv().await {
+            let is_stop = matches!(msg, IpcMessage::Stop);
+            if write_ipc_msg(&mut writer, &msg).await.is_err() || is_stop {
+                break;
+            }
+        }
+    });
+
+    let read_task = tokio::spawn(async move {
+        loop {
+            match read_ipc_msg(&mut reader).await {
+                Ok(Some(IpcMessage::VideoFrame {
+                    pts_ns,
+                    flags,
+                    data,
+                })) => {
+                    let _ = event_tx.send(WorkerEvent::CapturedFrame {
+                        pts_ns,
+                        flags,
+                        data,
+                    });
+                }
+                Ok(Some(IpcMessage::ViewerClosed)) => {
+                    let _ = event_tx.send(WorkerEvent::ViewerClosed);
+                    break;
+                }
+                Ok(Some(IpcMessage::Error(err))) => {
+                    let _ = event_tx.send(WorkerEvent::Error(err));
+                }
+                Ok(Some(IpcMessage::Stop)) | Ok(None) => break,
+                Ok(Some(IpcMessage::RequestKeyframe)) => {}
+                Err(e) => {
+                    debug!("video worker IPC read ended: {e}");
+                    break;
+                }
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = write_task => {}
+        _ = read_task => {}
+    };
+}

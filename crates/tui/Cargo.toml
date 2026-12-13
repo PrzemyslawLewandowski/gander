@@ -14,9 +14,12 @@ anyhow.workspace = true
 bytes.workspace = true
 crossterm.workspace = true
 gander-core.workspace = true
+libc = "0.2"
+n0-future.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

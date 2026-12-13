@@ -5,3 +5,5 @@ pub mod net;
 pub mod paths;
 pub mod protocol;
 pub mod storage;
+
+pub use iroh::{EndpointAddr, EndpointId, SecretKey};

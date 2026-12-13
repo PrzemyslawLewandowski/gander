@@ -1,0 +1,133 @@
+/// Metadata for an interactive `/` slash command in the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCommand {
+    /// Command token including leading `/`, e.g. `"/share"`.
+    pub name: &'static str,
+    /// Display usage string, e.g. `"/add-peer <id>"`.
+    pub usage: &'static str,
+    /// Short one-line description shown in the matcher popup.
+    pub description: &'static str,
+    /// Whether the command expects an argument after a space.
+    pub needs_arg: bool,
+}
+
+pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "/share",
+        usage: "/share",
+        description: "Start or stop screen sharing (takes over if viewing)",
+        needs_arg: false,
+    },
+    SlashCommand {
+        name: "/stop",
+        usage: "/stop",
+        description: "Stop sharing or close active screen viewer",
+        needs_arg: false,
+    },
+    SlashCommand {
+        name: "/id",
+        usage: "/id",
+        description: "Show your local EndpointId",
+        needs_arg: false,
+    },
+    SlashCommand {
+        name: "/add-peer",
+        usage: "/add-peer <id>",
+        description: "Save peer EndpointId to config.toml and connect",
+        needs_arg: true,
+    },
+    SlashCommand {
+        name: "/copy",
+        usage: "/copy",
+        description: "Copy latest message (or URL within it) to clipboard",
+        needs_arg: false,
+    },
+    SlashCommand {
+        name: "/stats",
+        usage: "/stats",
+        description: "Show live video transport statistics",
+        needs_arg: false,
+    },
+    SlashCommand {
+        name: "/help",
+        usage: "/help",
+        description: "Show commands and keyboard shortcuts",
+        needs_arg: false,
+    },
+    SlashCommand {
+        name: "/quit",
+        usage: "/quit",
+        description: "Exit gander cleanly",
+        needs_arg: false,
+    },
+];
+
+/// Return matching slash commands when the user is typing a `/` command (before arguments).
+///
+/// Prefix matches come first, followed by substring matches, preserving declaration order within
+/// each bucket. Returns an empty vector if `input` does not start with `/` or already has a space.
+pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
+    if !input.starts_with('/') || input.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+
+    let query = input.to_ascii_lowercase();
+    let query_no_slash = &query[1..];
+
+    if query_no_slash.is_empty() {
+        return SLASH_COMMANDS.iter().collect();
+    }
+
+    let mut prefix_matches = Vec::new();
+    let mut substr_matches = Vec::new();
+
+    for cmd in SLASH_COMMANDS {
+        let name_no_slash = &cmd.name[1..];
+        if name_no_slash.starts_with(query_no_slash) {
+            prefix_matches.push(cmd);
+        } else if name_no_slash.contains(query_no_slash) {
+            substr_matches.push(cmd);
+        }
+    }
+
+    prefix_matches.extend(substr_matches);
+    prefix_matches
+}
+
+/// Parsed command execution target when the user presses Enter on a `/` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedCommand<'a> {
+    Share,
+    Stop,
+    Id,
+    AddPeer(&'a str),
+    Copy,
+    Stats,
+    Help,
+    Quit,
+    Unknown(&'a str),
+}
+
+pub fn parse_command(input: &str) -> Option<ParsedCommand<'_>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let arg = parts.next().map(str::trim).unwrap_or("");
+
+    let parsed = match cmd.to_ascii_lowercase().as_str() {
+        "/share" => ParsedCommand::Share,
+        "/stop" => ParsedCommand::Stop,
+        "/id" => ParsedCommand::Id,
+        "/add-peer" => ParsedCommand::AddPeer(arg),
+        "/copy" => ParsedCommand::Copy,
+        "/stats" => ParsedCommand::Stats,
+        "/help" => ParsedCommand::Help,
+        "/quit" | "/q" => ParsedCommand::Quit,
+        _ => ParsedCommand::Unknown(cmd),
+    };
+    Some(parsed)
+}

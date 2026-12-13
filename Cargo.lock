@@ -1147,12 +1147,13 @@ dependencies = [
  "bytes",
  "crossterm",
  "gander-core",
+ "libc",
+ "n0-future",
  "ratatui",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
