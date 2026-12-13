@@ -11,7 +11,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use gander_core::codec::{Capabilities, NegotiatedCodecs, missing_hw_warning};
+use gander_core::codec::{Capabilities, CodecChoice, NegotiatedCodecs, missing_hw_warning};
 use gander_core::config::{AppConfig, load_or_create_secret_key};
 use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode};
 use gander_core::paths::AppPaths;
@@ -50,6 +50,12 @@ pub enum TimelineItem {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivePeerShare {
+    pub codec: CodecChoice,
+    pub fps: u32,
+}
+
 pub struct App {
     pub paths: AppPaths,
     pub config: AppConfig,
@@ -59,6 +65,7 @@ pub struct App {
     pub local_caps: Capabilities,
     pub conn_state: ConnState,
     pub codecs: NegotiatedCodecs,
+    pub peer_share: Option<ActivePeerShare>,
     pub timeline: Vec<TimelineItem>,
     pub pending_unauthorized_peer: Option<EndpointId>,
     pub rejected_peers: Vec<EndpointId>,
@@ -308,6 +315,7 @@ impl App {
         if let Some(cmd) = parse_command(trimmed) {
             match cmd {
                 ParsedCommand::Share => self.toggle_screen_share().await,
+                ParsedCommand::View => self.reopen_viewer().await,
                 ParsedCommand::Stop => self.stop_active_video(true).await,
                 ParsedCommand::PickScreen => self.pick_screen().await,
                 ParsedCommand::Id => {
@@ -418,7 +426,7 @@ impl App {
                 ParsedCommand::Help => {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "Commands: /share, /stop, /pick-screen, /id, /add-peer <id>, /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
+                        "Commands: /share, /view, /stop, /pick-screen, /id, /add-peer <id>, /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
                     );
                     self.scroll_from_bottom = 0;
                 }
@@ -495,8 +503,10 @@ impl App {
             return;
         };
 
-        // If currently viewing peer's screen, stop viewer first (one-way takeover).
-        if self.worker.mode() == ShareMode::Viewing {
+        // If currently viewing peer's screen (or peer is still sharing with viewer closed),
+        // stop viewer / takeover cleanly first.
+        let had_peer_share = self.peer_share.take().is_some();
+        if self.worker.mode() == ShareMode::Viewing || had_peer_share {
             self.worker.stop().await;
             let _ = self.p2p.send_stop_share();
         }
@@ -558,20 +568,67 @@ impl App {
         self.scroll_from_bottom = 0;
     }
 
+    async fn reopen_viewer(&mut self) {
+        if self.worker.mode() == ShareMode::Viewing {
+            self.set_toast("Viewer is already open");
+            return;
+        }
+        if self.worker.mode() == ShareMode::Sharing {
+            self.push_notice(NoticeLevel::Info, "You are currently sharing your screen.");
+            return;
+        }
+        if self.conn_state == ConnState::Offline {
+            self.push_notice(NoticeLevel::Warning, "Cannot open viewer while offline.");
+            return;
+        }
+        let Some(share) = self.peer_share else {
+            self.push_notice(NoticeLevel::Info, "Peer is not currently sharing their screen.");
+            return;
+        };
+
+        match self
+            .worker
+            .start(ShareMode::Viewing, share.codec, &self.config.video)
+            .await
+        {
+            Ok(()) => {
+                let _ = self.p2p.send_request_keyframe();
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "Reopened peer screen viewer ({} @ {} fps).",
+                        share.codec, share.fps
+                    ),
+                );
+                self.set_toast("Viewer reopened");
+            }
+            Err(e) => {
+                self.push_notice(
+                    NoticeLevel::Error,
+                    format!("Failed reopening viewer worker: {e}"),
+                );
+            }
+        }
+        self.scroll_from_bottom = 0;
+    }
+
     async fn stop_active_video(&mut self, notify_peer: bool) {
         let prev = self.worker.mode();
-        if prev == ShareMode::Idle {
+        let had_peer_share = self.peer_share.take().is_some();
+        if prev == ShareMode::Idle && !had_peer_share {
             self.set_toast("No active screen share");
             return;
         }
-        self.worker.stop().await;
+        if prev != ShareMode::Idle {
+            self.worker.stop().await;
+        }
         if notify_peer {
             let _ = self.p2p.send_stop_share();
         }
         let label = match prev {
             ShareMode::Sharing => "Stopped screen sharing.",
-            ShareMode::Viewing => "Closed screen viewer.",
-            ShareMode::Idle => return,
+            ShareMode::Viewing => "Stopped viewing and ended peer screen share.",
+            ShareMode::Idle => "Ended peer screen share.",
         };
         self.push_notice(NoticeLevel::Info, label);
     }
@@ -582,11 +639,17 @@ impl App {
                 self.conn_state = state;
                 if state == ConnState::Offline {
                     self.codecs = NegotiatedCodecs::default();
+                    let had_peer_share = self.peer_share.take().is_some();
                     if self.worker.mode() != ShareMode::Idle {
                         self.worker.stop().await;
                         self.push_notice(
                             NoticeLevel::Warning,
                             "Peer disconnected — stopped active video session.",
+                        );
+                    } else if had_peer_share {
+                        self.push_notice(
+                            NoticeLevel::Warning,
+                            "Peer disconnected — peer screen share ended.",
                         );
                     }
                 }
@@ -636,6 +699,7 @@ impl App {
                     .await
                 {
                     Ok(()) => {
+                        self.peer_share = Some(ActivePeerShare { codec, fps });
                         let _ = self.p2p.send_request_keyframe();
                         self.push_notice(
                             NoticeLevel::Info,
@@ -643,6 +707,7 @@ impl App {
                         );
                     }
                     Err(e) => {
+                        self.peer_share = None;
                         let _ = self.p2p.send_stop_share();
                         self.push_notice(
                             NoticeLevel::Error,
@@ -652,8 +717,12 @@ impl App {
                 }
             }
             NetEvent::PeerStoppedShare => {
+                let had_peer_share = self.peer_share.take().is_some();
+                let was_active = self.worker.mode() != ShareMode::Idle || had_peer_share;
                 if self.worker.mode() != ShareMode::Idle {
                     self.worker.stop().await;
+                }
+                if was_active {
                     self.push_notice(NoticeLevel::Info, "Peer stopped screen sharing.");
                 }
             }
@@ -697,7 +766,16 @@ impl App {
                 self.p2p.send_video_frame(pts_ns, flags, data).await;
             }
             WorkerEvent::ViewerClosed => {
-                self.stop_active_video(true).await;
+                self.worker.stop().await;
+                if self.peer_share.is_some() {
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        "Closed viewer window (peer is still sharing — run /view to reopen or /stop to end share).",
+                    );
+                    self.set_toast("Viewer closed (/view to reopen)");
+                } else {
+                    self.push_notice(NoticeLevel::Info, "Closed screen viewer.");
+                }
             }
             WorkerEvent::Error(err) => {
                 self.push_notice(NoticeLevel::Error, format!("Video worker: {err}"));
@@ -770,6 +848,7 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
         local_caps,
         conn_state: ConnState::Offline,
         codecs: NegotiatedCodecs::default(),
+        peer_share: None,
         timeline,
         pending_unauthorized_peer: None,
         rejected_peers: Vec::new(),
@@ -923,6 +1002,7 @@ mod tests {
             local_caps,
             conn_state: ConnState::Offline,
             codecs: NegotiatedCodecs::default(),
+            peer_share: None,
             timeline: Vec::new(),
             pending_unauthorized_peer: None,
             rejected_peers: Vec::new(),
@@ -1000,6 +1080,83 @@ mod tests {
         assert!(tok_path.exists());
         app.execute_input("/pick-screen").await;
         assert!(!tok_path.exists());
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn viewer_close_preserves_peer_share_until_stopped_or_peer_stops() {
+        use gander_core::codec::Codec;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        app.conn_state = ConnState::DirectP2p;
+
+        // `/view` before peer shares reports cleanly.
+        app.execute_input("/view").await;
+        assert!(app.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice {
+                level: NoticeLevel::Info,
+                text,
+                ..
+            } if text.contains("not currently sharing")
+        )));
+
+        // Simulate peer actively sharing with viewer currently open, then user closes viewer window.
+        let share = ActivePeerShare {
+            codec: CodecChoice {
+                codec: Codec::Hevc,
+                hw: true,
+            },
+            fps: 60,
+        };
+        app.peer_share = Some(share);
+        app.handle_worker_event(WorkerEvent::ViewerClosed).await;
+
+        assert_eq!(app.worker.mode(), ShareMode::Idle);
+        assert_eq!(
+            app.peer_share,
+            Some(share),
+            "closing viewer window must keep peer_share active so /view can reopen it"
+        );
+        assert!(
+            !app.timeline
+                .iter()
+                .any(|item| matches!(item, TimelineItem::Notice { level: NoticeLevel::Error, .. })),
+            "closing viewer window must not emit an Error notice"
+        );
+        assert!(app.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice {
+                level: NoticeLevel::Info,
+                text,
+                ..
+            } if text.contains("/view")
+        )));
+
+        // `/stop` while viewer is closed ends the peer share cleanly.
+        app.execute_input("/stop").await;
+        assert_eq!(app.peer_share, None);
+
+        // `PeerStoppedShare` while viewer is closed also clears `peer_share` and notifies user.
+        app.peer_share = Some(share);
+        app.handle_net_event(NetEvent::PeerStoppedShare).await;
+        assert_eq!(app.peer_share, None);
+        assert!(app.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice {
+                level: NoticeLevel::Info,
+                text,
+                ..
+            } if text.contains("Peer stopped screen sharing")
+        )));
+
+        // Disconnect (`ConnState::Offline`) also clears `peer_share`.
+        app.peer_share = Some(share);
+        app.handle_net_event(NetEvent::ConnStateChanged(ConnState::Offline))
+            .await;
+        assert_eq!(app.peer_share, None);
 
         app.p2p.shutdown().await;
     }

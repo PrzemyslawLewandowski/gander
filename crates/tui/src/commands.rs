@@ -19,9 +19,15 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         needs_arg: false,
     },
     SlashCommand {
+        name: "/view",
+        usage: "/view",
+        description: "Reopen peer's shared screen viewer window",
+        needs_arg: false,
+    },
+    SlashCommand {
         name: "/stop",
         usage: "/stop",
-        description: "Stop sharing or close active screen viewer",
+        description: "Stop sharing or end peer's screen share",
         needs_arg: false,
     },
     SlashCommand {
@@ -122,6 +128,7 @@ pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand<'a> {
     Share,
+    View,
     Stop,
     PickScreen,
     Id,
@@ -148,6 +155,7 @@ pub fn parse_command(input: &str) -> Option<ParsedCommand<'_>> {
 
     let parsed = match cmd.to_ascii_lowercase().as_str() {
         "/share" => ParsedCommand::Share,
+        "/view" => ParsedCommand::View,
         "/stop" => ParsedCommand::Stop,
         "/pick-screen" => ParsedCommand::PickScreen,
         "/id" => ParsedCommand::Id,

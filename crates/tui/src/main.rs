@@ -151,7 +151,10 @@ mod tests {
     fn slash_command_matching_and_parsing() {
         // Bare `/` returns all commands.
         let all = matching_commands("/");
-        assert_eq!(all.len(), 12);
+        assert_eq!(all.len(), 13);
+
+        let v_matches: Vec<&str> = matching_commands("/v").into_iter().map(|c| c.name).collect();
+        assert_eq!(v_matches, vec!["/view"]);
 
         // Prefix match prioritized before substring match.
         let s_matches: Vec<&str> = matching_commands("/s").into_iter().map(|c| c.name).collect();
@@ -182,6 +185,7 @@ mod tests {
 
         // Parsing checks.
         assert_eq!(parse_command("/share"), Some(ParsedCommand::Share));
+        assert_eq!(parse_command("/view"), Some(ParsedCommand::View));
         assert_eq!(parse_command("/stop"), Some(ParsedCommand::Stop));
         assert_eq!(parse_command("/pick-screen"), Some(ParsedCommand::PickScreen));
         assert_eq!(parse_command("/id"), Some(ParsedCommand::Id));

@@ -80,6 +80,15 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ));
         }
+        ShareMode::Idle if app.peer_share.is_some() => {
+            left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            left_spans.push(Span::styled(
+                "[PEER SHARING: /view]",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         ShareMode::Idle => {}
     }
 

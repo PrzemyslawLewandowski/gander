@@ -298,6 +298,11 @@ fn build_tx_pipeline(args: &WorkerArgs, pipeline_str: &str) -> Result<gst::Pipel
     Ok(pipeline)
 }
 
+pub(crate) fn is_wayland_window_closed_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("output window was closed") || lower.contains("on_window_closed")
+}
+
 async fn run_rx(args: WorkerArgs) -> Result<()> {
     let parse = parser_element(args.choice.codec);
     let dec = if args.choice.hw {
@@ -323,12 +328,52 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
 
     let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
     let (_tx, rx) = mpsc::channel(1);
-    run_ipc_pipeline_loop(&args.socket, pipeline, None, Some(appsrc), rx, None).await
+    let stream = UnixStream::connect(&args.socket)
+        .await
+        .with_context(|| format!("failed to connect to UDS {}", args.socket.display()))?;
+    let (mut reader, mut writer) = stream.into_split();
+
+    let reason = run_pipeline_on_ipc(
+        &mut reader,
+        &mut writer,
+        pipeline,
+        PipelineRunOpts {
+            appsink: None,
+            appsrc: Some(appsrc),
+            out_rx: rx,
+            extra_stop_rx: None,
+            tx_frame_counter: None,
+            paused_settle: None,
+        },
+    )
+    .await?;
+
+    if let PipelineStopReason::Error { message, .. } = reason {
+        if is_wayland_window_closed_error(&message) {
+            tracing::info!("Wayland viewer window closed by user");
+            let _ = write_ipc_msg(&mut writer, &IpcMessage::ViewerClosed).await;
+        } else {
+            tracing::error!("{message}");
+            let _ = write_ipc_msg(&mut writer, &IpcMessage::Error(message)).await;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_wayland_viewer_window_closed_error() {
+        let real_err = "GStreamer error: Output window was closed \
+                        (../gstreamer/subprojects/gst-plugins-bad/ext/wayland/gstwaylandsink.c(959): \
+                        on_window_closed (): /GstPipeline:pipeline0/GstWaylandSink:waylandsink0)";
+        assert!(is_wayland_window_closed_error(real_err));
+        assert!(!is_wayland_window_closed_error(
+            "GStreamer error: stream error: target not found (gstpipewiresrc.c)"
+        ));
+    }
 
     #[test]
     fn detects_transient_pipewire_target_not_found_startup_error() {
