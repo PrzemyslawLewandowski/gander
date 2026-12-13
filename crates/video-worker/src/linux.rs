@@ -96,6 +96,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         )
     };
 
+    tracing::info!("linux TX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
@@ -147,6 +148,7 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
     let pipeline_str = format!(
         "appsrc name=src ! {caps} ! {parse} ! {dec} ! waylandsink fullscreen=true sync=false"
     );
+    tracing::info!("linux RX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;

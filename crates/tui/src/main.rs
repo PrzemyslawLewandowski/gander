@@ -9,7 +9,31 @@ use anyhow::{Context, Result, bail};
 use gander_core::config::{AppConfig, load_or_create_secret_key};
 use gander_core::paths::AppPaths;
 use gander_core::{RelayMap, RelayMode, RelayUrl};
+use std::fs::OpenOptions;
 use std::str::FromStr;
+use std::sync::Mutex;
+use tracing_subscriber::EnvFilter;
+
+fn init_file_logging(paths: &AppPaths) {
+    if paths.ensure_dirs().is_err() {
+        return;
+    }
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.tui_log_path())
+    else {
+        return;
+    };
+    let filter = EnvFilter::try_from_env("GANDER_LOG")
+        .or_else(|_| EnvFilter::try_from_env("RUST_LOG"))
+        .unwrap_or_else(|_| EnvFilter::new("gander_core=info,gander_tui=info,warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(Mutex::new(file))
+        .with_ansi(false)
+        .with_env_filter(filter)
+        .try_init();
+}
 
 fn print_help() {
     println!(
@@ -66,6 +90,7 @@ async fn main() -> Result<()> {
             i += 1;
         }
         let paths = AppPaths::resolve()?;
+        init_file_logging(&paths);
         return headless::run_headless(
             paths,
             headless::HeadlessOptions {
@@ -80,6 +105,7 @@ async fn main() -> Result<()> {
     match args.as_slice() {
         [] => {
             let paths = AppPaths::resolve()?;
+            init_file_logging(&paths);
             app::run_tui(paths).await
         }
         [flag] if flag == "--help" || flag == "-h" => {

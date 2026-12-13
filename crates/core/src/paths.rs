@@ -77,6 +77,14 @@ impl AppPaths {
         self.data_dir.join("history.jsonl")
     }
 
+    pub fn tui_log_path(&self) -> PathBuf {
+        self.data_dir.join("gander.log")
+    }
+
+    pub fn worker_log_path(&self) -> PathBuf {
+        self.data_dir.join("video-worker.log")
+    }
+
     pub fn worker_socket_path(&self, pid: u32, seq: u64) -> PathBuf {
         self.runtime_dir.join(format!("gander-{pid}-{seq}.sock"))
     }

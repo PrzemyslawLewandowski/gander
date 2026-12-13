@@ -163,6 +163,19 @@ impl VideoWorkerManager {
         };
 
         let bin = resolve_worker_binary();
+        let worker_stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.paths.worker_log_path())
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+        tracing::info!(
+            "spawning {} --mode {} --codec {} --hw {}",
+            bin.display(),
+            mode_arg,
+            choice.codec.as_str(),
+            choice.hw
+        );
         let child = Command::new(&bin)
             .args([
                 "--mode",
@@ -184,15 +197,20 @@ impl VideoWorkerManager {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(worker_stderr)
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn {}", bin.display()))?;
 
+        let accept_timeout = if mode == ShareMode::Sharing {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(5)
+        };
         let (ipc_tx, ipc_rx) = mpsc::channel::<IpcMessage>(8);
         let event_tx = self.event_tx.clone();
         let bridge_task = tokio::spawn(async move {
-            match tokio::time::timeout(Duration::from_secs(5), listener.accept()).await {
+            match tokio::time::timeout(accept_timeout, listener.accept()).await {
                 Ok(Ok((stream, _))) => {
                     run_uds_bridge(stream, ipc_rx, event_tx.clone()).await;
                 }
@@ -294,6 +312,7 @@ async fn run_uds_bridge(
                     break;
                 }
                 Ok(Some(IpcMessage::Error(err))) => {
+                    tracing::error!("video-worker reported error: {err}");
                     let _ = event_tx.send(WorkerEvent::Error(err));
                 }
                 Ok(Some(IpcMessage::Stop)) | Ok(None) => break,

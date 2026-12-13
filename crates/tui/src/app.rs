@@ -766,11 +766,11 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
 
     let run_res = run_event_loop(&mut terminal, &mut app, &mut net_rx, &mut worker_rx).await;
 
-    // Clean shutdown: always stop video worker, close iroh endpoint, and restore terminal.
-    app.worker.stop().await;
-    app.p2p.shutdown().await;
+    // Restore terminal immediately so exit feels instant, then stop worker & close iroh with a short cap.
     restore_terminal();
     let _ = terminal.show_cursor();
+    app.worker.stop().await;
+    let _ = tokio::time::timeout(Duration::from_millis(400), app.p2p.shutdown()).await;
 
     run_res
 }

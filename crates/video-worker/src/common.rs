@@ -98,12 +98,10 @@ pub fn attach_appsink(pipeline: &gst::Pipeline, tx: mpsc::Sender<IpcMessage>) ->
     Ok(appsink)
 }
 
-/// Send an upstream `ForceKeyUnit` event on `appsink`'s sink pad so the encoder emits an IDR frame.
+/// Send an upstream `ForceKeyUnit` event on `appsink` so the encoder emits an IDR frame.
 pub fn force_keyframe(appsink: &AppSink) {
-    if let Some(pad) = appsink.static_pad("sink") {
-        let ev = UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
-        let _ = pad.send_event(ev);
-    }
+    let ev = UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
+    let _ = appsink.send_event(ev);
 }
 
 /// Retrieve and configure `appsrc name=src` for low-latency live frame injection.
@@ -208,6 +206,7 @@ pub async fn run_ipc_pipeline_loop(
             }
             Some(err_msg) = bus_err_rx.recv() => {
                 if !err_msg.is_empty() {
+                    tracing::error!("{err_msg}");
                     let _ = write_ipc_msg(&mut writer, &IpcMessage::Error(err_msg)).await;
                 }
                 break;

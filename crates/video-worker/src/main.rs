@@ -9,8 +9,36 @@ mod probe;
 use anyhow::{Context, Result, bail};
 use common::{WorkerArgs, WorkerMode};
 use gander_core::codec::{Codec, CodecChoice};
+use gander_core::paths::AppPaths;
+use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Mutex;
+use tracing_subscriber::EnvFilter;
+
+fn init_worker_logging() {
+    let Ok(paths) = AppPaths::resolve() else {
+        return;
+    };
+    if paths.ensure_dirs().is_err() {
+        return;
+    }
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.worker_log_path())
+    else {
+        return;
+    };
+    let filter = EnvFilter::try_from_env("GANDER_LOG")
+        .or_else(|_| EnvFilter::try_from_env("RUST_LOG"))
+        .unwrap_or_else(|_| EnvFilter::new("gander_video_worker=info,gander_core=info,warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(Mutex::new(file))
+        .with_ansi(false)
+        .with_env_filter(filter)
+        .try_init();
+}
 
 fn print_help() {
     println!(
@@ -47,23 +75,37 @@ fn main() -> Result<()> {
     }
 
     let worker_args = parse_worker_args(&args)?;
+    init_worker_logging();
+    tracing::info!(
+        "video-worker starting: mode={:?} codec={} socket={}",
+        worker_args.mode,
+        worker_args.choice,
+        worker_args.socket.display()
+    );
 
-    #[cfg(target_os = "linux")]
-    {
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(linux::run_linux(worker_args))
-    }
+    let res = {
+        #[cfg(target_os = "linux")]
+        {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(linux::run_linux(worker_args))
+        }
 
-    #[cfg(target_os = "macos")]
-    {
-        macos::run_macos(worker_args)
-    }
+        #[cfg(target_os = "macos")]
+        {
+            macos::run_macos(worker_args)
+        }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = worker_args;
-        bail!("gander-video-worker only supports Linux (Wayland) and macOS");
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = worker_args;
+            bail!("gander-video-worker only supports Linux (Wayland) and macOS");
+        }
+    };
+
+    if let Err(ref e) = res {
+        tracing::error!("video-worker exited with error: {e:#}");
     }
+    res
 }
 
 fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
