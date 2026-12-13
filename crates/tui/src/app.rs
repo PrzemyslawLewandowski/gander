@@ -309,6 +309,7 @@ impl App {
             match cmd {
                 ParsedCommand::Share => self.toggle_screen_share().await,
                 ParsedCommand::Stop => self.stop_active_video(true).await,
+                ParsedCommand::PickScreen => self.pick_screen().await,
                 ParsedCommand::Id => {
                     let id = self.p2p.local_id().to_string();
                     self.push_notice(NoticeLevel::Info, format!("Local EndpointId: {id}"));
@@ -417,7 +418,7 @@ impl App {
                 ParsedCommand::Help => {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "Commands: /share, /stop, /id, /add-peer <id>, /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
+                        "Commands: /share, /stop, /pick-screen, /id, /add-peer <id>, /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
                     );
                     self.scroll_from_bottom = 0;
                 }
@@ -530,6 +531,31 @@ impl App {
                 );
             }
         }
+    }
+
+    async fn pick_screen(&mut self) {
+        let token_path = self.paths.wayland_token_path();
+        if let Err(e) = std::fs::remove_file(&token_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.push_notice(
+                NoticeLevel::Error,
+                format!("Failed removing {}: {e}", token_path.display()),
+            );
+            return;
+        }
+
+        if self.worker.mode() == ShareMode::Sharing {
+            self.stop_active_video(true).await;
+            self.toggle_screen_share().await;
+        } else {
+            self.push_notice(
+                NoticeLevel::Info,
+                "Cleared saved screen selection — next /share (Ctrl+S) will prompt the picker.",
+            );
+            self.set_toast("Screen selection cleared");
+        }
+        self.scroll_from_bottom = 0;
     }
 
     async fn stop_active_video(&mut self, notify_peer: bool) {
@@ -967,6 +993,13 @@ mod tests {
         assert_eq!(unauthorized_notice_count(&app), 0);
         assert_eq!(app.pending_unauthorized_peer, None);
         assert_eq!(app.config.peer_id().unwrap(), Some(friend_id));
+
+        // `/pick-screen` removes any saved wayland_token cleanly.
+        let tok_path = app.paths.wayland_token_path();
+        std::fs::write(&tok_path, "dummy-token\n").unwrap();
+        assert!(tok_path.exists());
+        app.execute_input("/pick-screen").await;
+        assert!(!tok_path.exists());
 
         app.p2p.shutdown().await;
     }

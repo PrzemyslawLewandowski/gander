@@ -25,6 +25,12 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         needs_arg: false,
     },
     SlashCommand {
+        name: "/pick-screen",
+        usage: "/pick-screen",
+        description: "Clear saved screen selection and re-prompt picker",
+        needs_arg: false,
+    },
+    SlashCommand {
         name: "/id",
         usage: "/id",
         description: "Show your local EndpointId",
@@ -117,6 +123,7 @@ pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
 pub enum ParsedCommand<'a> {
     Share,
     Stop,
+    PickScreen,
     Id,
     AddPeer(&'a str),
     AcceptPeer(&'a str),
@@ -142,6 +149,7 @@ pub fn parse_command(input: &str) -> Option<ParsedCommand<'_>> {
     let parsed = match cmd.to_ascii_lowercase().as_str() {
         "/share" => ParsedCommand::Share,
         "/stop" => ParsedCommand::Stop,
+        "/pick-screen" => ParsedCommand::PickScreen,
         "/id" => ParsedCommand::Id,
         "/add-peer" => ParsedCommand::AddPeer(arg),
         "/accept-peer" => ParsedCommand::AcceptPeer(arg),
