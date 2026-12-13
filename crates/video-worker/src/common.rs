@@ -37,11 +37,20 @@ pub fn parser_element(codec: Codec) -> &'static str {
     }
 }
 
-pub fn codec_caps_str(codec: Codec) -> &'static str {
+pub fn codec_caps(codec: Codec) -> gst::Caps {
     match codec {
-        Codec::Av1 => "video/x-av1,stream-format=obu-stream,alignment=frame",
-        Codec::Hevc => "video/x-h265,stream-format=byte-stream,alignment=au",
-        Codec::H264 => "video/x-h264,stream-format=byte-stream,alignment=au",
+        Codec::Av1 => gst::Caps::builder("video/x-av1")
+            .field("stream-format", "obu-stream")
+            .field("alignment", "frame")
+            .build(),
+        Codec::Hevc => gst::Caps::builder("video/x-h265")
+            .field("stream-format", "byte-stream")
+            .field("alignment", "au")
+            .build(),
+        Codec::H264 => gst::Caps::builder("video/x-h264")
+            .field("stream-format", "byte-stream")
+            .field("alignment", "au")
+            .build(),
     }
 }
 
@@ -105,7 +114,7 @@ pub fn force_keyframe(appsink: &AppSink) {
 }
 
 /// Retrieve and configure `appsrc name=src` for low-latency live frame injection.
-pub fn get_appsrc(pipeline: &gst::Pipeline) -> Result<AppSrc> {
+pub fn get_appsrc(pipeline: &gst::Pipeline, codec: Codec) -> Result<AppSrc> {
     let src_el = pipeline
         .by_name("src")
         .context("pipeline missing `appsrc name=src`")?;
@@ -115,6 +124,7 @@ pub fn get_appsrc(pipeline: &gst::Pipeline) -> Result<AppSrc> {
     appsrc.set_is_live(true);
     appsrc.set_format(gst::Format::Time);
     appsrc.set_do_timestamp(true);
+    appsrc.set_caps(Some(&codec_caps(codec)));
     Ok(appsrc)
 }
 
@@ -268,6 +278,38 @@ mod tests {
             saw_upstream.load(Ordering::Relaxed),
             "ForceKeyUnit event should travel upstream from appsink to source"
         );
+        let _ = pipeline.set_state(gst::State::Null);
+    }
+
+    #[test]
+    fn rx_appsrc_to_parser_accepts_hevc_without_unfixed_caps_error() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("appsrc name=src ! h265parse ! fakesink sync=false")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let appsrc = get_appsrc(&pipeline, Codec::Hevc).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        // Minimal HEVC Annex-B AUD/VPS-like byte-stream buffer to exercise caps negotiation.
+        push_frame_to_appsrc(&appsrc, 0, &[0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50]);
+        let _ = appsrc.end_of_stream();
+
+        let bus = pipeline.bus().unwrap();
+        while let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(500)) {
+            use gst::MessageView;
+            match msg.view() {
+                MessageView::Error(err) => {
+                    panic!(
+                        "unexpected GStreamer error on RX appsrc->h265parse: {} ({:?})",
+                        err.error(),
+                        err.debug()
+                    );
+                }
+                MessageView::Eos(..) => break,
+                _ => {}
+            }
+        }
         let _ = pipeline.set_state(gst::State::Null);
     }
 }

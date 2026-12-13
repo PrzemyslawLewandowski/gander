@@ -1,6 +1,6 @@
 use crate::common::{
-    WorkerArgs, WorkerMode, attach_appsink, codec_caps_str, get_appsrc, parser_element,
-    run_ipc_pipeline_loop, sw_decoder_element, sw_encoder_element,
+    WorkerArgs, WorkerMode, attach_appsink, get_appsrc, parser_element, run_ipc_pipeline_loop,
+    sw_decoder_element, sw_encoder_element,
 };
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::PersistMode;
@@ -131,7 +131,6 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
 
 async fn run_rx(args: WorkerArgs) -> Result<()> {
     let parse = parser_element(args.choice.codec);
-    let caps = codec_caps_str(args.choice.codec);
     let dec = if args.choice.hw {
         match args.choice.codec {
             Codec::Av1 => "vaav1dec".to_string(),
@@ -146,14 +145,14 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
     };
 
     let pipeline_str = format!(
-        "appsrc name=src ! {caps} ! {parse} ! {dec} ! waylandsink fullscreen=true sync=false"
+        "appsrc name=src ! {parse} ! {dec} ! waylandsink fullscreen=true sync=false"
     );
     tracing::info!("linux RX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
-    let appsrc = get_appsrc(&pipeline)?;
+    let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
     let (_tx, rx) = mpsc::channel(1);
     run_ipc_pipeline_loop(&args.socket, pipeline, None, Some(appsrc), rx, None).await
 }

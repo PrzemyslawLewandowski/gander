@@ -1,6 +1,6 @@
 use crate::common::{
-    WorkerArgs, WorkerMode, attach_appsink, codec_caps_str, get_appsrc, parser_element,
-    run_ipc_pipeline_loop, sw_decoder_element, sw_encoder_element,
+    WorkerArgs, WorkerMode, attach_appsink, get_appsrc, parser_element, run_ipc_pipeline_loop,
+    sw_decoder_element, sw_encoder_element,
 };
 use anyhow::{Result, bail};
 use gander_core::codec::Codec;
@@ -138,7 +138,6 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
     let parse = parser_element(args.choice.codec);
-    let caps = codec_caps_str(args.choice.codec);
     let dec = if args.choice.hw {
         "vtdec_hw".to_string()
     } else {
@@ -149,13 +148,13 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     };
 
     let pipeline_str = format!(
-        "appsrc name=src ! {caps} ! {parse} ! {dec} ! osxvideosink name=vsink sync=false"
+        "appsrc name=src ! {parse} ! {dec} ! osxvideosink name=vsink sync=false"
     );
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
-    let appsrc = get_appsrc(&pipeline)?;
+    let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
     let (close_tx, close_rx) = mpsc::unbounded_channel::<()>();
 
     let frame = NSScreen::mainScreen(mtm)

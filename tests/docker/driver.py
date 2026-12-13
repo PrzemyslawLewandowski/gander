@@ -68,6 +68,7 @@ class HeadlessPeer:
             bufsize=1,
         )
         self.events: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.buffered: list[dict[str, Any]] = []
         self.last_conn_state: str | None = None
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
@@ -92,19 +93,22 @@ class HeadlessPeer:
         self.proc.stdin.flush()
 
     def wait_for(self, pred, timeout: float = 15.0, desc: str = "event") -> dict[str, Any]:
+        for idx, ev in enumerate(self.buffered):
+            if pred(ev):
+                return self.buffered.pop(idx)
+
         deadline = time.monotonic() + timeout
-        seen: list[dict[str, Any]] = []
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
-                    f"[{self.service}] timed out waiting for {desc}; saw: {seen[-6:]}"
+                    f"[{self.service}] timed out waiting for {desc}; saw: {self.buffered[-6:]}"
                 )
             try:
                 ev = self.events.get(timeout=min(remaining, 0.5))
-                seen.append(ev)
                 if pred(ev):
                     return ev
+                self.buffered.append(ev)
             except queue.Empty:
                 if self.proc.poll() is not None:
                     err = self.proc.stderr.read() if self.proc.stderr else ""
