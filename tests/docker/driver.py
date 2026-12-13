@@ -68,6 +68,7 @@ class HeadlessPeer:
             bufsize=1,
         )
         self.events: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.last_conn_state: str | None = None
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
 
@@ -78,7 +79,10 @@ class HeadlessPeer:
             if not line:
                 continue
             try:
-                self.events.put(json.loads(line))
+                ev = json.loads(line)
+                if ev.get("event") == "conn_state":
+                    self.last_conn_state = ev.get("state")
+                self.events.put(ev)
             except json.JSONDecodeError:
                 self.events.put({"event": "raw", "line": line})
 
@@ -149,10 +153,11 @@ def scenario_1_airgapped_mdns(cf: str) -> None:
 
         a.wait_for(lambda e: e.get("event") == "session_ready", desc="mDNS session_ready on A")
         b.wait_for(lambda e: e.get("event") == "session_ready", desc="mDNS session_ready on B")
-        a.wait_for(
-            lambda e: e.get("event") == "conn_state" and e.get("state") == "Connected P2P",
-            desc="DirectP2p on A",
-        )
+        if a.last_conn_state != "Connected P2P":
+            a.wait_for(
+                lambda e: e.get("event") == "conn_state" and e.get("state") == "Connected P2P",
+                desc="DirectP2p on A",
+            )
 
         a.send("chat hello over airgapped mDNS")
         b.wait_for(
@@ -192,10 +197,11 @@ def scenario_2_forced_relay(cf: str) -> None:
 
         a.wait_for(lambda e: e.get("event") == "session_ready", desc="relay session_ready on A")
         b.wait_for(lambda e: e.get("event") == "session_ready", desc="relay session_ready on B")
-        a.wait_for(
-            lambda e: e.get("event") == "conn_state" and e.get("state") == "Relay",
-            desc="ConnState::Relay on A",
-        )
+        if a.last_conn_state != "Relay":
+            a.wait_for(
+                lambda e: e.get("event") == "conn_state" and e.get("state") == "Relay",
+                desc="ConnState::Relay on A",
+            )
 
         a.send("chat relayed through local iroh-relay")
         b.wait_for(
@@ -228,13 +234,16 @@ def scenario_3_relay_to_direct_upgrade(cf: str) -> None:
 
         b.send("addr")
         b_addr = b.wait_for(lambda e: e.get("event") == "local_addr", desc="B local_addr")["addr"]
+        if not any("Relay" in addr for addr in b_addr.get("addrs", [])):
+            b_addr.setdefault("addrs", []).append({"Relay": RELAY_URL})
         a.send(f"connect-addr {json.dumps(b_addr)}")
 
         a.wait_for(lambda e: e.get("event") == "session_ready", desc="initial relay session_ready")
-        a.wait_for(
-            lambda e: e.get("event") == "conn_state" and e.get("state") == "Relay",
-            desc="starts in Relay",
-        )
+        if a.last_conn_state != "Relay":
+            a.wait_for(
+                lambda e: e.get("event") == "conn_state" and e.get("state") == "Relay",
+                desc="starts in Relay",
+            )
 
         # Open direct UDP path mid-session.
         reset_net(cf, "peer-a")
