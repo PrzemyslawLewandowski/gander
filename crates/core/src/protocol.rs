@@ -1,0 +1,288 @@
+use crate::codec::{Capabilities, CodecChoice};
+use anyhow::{Context, Result, bail};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use uuid::Uuid;
+
+/// Application-Layer Protocol Negotiation identifier for gander over iroh QUIC.
+pub const ALPN: &[u8] = b"gander/1";
+
+/// Leading byte written on each opened bi-stream to identify its purpose.
+pub const STREAM_CONTROL: u8 = 0x01;
+pub const STREAM_VIDEO: u8 = 0x02;
+
+/// Video frame bitflags.
+pub const FRAME_FLAG_KEYFRAME: u8 = 0x01;
+
+/// Packet tag for raw binary video frames (used on both QUIC datagrams and the video stream).
+pub const VIDEO_FRAME_TAG: u8 = 0x07;
+/// Binary header length: 1 byte tag + 8 byte seq + 8 byte pts_ns + 1 byte flags = 18 bytes.
+pub const VIDEO_FRAME_HEADER_LEN: usize = 18;
+
+pub const MAX_CONTROL_LEN: usize = 1024 * 1024; // 1 MiB
+pub const MAX_VIDEO_FRAME_LEN: usize = 16 * 1024 * 1024; // 16 MiB
+
+const TAG_CAPABILITIES: u8 = 0x01;
+const TAG_CHAT_MSG: u8 = 0x02;
+const TAG_ACK: u8 = 0x03;
+const TAG_START_SHARE: u8 = 0x04;
+const TAG_STOP_SHARE: u8 = 0x05;
+const TAG_REQUEST_KEYFRAME: u8 = 0x06;
+
+/// Reliable control & chat messages exchanged on `STREAM_CONTROL`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlMessage {
+    Capabilities(Capabilities),
+    ChatMsg {
+        id: Uuid,
+        ts: u64,
+        body: String,
+    },
+    Ack {
+        id: Uuid,
+        ts: u64,
+    },
+    StartShare {
+        codec: CodecChoice,
+        fps: u32,
+        width: u32,
+        height: u32,
+    },
+    StopShare,
+    RequestKeyframe,
+}
+
+impl ControlMessage {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::Capabilities(_) => TAG_CAPABILITIES,
+            Self::ChatMsg { .. } => TAG_CHAT_MSG,
+            Self::Ack { .. } => TAG_ACK,
+            Self::StartShare { .. } => TAG_START_SHARE,
+            Self::StopShare => TAG_STOP_SHARE,
+            Self::RequestKeyframe => TAG_REQUEST_KEYFRAME,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChatPayload {
+    id: Uuid,
+    ts: u64,
+    body: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AckPayload {
+    id: Uuid,
+    ts: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StartSharePayload {
+    codec: CodecChoice,
+    fps: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Write a framed `ControlMessage` as `[u8 tag][u32 be len][payload]`.
+pub async fn write_control_msg<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &ControlMessage,
+) -> Result<()> {
+    let payload: Vec<u8> = match msg {
+        ControlMessage::Capabilities(caps) => serde_json::to_vec(caps)?,
+        ControlMessage::ChatMsg { id, ts, body } => serde_json::to_vec(&ChatPayload {
+            id: *id,
+            ts: *ts,
+            body: body.clone(),
+        })?,
+        ControlMessage::Ack { id, ts } => serde_json::to_vec(&AckPayload { id: *id, ts: *ts })?,
+        ControlMessage::StartShare {
+            codec,
+            fps,
+            width,
+            height,
+        } => serde_json::to_vec(&StartSharePayload {
+            codec: *codec,
+            fps: *fps,
+            width: *width,
+            height: *height,
+        })?,
+        ControlMessage::StopShare | ControlMessage::RequestKeyframe => Vec::new(),
+    };
+
+    if payload.len() > MAX_CONTROL_LEN {
+        bail!(
+            "control message payload too large ({} > {})",
+            payload.len(),
+            MAX_CONTROL_LEN
+        );
+    }
+
+    let mut header = [0u8; 5];
+    header[0] = msg.tag();
+    header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    if !payload.is_empty() {
+        writer.write_all(&payload).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Read the next framed `ControlMessage`. Returns `Ok(None)` on clean EOF.
+pub async fn read_control_msg<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<ControlMessage>> {
+    let mut header = [0u8; 5];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e).context("failed reading control header"),
+    }
+
+    let tag = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > MAX_CONTROL_LEN {
+        bail!("incoming control message too large ({len} > {MAX_CONTROL_LEN})");
+    }
+
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader
+            .read_exact(&mut payload)
+            .await
+            .context("failed reading control payload")?;
+    }
+
+    let msg = match tag {
+        TAG_CAPABILITIES => ControlMessage::Capabilities(serde_json::from_slice(&payload)?),
+        TAG_CHAT_MSG => {
+            let p: ChatPayload = serde_json::from_slice(&payload)?;
+            ControlMessage::ChatMsg {
+                id: p.id,
+                ts: p.ts,
+                body: p.body,
+            }
+        }
+        TAG_ACK => {
+            let p: AckPayload = serde_json::from_slice(&payload)?;
+            ControlMessage::Ack { id: p.id, ts: p.ts }
+        }
+        TAG_START_SHARE => {
+            let p: StartSharePayload = serde_json::from_slice(&payload)?;
+            ControlMessage::StartShare {
+                codec: p.codec,
+                fps: p.fps,
+                width: p.width,
+                height: p.height,
+            }
+        }
+        TAG_STOP_SHARE => ControlMessage::StopShare,
+        TAG_REQUEST_KEYFRAME => ControlMessage::RequestKeyframe,
+        other => bail!("unknown control message tag 0x{other:02x}"),
+    };
+
+    Ok(Some(msg))
+}
+
+/// Encoded video frame transmitted over either a QUIC datagram (when `<= max_datagram_size`)
+/// or the dedicated `STREAM_VIDEO` QUIC stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFrame {
+    pub seq: u64,
+    pub pts_ns: u64,
+    pub flags: u8,
+    pub data: Bytes,
+}
+
+impl VideoFrame {
+    pub fn is_keyframe(&self) -> bool {
+        (self.flags & FRAME_FLAG_KEYFRAME) != 0
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        VIDEO_FRAME_HEADER_LEN + self.data.len()
+    }
+
+    /// Encode into raw binary bytes suitable for a QUIC datagram or length-prefixed stream record.
+    pub fn encode_bytes(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(self.encoded_len());
+        buf.put_u8(VIDEO_FRAME_TAG);
+        buf.put_u64(self.seq);
+        buf.put_u64(self.pts_ns);
+        buf.put_u8(self.flags);
+        buf.put_slice(&self.data);
+        buf.freeze()
+    }
+
+    /// Decode raw binary bytes received from a QUIC datagram or stream frame.
+    pub fn decode_bytes(mut raw: Bytes) -> Result<Self> {
+        if raw.len() < VIDEO_FRAME_HEADER_LEN {
+            bail!(
+                "video frame too short ({} < {})",
+                raw.len(),
+                VIDEO_FRAME_HEADER_LEN
+            );
+        }
+        let tag = raw.get_u8();
+        if tag != VIDEO_FRAME_TAG {
+            bail!("invalid video frame tag 0x{tag:02x}");
+        }
+        let seq = raw.get_u64();
+        let pts_ns = raw.get_u64();
+        let flags = raw.get_u8();
+        Ok(Self {
+            seq,
+            pts_ns,
+            flags,
+            data: raw,
+        })
+    }
+}
+
+/// Write a length-prefixed `VideoFrame` onto `STREAM_VIDEO`.
+pub async fn write_video_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &VideoFrame,
+) -> Result<()> {
+    let encoded = frame.encode_bytes();
+    if encoded.len() > MAX_VIDEO_FRAME_LEN {
+        bail!(
+            "video frame too large ({} > {})",
+            encoded.len(),
+            MAX_VIDEO_FRAME_LEN
+        );
+    }
+    writer.write_all(&(encoded.len() as u32).to_be_bytes()).await?;
+    writer.write_all(&encoded).await?;
+    Ok(())
+}
+
+/// Read the next length-prefixed `VideoFrame` from `STREAM_VIDEO`. Returns `Ok(None)` on EOF.
+pub async fn read_video_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<VideoFrame>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e).context("failed reading video frame length"),
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_VIDEO_FRAME_LEN {
+        bail!("incoming video frame too large ({len} > {MAX_VIDEO_FRAME_LEN})");
+    }
+
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .context("failed reading video frame payload")?;
+    let frame = VideoFrame::decode_bytes(Bytes::from(buf))?;
+    Ok(Some(frame))
+}
