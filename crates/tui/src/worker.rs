@@ -330,3 +330,31 @@ async fn run_uds_bridge(
         _ = read_task => {}
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_stop_cleans_up_socket_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_roots(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("run"),
+        );
+        paths.ensure_dirs().unwrap();
+
+        let sock = paths.worker_socket_path(9999, 1);
+        std::fs::write(&sock, b"").unwrap();
+        assert!(sock.exists());
+
+        let (mut mgr, _rx) = VideoWorkerManager::new(paths);
+        mgr.socket_path = Some(sock.clone());
+        mgr.mode = ShareMode::Viewing;
+        mgr.stop().await;
+
+        assert!(!sock.exists());
+        assert_eq!(mgr.mode(), ShareMode::Idle);
+    }
+}

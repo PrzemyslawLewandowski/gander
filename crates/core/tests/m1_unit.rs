@@ -211,6 +211,9 @@ fn config_and_secret_key_persistence() {
 
     let reloaded = AppConfig::load_or_init(&paths).unwrap();
     assert_eq!(reloaded.peer_id().unwrap(), Some(peer));
+
+    assert!(paths.tui_log_path().ends_with("gander.log"));
+    assert!(paths.worker_log_path().ends_with("video-worker.log"));
 }
 
 #[tokio::test]

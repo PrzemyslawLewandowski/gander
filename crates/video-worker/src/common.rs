@@ -226,3 +226,48 @@ pub async fn run_ipc_pipeline_loop(
     let _ = pipeline.set_state(gst::State::Null);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_keyframe_sends_upstream_on_appsink() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("videotestsrc name=src num-buffers=5 ! appsink name=sink")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let src = pipeline.by_name("src").unwrap();
+        let sink = pipeline
+            .by_name("sink")
+            .unwrap()
+            .downcast::<AppSink>()
+            .unwrap();
+
+        let saw_upstream = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_upstream);
+        src.static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+                if let Some(gst::PadProbeData::Event(ref ev)) = info.data
+                    && ev.type_() == gst::EventType::CustomUpstream
+                {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let _ = pipeline.state(gst::ClockTime::from_mseconds(500));
+        force_keyframe(&sink);
+        assert!(
+            saw_upstream.load(Ordering::Relaxed),
+            "ForceKeyUnit event should travel upstream from appsink to source"
+        );
+        let _ = pipeline.set_state(gst::State::Null);
+    }
+}
