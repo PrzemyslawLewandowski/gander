@@ -18,11 +18,11 @@ flowchart LR
     subgraph Local["Local Machine"]
         TUI["gander (crates/tui)<br/>ratatui + tokio"]
         CORE["gander-core (crates/core)<br/>iroh 1.x + JSONL + Outbox + Codecs"]
-        DISK[("~/.config/gander/{secret.key,config.toml,wayland_token}<br/>~/.local/share/gander/history.jsonl")]
+        DISK[("Config & Data<br/>secret.key, config.toml, history.jsonl")]
         VW["gander-video-worker (crates/video-worker)<br/>At most 1 active (TX or RX)"]
         TUI --> CORE
         CORE --> DISK
-        TUI <-->|"Unix Domain Socket<br/>(Frames / ForceKeyframe / Stop)"| VW
+        TUI <-->|"UDS (Unix) / Named Pipe (Windows)<br/>(Frames / ForceKeyframe / Stop)"| VW
     end
 
     subgraph Network["iroh 1.x QUIC (ALPN: gander/1)"]
@@ -40,7 +40,7 @@ flowchart LR
 1. **HW-First Codec Negotiation + CPU-Saving Software Fallback + Benchmarking**:
    - Priority order: `AV1-HW > HEVC-HW > H264-HW > H264-SW` (when `allow_sw_fallback = true`).
    - Software fallback caps resolution (`sw_max_height = 1080`), framerate (`sw_fps = 24`), threads (`sw_threads = 2`), and bitrate (`sw_bitrate_kbps = 2500`) using `x264enc speed-preset=ultrafast tune=zerolatency bframes=0` (or `openh264enc`) → `avdec_h264 max-threads=2` (or `openh264dec`).
-   - **Startup HW warning**: If `--probe` finds missing HW encoders or decoders, `gander` displays a prominent warning in the TUI with exact platform install hints (`gst-plugin-va` + Intel VA driver on Linux; GStreamer VideoToolbox plugins on macOS).
+   - **Startup HW warning**: If `--probe` finds missing HW encoders or decoders, `gander` displays a prominent warning in the TUI with exact platform install hints (`gst-plugin-va` + Intel VA driver on Linux; GStreamer VideoToolbox plugins on macOS; GStreamer MSVC complete runtime + GPU drivers on Windows).
    - **Benchmarking & measurement**:
      - `gander-video-worker --bench [--duration 5]` runs synthetic 1080p test loops across all available HW and SW codecs and prints FPS, avg frame latency, encoded bitrate, and CPU%.
      - Live `/stats` command in TUI displays active transport metrics (datagram vs stream frames, drop count, avg frame size, effective bitrate, FPS).
@@ -86,12 +86,12 @@ flowchart LR
 - `.gitignore` — ignores `/target`, `*.sock`, `.DS_Store`.
 
 ### `crates/core` (`gander-core`)
-- `src/paths.rs` — `~/.config/gander/{secret.key,config.toml,wayland_token}`, `~/.local/share/gander/history.jsonl`, runtime UDS socket path.
+- `src/paths.rs` — `~/.config/gander/...` & `~/.local/share/gander/...` (Unix) or `%APPDATA%\gander` & `%LOCALAPPDATA%\gander` (Windows), plus runtime UDS / Named Pipe path.
 - `src/config.rs` — `AppConfig`, `VideoConfig` (`fps`, `bitrate_kbps`, `allow_sw_fallback`, `sw_fps`, `sw_max_height`, `sw_bitrate_kbps`, `sw_threads`, `force_codec`), `secret.key` load/generate.
 - `src/codec.rs` — `Codec`, `CodecChoice`, `Capabilities`, directional `negotiate`, `missing_hw_warning`.
 - `src/storage.rs` — append-only JSONL `ChatStore` + UUIDv7 + `Outbox` reconstruction + deduplication + `Ack`.
 - `src/protocol.rs` — `ALPN = b"gander/1"`, `ControlMessage`, binary `VideoFrame` stream & datagram framing.
-- `src/ipc.rs` — binary Unix Domain Socket `IpcMessage` framing.
+- `src/ipc.rs` — binary UDS / Named Pipe `IpcMessage` framing.
 - `src/net.rs` *(M2)* — `P2pNode` over `iroh` 1.x (`presets::N0` + `MdnsAddressLookup`), 1-on-1 auth, tie-breaking, dual stream + datagrams, `TransportStats`.
 
 ### `crates/tui` (`gander-tui`, binary `gander`) *(M3)*
