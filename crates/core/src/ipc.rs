@@ -9,7 +9,8 @@ const IPC_TAG_STOP: u8 = 0x03;
 const IPC_TAG_VIEWER_CLOSED: u8 = 0x04;
 const IPC_TAG_ERROR: u8 = 0x05;
 
-/// Binary IPC messages exchanged between `gander` (TUI) and `gander-video-worker` over UDS.
+/// Binary IPC messages exchanged between `gander` (TUI) and `gander-video-worker`
+/// over a Unix Domain Socket (Linux/macOS) or Named Pipe (Windows).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcMessage {
     VideoFrame {
@@ -83,7 +84,12 @@ pub async fn read_ipc_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
     let mut header = [0u8; 5];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::UnexpectedEof
+                || e.kind() == std::io::ErrorKind::BrokenPipe =>
+        {
+            return Ok(None);
+        }
         Err(e) => return Err(e).context("failed reading IPC header"),
     }
 

@@ -277,8 +277,7 @@ async fn protocol_and_ipc_framing_roundtrips() {
     assert_eq!(read_video_frame(&mut vr).await.unwrap(), Some(frame));
     assert_eq!(read_video_frame(&mut vr).await.unwrap(), None);
 
-    // 3. IPC messages over real UnixStream pair.
-    let (mut a, mut b) = tokio::net::UnixStream::pair().unwrap();
+    // 3. IPC messages over real platform IPC transport (UnixStream on Unix, Named Pipe on Windows).
     let ipc_msgs = vec![
         IpcMessage::VideoFrame {
             pts_ns: 123_456,
@@ -291,17 +290,49 @@ async fn protocol_and_ipc_framing_roundtrips() {
         IpcMessage::Stop,
     ];
 
-    let send_ipc = ipc_msgs.clone();
-    let ipc_writer = tokio::spawn(async move {
-        for m in &send_ipc {
-            write_ipc_msg(&mut a, m).await.unwrap();
-        }
-    });
+    #[cfg(unix)]
+    {
+        let (mut a, mut b) = tokio::net::UnixStream::pair().unwrap();
+        let send_ipc = ipc_msgs.clone();
+        let ipc_writer = tokio::spawn(async move {
+            for m in &send_ipc {
+                write_ipc_msg(&mut a, m).await.unwrap();
+            }
+        });
 
-    for expected in &ipc_msgs {
-        let got = read_ipc_msg(&mut b).await.unwrap().unwrap();
-        assert_eq!(&got, expected);
+        for expected in &ipc_msgs {
+            let got = read_ipc_msg(&mut b).await.unwrap().unwrap();
+            assert_eq!(&got, expected);
+        }
+        assert!(read_ipc_msg(&mut b).await.unwrap().is_none());
+        ipc_writer.await.unwrap();
     }
-    assert!(read_ipc_msg(&mut b).await.unwrap().is_none());
-    ipc_writer.await.unwrap();
+
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        let pipe_name = format!(r"\\.\pipe\gander-test-ipc-{}", std::process::id());
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+            .unwrap();
+        let mut client = ClientOptions::new().open(&pipe_name).unwrap();
+        server.connect().await.unwrap();
+
+        let send_ipc = ipc_msgs.clone();
+        let ipc_writer = tokio::spawn(async move {
+            for m in &send_ipc {
+                write_ipc_msg(&mut client, m).await.unwrap();
+            }
+        });
+
+        for expected in &ipc_msgs {
+            let got = read_ipc_msg(&mut server).await.unwrap().unwrap();
+            assert_eq!(&got, expected);
+        }
+        assert!(read_ipc_msg(&mut server).await.unwrap().is_none());
+        ipc_writer.await.unwrap();
+    }
 }

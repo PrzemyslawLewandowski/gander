@@ -5,6 +5,8 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod probe;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use anyhow::{Context, Result, bail};
 use common::{WorkerArgs, WorkerMode};
@@ -95,10 +97,15 @@ fn main() -> Result<()> {
             macos::run_macos(worker_args)
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            windows::run_windows(worker_args)
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = worker_args;
-            bail!("gander-video-worker only supports Linux (Wayland) and macOS");
+            bail!("gander-video-worker only supports Linux (Wayland), macOS, and Windows 11");
         }
     };
 

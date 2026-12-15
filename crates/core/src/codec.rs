@@ -218,6 +218,8 @@ pub fn missing_hw_warning(caps: &Capabilities) -> Option<String> {
 
     let install_hint = if cfg!(target_os = "macos") {
         "Install GStreamer with VideoToolbox support (e.g., `brew install gstreamer`)."
+    } else if cfg!(target_os = "windows") {
+        "Install the official GStreamer MSVC complete runtime and up-to-date GPU drivers (Direct3D 12/11, Media Foundation, or NVENC/QSV/AMF plugins)."
     } else {
         "Install GStreamer VA-API plugins and Intel media driver (e.g., `sudo pacman -S gst-plugin-va intel-media-driver`)."
     };

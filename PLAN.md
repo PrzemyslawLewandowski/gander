@@ -2,11 +2,11 @@
 
 ## Goal Description
 
-Build `gander`, an ultra-lightweight 1-on-1 P2P terminal messenger and native fullscreen screen-sharing tool in Rust targeting **Linux (Intel + Wayland)** and **macOS (Apple Silicon)**.
+Build `gander`, an ultra-lightweight 1-on-1 P2P terminal messenger and native fullscreen screen-sharing tool in Rust targeting **Linux (Intel + Wayland)**, **macOS (Apple Silicon)**, and **Windows 11**.
 
 The workspace is split into three crates to keep idle memory and startup overhead minimal:
 - **`crates/core` (`gander-core`)**: Wire protocol, `iroh` 1.x P2P networking (N0 relay + LAN mDNS discovery), append-only `JSONL` chat log with offline outbox queue, config/key persistence, and directional hardware+software codec negotiation.
-- **`crates/tui` (`gander-tui`, binary `gander`)**: Minimalist `ratatui` + `crossterm` + `tokio` terminal UI managing the `iroh` connection, chat viewport, desktop notifications, clipboard copy, CLI setup flags (`--id`, `--add-peer`), interactive `/` command matcher, and on-demand lifecycle of `gander-video-worker` over a Unix Domain Socket. Does **not** link GStreamer.
+- **`crates/tui` (`gander-tui`, binary `gander`)**: Minimalist `ratatui` + `crossterm` + `tokio` terminal UI managing the `iroh` connection, chat viewport, desktop notifications, clipboard copy, CLI setup flags (`--id`, `--add-peer`), interactive `/` command matcher, and on-demand lifecycle of `gander-video-worker` over a Unix Domain Socket (Linux/macOS) or Named Pipe (Windows). Does **not** link GStreamer.
 - **`crates/video-worker` (`gander-video-worker`, binary `gander-video-worker`)**: Ephemeral GStreamer 1.28+ helper process spawned only for `--probe` (startup), `--bench` (codec benchmarking), or active TX/RX screen-sharing sessions, handling hardware-first encoding/decoding (with CPU-friendly software H.264 fallback) and native fullscreen rendering.
 
 ---
@@ -46,6 +46,7 @@ flowchart LR
      - Live `/stats` command in TUI displays active transport metrics (datagram vs stream frames, drop count, avg frame size, effective bitrate, FPS).
 2. **Linux Wayland RX**: Pure `waylandsink fullscreen=true` (zero extra GUI deps; compositor handles window close/fullscreen toggle, plus TUI `/stop` or `Ctrl+S` stops viewing/sharing).
 3. **macOS RX**: Hosts `osxvideosink` inside a minimal Cocoa `NSWindow` (`gst::macos_main` + `objc2-app-kit` + `GstVideoOverlay`) to enter fullscreen immediately and capture `F` (toggle fullscreen) and `Esc` (close viewer & send `StopShare`).
+4. **Windows 11 TX & RX**: Captures via `d3d12screencapturesrc` / `d3d11screencapturesrc` with HW-first encoders (`d3d12*`, `nv*`, `qsv*`, `amf*`, `mf*`) and SW H.264 fallback; RX hosts `d3d12videosink` / `d3d11videosink` inside a native Win32 borderless fullscreen window (`windows-sys` + `GstVideoOverlay`) with `F` (toggle fullscreen) and `Esc` (close viewer & send `StopShare`). Communicates with `gander` over a local Windows Named Pipe (`\\.\pipe\gander-<pid>-<seq>`).
 4. **Two Streams + Datagrams on Single `iroh::Connection`**:
    - Stream #1 (reliable `bi` stream): `Capabilities`, `ChatMsg`, `Ack`, `StartShare`, `StopShare`, `RequestKeyframe`.
    - Stream #2 (dedicated video stream) + QUIC Datagram fast-path for small frames (`<= max_datagram_size()`): avoids QUIC-level head-of-line blocking on chat while collecting live transport metrics.
@@ -106,3 +107,4 @@ flowchart LR
 - `src/bench.rs` — synthetic 1080p HW/SW codec benchmark table.
 - `src/linux.rs` — Wayland `ashpd` portal + `restore_token`, `pipewiresrc` + VA/SW TX, `waylandsink fullscreen=true` RX.
 - `src/macos.rs` — `gst::macos_main`, `macosscreencapturesrc` + VT/SW TX, fullscreen `NSWindow` + `osxvideosink` (`F`/`Esc`) RX.
+- `src/windows.rs` — `d3d12screencapturesrc`/`d3d11screencapturesrc` + D3D12/NVENC/QSV/AMF/MF/SW TX, borderless fullscreen Win32 `HWND` + `d3d12videosink`/`d3d11videosink` (`F`/`Esc`) RX.

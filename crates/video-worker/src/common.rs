@@ -12,8 +12,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::mpsc;
 
 /// Outcome of running a single GStreamer pipeline against an active UDS IPC stream.
@@ -217,15 +220,19 @@ fn tx_frames_count(counter: &Option<Arc<AtomicU64>>) -> u64 {
         .unwrap_or(0)
 }
 
-/// Run a GStreamer pipeline against an already-connected UDS IPC stream and return why it stopped.
+/// Run a GStreamer pipeline against an already-connected IPC stream and return why it stopped.
 /// Unlike [`run_ipc_pipeline_loop`], bus errors are returned to the caller instead of immediately
 /// writing `IpcMessage::Error` so Linux TX can transparently retry transient portal startup races.
-pub async fn run_pipeline_on_ipc(
-    reader: &mut OwnedReadHalf,
-    writer: &mut OwnedWriteHalf,
+pub async fn run_pipeline_on_ipc<R, W>(
+    reader: &mut R,
+    writer: &mut W,
     pipeline: gst::Pipeline,
     mut opts: PipelineRunOpts,
-) -> Result<PipelineStopReason> {
+) -> Result<PipelineStopReason>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let bus = pipeline
         .bus()
         .ok_or_else(|| anyhow::anyhow!("pipeline has no GStreamer bus"))?;
@@ -384,7 +391,8 @@ pub async fn run_pipeline_on_ipc(
     Ok(reason)
 }
 
-/// Run the shared UDS IPC + GStreamer bus loop for TX or RX pipelines.
+/// Connect to the worker IPC endpoint (UDS on Unix, Named Pipe on Windows) and run the
+/// shared IPC + GStreamer bus loop for TX or RX pipelines.
 pub async fn run_ipc_pipeline_loop(
     socket_path: &PathBuf,
     pipeline: gst::Pipeline,
@@ -393,10 +401,19 @@ pub async fn run_ipc_pipeline_loop(
     out_rx: mpsc::Receiver<IpcMessage>,
     extra_stop_rx: Option<mpsc::UnboundedReceiver<()>>,
 ) -> Result<()> {
-    let stream = UnixStream::connect(socket_path)
-        .await
-        .with_context(|| format!("failed to connect to UDS {}", socket_path.display()))?;
-    let (mut reader, mut writer) = stream.into_split();
+    #[cfg(unix)]
+    let (mut reader, mut writer) = {
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .with_context(|| format!("failed to connect to UDS {}", socket_path.display()))?;
+        stream.into_split()
+    };
+
+    #[cfg(windows)]
+    let (mut reader, mut writer) = {
+        let client = connect_named_pipe(socket_path).await?;
+        tokio::io::split(client)
+    };
 
     let reason = run_pipeline_on_ipc(
         &mut reader,
@@ -418,6 +435,31 @@ pub async fn run_ipc_pipeline_loop(
         let _ = write_ipc_msg(&mut writer, &IpcMessage::Error(message)).await;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+async fn connect_named_pipe(
+    pipe_path: &PathBuf,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match ClientOptions::new().open(pipe_path) {
+            Ok(client) => return Ok(client),
+            Err(e)
+                if (e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    || e.kind() == std::io::ErrorKind::NotFound)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to connect to named pipe {}", pipe_path.display())
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -499,9 +541,9 @@ mod tests {
     #[tokio::test]
     async fn paused_settle_waits_full_duration_despite_request_keyframe_then_streams() {
         gst::init().unwrap();
-        let (peer_stream, worker_stream) = UnixStream::pair().unwrap();
-        let (mut peer_reader, mut peer_writer) = peer_stream.into_split();
-        let (mut worker_reader, mut worker_writer) = worker_stream.into_split();
+        let (peer_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
+        let (mut worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
 
         let pipeline = gst::parse::launch(
             "videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=60/1 ! \
@@ -567,9 +609,9 @@ mod tests {
     #[tokio::test]
     async fn paused_settle_exits_immediately_on_stop() {
         gst::init().unwrap();
-        let (peer_stream, worker_stream) = UnixStream::pair().unwrap();
-        let (_peer_reader, mut peer_writer) = peer_stream.into_split();
-        let (mut worker_reader, mut worker_writer) = worker_stream.into_split();
+        let (peer_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let (_peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
+        let (mut worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
 
         let pipeline = gst::parse::launch(
             "videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=60/1 ! \

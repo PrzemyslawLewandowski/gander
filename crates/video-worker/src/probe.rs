@@ -25,6 +25,61 @@ pub fn pick_sw_h264_decoder() -> Option<&'static str> {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn pick_win_hw_encoder(codec: Codec) -> Option<&'static str> {
+    let candidates: &[&str] = match codec {
+        Codec::Av1 => &[
+            "d3d12av1enc",
+            "nvav1enc",
+            "qsvav1enc",
+            "amfav1enc",
+            "mfav1enc",
+        ],
+        Codec::Hevc => &[
+            "d3d12h265enc",
+            "nvd3d11h265enc",
+            "nvh265enc",
+            "qsvh265enc",
+            "amfh265enc",
+            "mfh265enc",
+        ],
+        Codec::H264 => &[
+            "d3d12h264enc",
+            "nvd3d11h264enc",
+            "nvh264enc",
+            "qsvh264enc",
+            "amfh264enc",
+            "mfh264enc",
+        ],
+    };
+    candidates.iter().copied().find(|name| has_element(name))
+}
+
+#[cfg(target_os = "windows")]
+pub fn pick_win_hw_decoder(codec: Codec) -> Option<&'static str> {
+    let candidates: &[&str] = match codec {
+        Codec::Av1 => &["d3d12av1dec", "d3d11av1dec", "nvav1dec"],
+        Codec::Hevc => &["d3d12h265dec", "d3d11h265dec", "nvh265dec"],
+        Codec::H264 => &["d3d12h264dec", "d3d11h264dec", "nvh264dec"],
+    };
+    candidates.iter().copied().find(|name| has_element(name))
+}
+
+#[cfg(target_os = "windows")]
+pub fn pick_win_capture_src() -> Option<&'static str> {
+    ["d3d12screencapturesrc", "d3d11screencapturesrc"]
+        .into_iter()
+        .find(|name| has_element(name))
+}
+
+#[cfg(target_os = "windows")]
+pub fn pick_win_video_sink() -> &'static str {
+    ["d3d12videosink", "d3d11videosink"]
+        .into_iter()
+        .find(|name| has_element(name))
+        .unwrap_or("autovideosink")
+}
+
 /// Probe locally available hardware and software GStreamer video codecs.
 pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
     gst::init()?;
@@ -80,6 +135,18 @@ pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
             }
             if supports_media("video/x-h264") {
                 hw_decoders.push(Codec::H264);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+            if pick_win_hw_encoder(codec).is_some() {
+                hw_encoders.push(codec);
+            }
+            if pick_win_hw_decoder(codec).is_some() {
+                hw_decoders.push(codec);
             }
         }
     }

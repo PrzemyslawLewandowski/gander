@@ -42,3 +42,4 @@ ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
+windows-sys = "0.59"

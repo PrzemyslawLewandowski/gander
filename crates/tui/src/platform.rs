@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::process::Stdio;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -20,7 +21,8 @@ pub fn extract_copy_target(body: &str) -> (&str, bool) {
     (body, false)
 }
 
-/// Copy `text` into the native system clipboard (`wl-copy` on Linux, `pbcopy` on macOS).
+/// Copy `text` into the native system clipboard (`wl-copy` on Linux, `pbcopy` on macOS,
+/// Win32 clipboard API on Windows).
 pub async fn copy_to_clipboard(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -43,13 +45,69 @@ pub async fn copy_to_clipboard(text: &str) -> Result<()> {
             .context("clipboard copy failed (install `wl-copy` for Wayland)")
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let owned = text.to_owned();
+        tokio::task::spawn_blocking(move || copy_to_windows_clipboard(&owned))
+            .await
+            .context("clipboard task panicked")?
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = text;
         bail!("clipboard copy not supported on this platform")
     }
 }
 
+#[cfg(target_os = "windows")]
+fn copy_to_windows_clipboard(text: &str) -> Result<()> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * std::mem::size_of::<u16>();
+
+    // SAFETY: Standard Win32 clipboard ownership sequence with null-terminated UTF-16 buffer.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            bail!("Win32 OpenClipboard failed");
+        }
+        let result = (|| -> Result<()> {
+            if EmptyClipboard() == 0 {
+                bail!("Win32 EmptyClipboard failed");
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                bail!("Win32 GlobalAlloc failed");
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                bail!("Win32 GlobalLock failed");
+            }
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr.cast::<u16>(), utf16.len());
+            GlobalUnlock(hmem);
+
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+                bail!("Win32 SetClipboardData failed");
+            }
+            Ok(())
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn pipe_to_command(program: &str, args: &[&str], input: &str) -> Result<()> {
     let mut child = Command::new(program)
         .args(args)
@@ -103,6 +161,42 @@ pub fn send_notification_async(body: &str) {
                 .status()
                 .await;
         }
+
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let xml_escaped = preview
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;");
+            // PowerShell single-quoted string literal: only single quotes need doubling,
+            // and `&apos;` contains none, keeping the payload safe from shell interpolation.
+            let ps_script = format!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+                 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+                 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+                 $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">gander</text><text id=\"2\">{xml_escaped}</text></binding></visual></toast>'); \
+                 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
+            );
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &ps_script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
     });
 }
 
@@ -118,6 +212,40 @@ pub fn format_local_hhmm(unix_secs: u64) -> String {
             // SAFETY: `ptr` is non-null, so `tm` is initialized.
             let tm = unsafe { tm.assume_init() };
             return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
+        };
+
+        const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+        if let Some(ticks) = unix_secs
+            .checked_mul(10_000_000)
+            .and_then(|v| v.checked_add(WINDOWS_EPOCH_DIFF_100NS))
+        {
+            let ft = FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            let mut utc_st = std::mem::MaybeUninit::<SYSTEMTIME>::zeroed();
+            let mut local_st = std::mem::MaybeUninit::<SYSTEMTIME>::zeroed();
+            // SAFETY: Both structs are stack-allocated and written by Win32 time APIs.
+            unsafe {
+                if FileTimeToSystemTime(&ft, utc_st.as_mut_ptr()) != 0
+                    && SystemTimeToTzSpecificLocalTime(
+                        std::ptr::null(),
+                        utc_st.as_ptr(),
+                        local_st.as_mut_ptr(),
+                    ) != 0
+                {
+                    let local = local_st.assume_init();
+                    return format!("{:02}:{:02}", local.wHour, local.wMinute);
+                }
+            }
         }
     }
 

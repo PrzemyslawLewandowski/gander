@@ -14,13 +14,23 @@ anyhow.workspace = true
 bytes.workspace = true
 crossterm.workspace = true
 gander-core.workspace = true
-libc = "0.2"
 n0-future.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Time",
+] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -59,8 +59,8 @@ XDG_CONFIG_HOME=/tmp/gander-b XDG_DATA_HOME=/tmp/gander-b ./target/release/gande
 - **Offline Outbox Queue**: Start only Terminal 1, send messages while Terminal 2 is closed (shows `○ Offline │ Outbox: N` and `…`), then start Terminal 2 and watch them auto-deliver (`● Connected P2P │ Outbox: 0` and `✓`).
 - **Slash-Command Matcher**: Type `/` to filter (`/share`, `/stop`, `/id`, `/add-peer <id>`, `/copy`, `/stats`, `/help`, `/quit`), navigate with `Up`/`Down`, `Tab` to complete, `Enter` to run, `Esc` to dismiss.
 - **Screen Sharing & One-Way Takeover**: Press `Ctrl+S` (or `/share`) on Peer A to share (Wayland portal picker saves `wayland_token` on first run), verify Peer B opens fullscreen `waylandsink`, press `Ctrl+S` on Peer B to take over, and check `/stats`.
-- **Clipboard (`Ctrl+Y` / `/copy`)**: Copies the first URL in the latest message (or the full message if no URL) via `wl-copy` (Linux) or `pbcopy` (macOS).
-- **Desktop Notifications**: Unfocus Terminal 1 and send a message from Terminal 2 (`notify-send` on Linux, `osascript` on macOS).
+- **Clipboard (`Ctrl+Y` / `/copy`)**: Copies the first URL in the latest message (or the full message if no URL) via `wl-copy` (Linux), `pbcopy` (macOS), or the Win32 clipboard API (Windows).
+- **Desktop Notifications**: Unfocus Terminal 1 and send a message from Terminal 2 (`notify-send` on Linux, `osascript` on macOS, Windows Toast notifications on Windows 11).
 
 ### Clean up local test profiles
 
@@ -99,3 +99,48 @@ Runs 6 multi-container network scenarios against `gander --headless` and a local
 ### Installing Missing Codecs on Arch Linux
 - **Hardware (Intel VA-API)**: `sudo pacman -S gst-plugin-va intel-media-driver`
 - **Software H.264 Fallback**: `sudo pacman -S gst-plugins-ugly gst-libav`
+
+---
+
+## 5. Building & Testing on Windows 11 (MSVC + GStreamer MSVC)
+
+### Prerequisites
+1. **Rust (MSVC toolchain)**: Install via `winget install Rustlang.Rustup` (requires Visual Studio Build Tools with the *Desktop development with C++* workload) and ensure Rust `1.91+` (`rustup update stable`).
+2. **GStreamer MSVC (x86_64)**: Download and install **both** the **Runtime** and **Development** installers (choose **Complete** installation) from <https://gstreamer.freedesktop.org/download/>.
+3. **Environment variables** (in PowerShell, or configured persistently in System Environment Variables):
+   ```powershell
+   $gstRoot = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64
+   $env:PATH = "$gstRoot\bin;$env:PATH"
+   $env:PKG_CONFIG_PATH = "$gstRoot\lib\pkgconfig"
+   ```
+   (If `pkg-config` is not on `PATH`, install `pkg-config` via MSYS2/Chocolatey/Scoop or add `C:\msys64\ucrt64\bin` to `PATH`.)
+
+### Build, Lint, and Test
+```powershell
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --workspace
+```
+
+### Video Probe & Benchmarks (Windows 11)
+```powershell
+.\target\release\gander-video-worker.exe --probe
+.\target\release\gander-video-worker.exe --bench --duration 5
+```
+
+### Two-Instance Local P2P Chat & Screen Sharing (PowerShell)
+`gander` defaults to `%APPDATA%\gander` (config) and `%LOCALAPPDATA%\gander` (data) on Windows, while still honoring `XDG_CONFIG_HOME` and `XDG_DATA_HOME` for isolated test profiles:
+```powershell
+$env:XDG_CONFIG_HOME = "$env:TEMP\gander-a"; $env:XDG_DATA_HOME = "$env:TEMP\gander-a"
+$ID_A = (.\target\release\gander.exe --id).Trim()
+
+$env:XDG_CONFIG_HOME = "$env:TEMP\gander-b"; $env:XDG_DATA_HOME = "$env:TEMP\gander-b"
+$ID_B = (.\target\release\gander.exe --id).Trim()
+
+$env:XDG_CONFIG_HOME = "$env:TEMP\gander-a"; $env:XDG_DATA_HOME = "$env:TEMP\gander-a"
+.\target\release\gander.exe --add-peer $ID_B
+
+$env:XDG_CONFIG_HOME = "$env:TEMP\gander-b"; $env:XDG_DATA_HOME = "$env:TEMP\gander-b"
+.\target\release\gander.exe --add-peer $ID_A
+```
+Then launch each profile in its own Windows Terminal window and verify chat, offline outbox, clipboard (`Ctrl+Y`), Windows Toast notifications, screen sharing (`Ctrl+S`), and fullscreen toggle (`F`) / close (`Esc`) in the Win32 viewer.

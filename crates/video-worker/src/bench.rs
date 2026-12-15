@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use crate::probe::{pick_win_hw_decoder, pick_win_hw_encoder};
 use crate::probe::{pick_sw_h264_decoder, pick_sw_h264_encoder, probe_capabilities};
 use anyhow::{Result, bail};
 use gander_core::codec::{Codec, CodecChoice};
@@ -168,6 +170,19 @@ fn build_elements_desc(choice: CodecChoice) -> Result<(String, &'static str, Str
             "h264parse",
             "vtdec_hw".into(),
         )),
+        #[cfg(target_os = "windows")]
+        (codec, true) => {
+            let enc = pick_win_hw_encoder(codec)
+                .ok_or_else(|| anyhow::anyhow!("no Windows HW encoder found for {codec}"))?;
+            let dec = pick_win_hw_decoder(codec)
+                .ok_or_else(|| anyhow::anyhow!("no Windows HW decoder found for {codec}"))?;
+            let parse = match codec {
+                Codec::Av1 => "av1parse",
+                Codec::Hevc => "h265parse",
+                Codec::H264 => "h264parse",
+            };
+            Ok((format!("{enc} name=enc"), parse, dec.into()))
+        }
         (Codec::H264, false) => {
             let enc = match pick_sw_h264_encoder() {
                 Some("x264enc") => {
@@ -200,5 +215,37 @@ fn process_cpu_secs() -> f64 {
             return user + sys;
         }
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+        let mut creation = std::mem::MaybeUninit::<FILETIME>::zeroed();
+        let mut exit = std::mem::MaybeUninit::<FILETIME>::zeroed();
+        let mut kernel = std::mem::MaybeUninit::<FILETIME>::zeroed();
+        let mut user = std::mem::MaybeUninit::<FILETIME>::zeroed();
+        // SAFETY: All four `FILETIME` structs are stack-allocated and written by `GetProcessTimes`.
+        if unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                creation.as_mut_ptr(),
+                exit.as_mut_ptr(),
+                kernel.as_mut_ptr(),
+                user.as_mut_ptr(),
+            )
+        } != 0
+        {
+            let to_secs = |ft: FILETIME| {
+                let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+                ticks as f64 / 10_000_000.0
+            };
+            // SAFETY: initialized by `GetProcessTimes` returning non-zero.
+            let k = unsafe { kernel.assume_init() };
+            let u = unsafe { user.assume_init() };
+            return to_secs(k) + to_secs(u);
+        }
+    }
+
     0.0
 }

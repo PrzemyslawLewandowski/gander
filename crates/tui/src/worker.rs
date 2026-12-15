@@ -8,7 +8,11 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
+use tokio::net::UnixListener;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -39,48 +43,82 @@ pub enum WorkerEvent {
 /// Resolve the path to the companion `gander-video-worker` binary:
 /// first look beside our own executable, then fall back to `$PATH`.
 pub fn resolve_worker_binary() -> PathBuf {
+    let bin_name = format!("gander-video-worker{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("gander-video-worker");
+        let sibling = dir.join(&bin_name);
         if sibling.is_file() {
             return sibling;
         }
     }
-    PathBuf::from("gander-video-worker")
+    PathBuf::from(bin_name)
+}
+
+/// On Windows, ensure the GStreamer `bin` directory from `GSTREAMER_1_0_ROOT_*` is on `PATH`
+/// for the `gander-video-worker` subprocess so DLL loading succeeds even in terminals whose
+/// `PATH` hasn't been refreshed.
+fn apply_worker_env(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        for var in [
+            "GSTREAMER_1_0_ROOT_MSVC_X86_64",
+            "GSTREAMER_1_0_ROOT_MINGW_X86_64",
+        ] {
+            if let Some(root) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                let gst_bin = PathBuf::from(root).join("bin");
+                if gst_bin.is_dir() {
+                    let existing = std::env::var_os("PATH").unwrap_or_default();
+                    let mut paths = vec![gst_bin];
+                    paths.extend(std::env::split_paths(&existing));
+                    if let Ok(joined) = std::env::join_paths(paths) {
+                        cmd.env("PATH", joined);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
 }
 
 /// Probe hardware & software GStreamer codecs once at startup by invoking
 /// `gander-video-worker --probe`. Keeps `gander` (TUI) completely free of GStreamer linkage.
 pub async fn probe_capabilities() -> Capabilities {
     let bin = resolve_worker_binary();
-    let fut = Command::new(&bin)
-        .arg("--probe")
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--probe")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
+        .stderr(Stdio::piped());
+    apply_worker_env(&mut cmd);
 
-    match tokio::time::timeout(Duration::from_secs(3), fut).await {
+    match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
         Ok(Ok(output)) if output.status.success() => {
             match serde_json::from_slice::<Capabilities>(&output.stdout) {
                 Ok(caps) => caps,
                 Err(e) => {
-                    debug!("gander-video-worker --probe returned non-JSON output: {e}");
+                    warn!("gander-video-worker --probe returned non-JSON output: {e}");
                     Capabilities::default()
                 }
             }
         }
         Ok(Ok(output)) => {
-            debug!("gander-video-worker --probe exited with {}", output.status);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!(
+                "gander-video-worker --probe exited with {}: {}",
+                output.status,
+                stderr.trim()
+            );
             Capabilities::default()
         }
         Ok(Err(e)) => {
-            debug!("could not execute {}: {e}", bin.display());
+            warn!("could not execute {}: {e}", bin.display());
             Capabilities::default()
         }
         Err(_) => {
-            warn!("gander-video-worker --probe timed out");
+            warn!("gander-video-worker --probe timed out after 10s");
             Capabilities::default()
         }
     }
@@ -137,18 +175,25 @@ impl VideoWorkerManager {
 
         let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
         let sock_path = self.paths.worker_socket_path(std::process::id(), seq);
-        if sock_path.exists() {
-            let _ = std::fs::remove_file(&sock_path);
-        }
-
-        let listener = UnixListener::bind(&sock_path)
-            .with_context(|| format!("failed to bind worker socket {}", sock_path.display()))?;
 
         #[cfg(unix)]
-        {
+        let listener = {
+            if sock_path.exists() {
+                let _ = std::fs::remove_file(&sock_path);
+            }
+            let listener = UnixListener::bind(&sock_path)
+                .with_context(|| format!("failed to bind worker socket {}", sock_path.display()))?;
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
-        }
+            listener
+        };
+
+        #[cfg(windows)]
+        let pipe_server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&sock_path)
+            .with_context(|| format!("failed to create worker named pipe {}", sock_path.display()))?;
 
         let mode_arg = match mode {
             ShareMode::Sharing => "tx",
@@ -176,8 +221,8 @@ impl VideoWorkerManager {
             choice.codec.as_str(),
             choice.hw
         );
-        let child = Command::new(&bin)
-            .args([
+        let mut cmd = Command::new(&bin);
+        cmd.args([
                 "--mode",
                 mode_arg,
                 "--codec",
@@ -198,7 +243,9 @@ impl VideoWorkerManager {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(worker_stderr)
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        apply_worker_env(&mut cmd);
+        let child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {}", bin.display()))?;
 
@@ -210,19 +257,40 @@ impl VideoWorkerManager {
         let (ipc_tx, ipc_rx) = mpsc::channel::<IpcMessage>(32);
         let event_tx = self.event_tx.clone();
         let bridge_task = tokio::spawn(async move {
-            match tokio::time::timeout(accept_timeout, listener.accept()).await {
-                Ok(Ok((stream, _))) => {
-                    run_uds_bridge(stream, ipc_rx, event_tx.clone()).await;
+            #[cfg(unix)]
+            {
+                match tokio::time::timeout(accept_timeout, listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        run_ipc_bridge(stream, ipc_rx, event_tx.clone()).await;
+                    }
+                    Ok(Err(e)) => {
+                        let _ = event_tx.send(WorkerEvent::Error(format!(
+                            "video worker socket accept failed: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        let _ = event_tx.send(WorkerEvent::Error(
+                            "video worker did not connect to Unix socket in time".into(),
+                        ));
+                    }
                 }
-                Ok(Err(e)) => {
-                    let _ = event_tx.send(WorkerEvent::Error(format!(
-                        "video worker socket accept failed: {e}"
-                    )));
-                }
-                Err(_) => {
-                    let _ = event_tx.send(WorkerEvent::Error(
-                        "video worker did not connect to Unix socket in time".into(),
-                    ));
+            }
+            #[cfg(windows)]
+            {
+                match tokio::time::timeout(accept_timeout, pipe_server.connect()).await {
+                    Ok(Ok(())) => {
+                        run_ipc_bridge(pipe_server, ipc_rx, event_tx.clone()).await;
+                    }
+                    Ok(Err(e)) => {
+                        let _ = event_tx.send(WorkerEvent::Error(format!(
+                            "video worker named pipe accept failed: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        let _ = event_tx.send(WorkerEvent::Error(
+                            "video worker did not connect to named pipe in time".into(),
+                        ));
+                    }
                 }
             }
             let _ = event_tx.send(WorkerEvent::Exited);
@@ -271,18 +339,23 @@ impl VideoWorkerManager {
             task.abort();
         }
         if let Some(path) = self.socket_path.take() {
+            #[cfg(unix)]
             let _ = std::fs::remove_file(path);
+            #[cfg(not(unix))]
+            let _ = path;
         }
         self.mode = ShareMode::Idle;
     }
 }
 
-async fn run_uds_bridge(
-    stream: UnixStream,
+async fn run_ipc_bridge<S>(
+    stream: S,
     mut ipc_rx: mpsc::Receiver<IpcMessage>,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
-) {
-    let (mut reader, mut writer) = stream.into_split();
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     let write_task = tokio::spawn(async move {
         while let Some(msg) = ipc_rx.recv().await {
@@ -335,6 +408,7 @@ async fn run_uds_bridge(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worker_stop_cleans_up_socket_file() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -355,6 +429,25 @@ mod tests {
         mgr.stop().await;
 
         assert!(!sock.exists());
+        assert_eq!(mgr.mode(), ShareMode::Idle);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worker_stop_resets_mode_and_uses_named_pipe_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_roots(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("run"),
+        );
+        let pipe = paths.worker_socket_path(9999, 1);
+        assert_eq!(pipe.to_string_lossy(), r"\\.\pipe\gander-9999-1");
+
+        let (mut mgr, _rx) = VideoWorkerManager::new(paths);
+        mgr.socket_path = Some(pipe);
+        mgr.mode = ShareMode::Viewing;
+        mgr.stop().await;
         assert_eq!(mgr.mode(), ShareMode::Idle);
     }
 }

@@ -10,42 +10,92 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Resolve uniform XDG-compatible paths on both Linux and macOS:
-    /// - Config: `$XDG_CONFIG_HOME/gander` or `~/.config/gander`
-    /// - Data: `$XDG_DATA_HOME/gander` or `~/.local/share/gander`
-    /// - Runtime: `$XDG_RUNTIME_DIR` or `/tmp`
+    /// Resolve platform-appropriate paths for config, persistent data, and runtime IPC:
+    /// - Linux / macOS: `$XDG_CONFIG_HOME/gander` (`~/.config/gander`),
+    ///   `$XDG_DATA_HOME/gander` (`~/.local/share/gander`),
+    ///   `$XDG_RUNTIME_DIR/gander` (`~/.config/gander/run`)
+    /// - Windows: `%APPDATA%\gander`, `%LOCALAPPDATA%\gander`, and `%LOCALAPPDATA%\gander\run`
+    ///   (while still honoring `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_RUNTIME_DIR` overrides)
     pub fn resolve() -> Result<Self> {
-        let home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .context("HOME environment variable is not set")?;
+        #[cfg(target_os = "windows")]
+        {
+            let env_path = |key: &str| {
+                std::env::var_os(key)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            };
 
-        let config_base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
+            let user_profile = env_path("USERPROFILE").or_else(|| env_path("HOME"));
 
-        let data_base = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local").join("share"));
+            let config_base = env_path("XDG_CONFIG_HOME")
+                .or_else(|| env_path("APPDATA"))
+                .or_else(|| {
+                    user_profile
+                        .as_ref()
+                        .map(|p| p.join("AppData").join("Roaming"))
+                })
+                .context(
+                    "neither XDG_CONFIG_HOME, APPDATA, nor USERPROFILE environment variable is set",
+                )?;
 
-        let config_dir = config_base.join("gander");
-        let data_dir = data_base.join("gander");
+            let data_base = env_path("XDG_DATA_HOME")
+                .or_else(|| env_path("LOCALAPPDATA"))
+                .or_else(|| {
+                    user_profile
+                        .as_ref()
+                        .map(|p| p.join("AppData").join("Local"))
+                })
+                .context(
+                    "neither XDG_DATA_HOME, LOCALAPPDATA, nor USERPROFILE environment variable is set",
+                )?;
 
-        // On Linux, $XDG_RUNTIME_DIR is a user-owned 0o700 tmpfs directory.
-        // On macOS (or headless environments without XDG_RUNTIME_DIR), place sockets inside
-        // ~/.config/gander/run (0o700) rather than shared /tmp to prevent local socket squatting.
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(|dir| PathBuf::from(dir).join("gander"))
-            .unwrap_or_else(|| config_dir.join("run"));
+            let config_dir = config_base.join("gander");
+            let data_dir = data_base.join("gander");
+            let runtime_dir = env_path("XDG_RUNTIME_DIR")
+                .map(|dir| dir.join("gander"))
+                .unwrap_or_else(|| data_dir.join("run"));
 
-        Ok(Self {
-            config_dir,
-            data_dir,
-            runtime_dir,
-        })
+            Ok(Self {
+                config_dir,
+                data_dir,
+                runtime_dir,
+            })
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .context("HOME environment variable is not set")?;
+
+            let config_base = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+
+            let data_base = std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local").join("share"));
+
+            let config_dir = config_base.join("gander");
+            let data_dir = data_base.join("gander");
+
+            // On Linux, $XDG_RUNTIME_DIR is a user-owned 0o700 tmpfs directory.
+            // On macOS (or headless environments without XDG_RUNTIME_DIR), place sockets inside
+            // ~/.config/gander/run (0o700) rather than shared /tmp to prevent local socket squatting.
+            let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(|dir| PathBuf::from(dir).join("gander"))
+                .unwrap_or_else(|| config_dir.join("run"));
+
+            Ok(Self {
+                config_dir,
+                data_dir,
+                runtime_dir,
+            })
+        }
     }
 
     /// Construct isolated paths rooted at custom directories (useful for tests or multi-instance runs).
@@ -85,8 +135,17 @@ impl AppPaths {
         self.data_dir.join("video-worker.log")
     }
 
+    /// Return the IPC endpoint path for the ephemeral video worker:
+    /// a Unix Domain Socket path on Unix, or a Windows Named Pipe path (`\\.\pipe\...`) on Windows.
     pub fn worker_socket_path(&self, pid: u32, seq: u64) -> PathBuf {
-        self.runtime_dir.join(format!("gander-{pid}-{seq}.sock"))
+        #[cfg(target_os = "windows")]
+        {
+            PathBuf::from(format!(r"\\.\pipe\gander-{pid}-{seq}"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.runtime_dir.join(format!("gander-{pid}-{seq}.sock"))
+        }
     }
 
     /// Ensure config, data, and runtime socket directories exist with private permissions (`0o700`).
@@ -127,6 +186,14 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed to set 0600 permissions on {}", tmp_path.display()))?;
+    }
+
+    #[cfg(windows)]
+    {
+        // On Windows, `std::fs::rename` fails if the destination file already exists.
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     std::fs::rename(&tmp_path, path)
