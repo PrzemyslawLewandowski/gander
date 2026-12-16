@@ -68,7 +68,7 @@ This builds both `gander` and `gander-video-worker` in `target/release/` (keep b
    ```
 
 ### Controls & Commands
-- Type `/` for the inline command palette: `/share`, `/stop`, `/id`, `/add-peer <id>`, `/copy`, `/stats`, `/help`, `/quit`
+- Type `/` for the inline command palette: `/share`, `/view`, `/stop`, `/pick-screen`, `/quality <low|auto|high>`, `/fps <15|30|60|auto>`, `/id`, `/add-peer <id>`, `/copy`, `/stats`, `/help`, `/quit`
 - Shortcuts: `Ctrl+S` (share/takeover/stop), `Ctrl+Y` (copy latest message/URL), `Ctrl+Q` / `Ctrl+C` (quit)
 - Video viewer (macOS / Windows): `F` toggles fullscreen, `Esc` closes the viewer
 

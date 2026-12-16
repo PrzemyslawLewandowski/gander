@@ -1,8 +1,10 @@
 use crate::common::{
-    WorkerArgs, WorkerMode, attach_appsink, get_appsrc, parser_element, run_ipc_pipeline_loop,
+    AdaptiveBitrateController, WorkerArgs, WorkerMode, attach_appsink, configure_hw_rate_control,
+    get_appsrc, parser_element, run_ipc_pipeline_loop, set_i32_prop_if_matching,
     sw_decoder_element, sw_encoder_element,
 };
 use anyhow::{Result, bail};
+use gander_core::bitrate::{BitrateInput, compute_bitrate};
 use gander_core::codec::Codec;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -36,16 +38,18 @@ pub fn run_macos(args: WorkerArgs) -> Result<()> {
 
 async fn run_tx(args: WorkerArgs) -> Result<()> {
     let parse = parser_element(args.choice.codec);
+    let initial_plan = compute_bitrate(BitrateInput {
+        width: 0,
+        height: 0,
+        fps: args.fps,
+        codec: args.choice,
+        path: args.transport_path,
+        quality: args.quality,
+    });
     let pipeline_str = if args.choice.hw {
         let enc = match args.choice.codec {
-            Codec::Hevc => format!(
-                "vtenc_h265 realtime=true allow-frame-reordering=false bitrate={}",
-                args.bitrate_kbps
-            ),
-            Codec::H264 => format!(
-                "vtenc_h264 realtime=true allow-frame-reordering=false bitrate={}",
-                args.bitrate_kbps
-            ),
+            Codec::Hevc => "vtenc_h265 name=enc realtime=true allow-frame-reordering=false",
+            Codec::H264 => "vtenc_h264 name=enc realtime=true allow-frame-reordering=false",
             Codec::Av1 => bail!("Apple Silicon M1-M4 lack hardware AV1 encoders"),
         };
         format!(
@@ -54,7 +58,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             args.fps
         )
     } else {
-        let enc = sw_encoder_element(args.bitrate_kbps, args.threads)?;
+        let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
         format!(
             "macosscreencapturesrc ! video/x-raw,framerate={}/1 ! videoscale ! \
              video/x-raw,height=[1,{}] ! videoconvert ! {enc} ! \
@@ -63,19 +67,48 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         )
     };
 
+    tracing::info!("macOS TX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
-    if let Some(parse_el) = pipeline.by_name("parse")
-        && parse_el.has_property("config-interval", None)
-    {
-        parse_el.set_property("config-interval", -1i32);
+    let rate_control = if args.choice.hw {
+        pipeline
+            .by_name("enc")
+            .map(|enc_el| configure_hw_rate_control(&enc_el, args.fps))
+            .unwrap_or_else(|| "default".to_string())
+    } else {
+        "sw".to_string()
+    };
+
+    if let Some(parse_el) = pipeline.by_name("parse") {
+        set_i32_prop_if_matching(&parse_el, "config-interval", -1);
     }
+
+    let (controller, info_rx) = AdaptiveBitrateController::attach(
+        &pipeline,
+        args.choice,
+        args.fps,
+        args.transport_path,
+        args.quality,
+        rate_control,
+    )
+    .map(|(c, rx)| (Some(c), Some(rx)))
+    .unwrap_or((None, None));
 
     let (tx, rx) = mpsc::channel(8);
     let appsink = attach_appsink(&pipeline, tx)?;
-    run_ipc_pipeline_loop(&args.socket, pipeline, Some(appsink), None, rx, None).await
+    run_ipc_pipeline_loop(
+        &args.socket,
+        pipeline,
+        Some(appsink),
+        None,
+        rx,
+        None,
+        controller,
+        info_rx,
+    )
+    .await
 }
 
 struct ViewerIvars {
@@ -199,6 +232,8 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
             Some(appsrc),
             rx,
             Some(close_rx),
+            None,
+            None,
         ));
         std::process::exit(0);
     });

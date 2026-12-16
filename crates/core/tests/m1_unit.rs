@@ -1,9 +1,12 @@
 use bytes::Bytes;
+use gander_core::bitrate::{
+    BitrateInput, QualityPreset, TransportPath, compute_bitrate, gop_size_for_fps,
+};
 use gander_core::codec::{
     Capabilities, Codec, CodecChoice, NegotiatedCodecs, missing_hw_warning, negotiate,
 };
 use gander_core::config::{AppConfig, ForceCodec, VideoConfig, load_or_create_secret_key};
-use gander_core::ipc::{IpcMessage, read_ipc_msg, write_ipc_msg};
+use gander_core::ipc::{IpcMessage, StreamInfo, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::AppPaths;
 use gander_core::protocol::{
     ControlMessage, FRAME_FLAG_KEYFRAME, VideoFrame, read_control_msg, read_video_frame,
@@ -109,24 +112,28 @@ fn directional_codec_negotiation_hw_and_sw_fallback() {
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Capabilities::default()
     };
     let mac_m3 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Capabilities::default()
     };
     let mac_m1 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Capabilities::default()
     };
     let sw_only = Capabilities {
         hw_encoders: vec![],
         hw_decoders: vec![],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Capabilities::default()
     };
 
     let cfg = VideoConfig::default();
@@ -202,7 +209,7 @@ fn config_and_secret_key_persistence() {
     // Config template initialized, peer set, and reloaded.
     let mut cfg = AppConfig::load_or_init(&paths).unwrap();
     assert!(cfg.peer_id().unwrap().is_none());
-    assert_eq!(cfg.video.fps, 60);
+    assert_eq!(cfg.video.fps, 30);
     assert_eq!(cfg.video.sw_fps, 24);
     assert!(cfg.video.allow_sw_fallback);
 
@@ -211,6 +218,24 @@ fn config_and_secret_key_persistence() {
 
     let reloaded = AppConfig::load_or_init(&paths).unwrap();
     assert_eq!(reloaded.peer_id().unwrap(), Some(peer));
+
+    // Legacy config.toml containing deprecated static bitrate keys still parses cleanly.
+    let legacy_toml = r#"
+[video]
+fps = 60
+bitrate_kbps = 4000
+allow_sw_fallback = true
+sw_fps = 24
+sw_max_height = 1080
+sw_bitrate_kbps = 2500
+sw_threads = 2
+force_codec = "auto"
+"#;
+    std::fs::write(paths.config_toml_path(), legacy_toml).unwrap();
+    let legacy_loaded = AppConfig::load_or_init(&paths).unwrap();
+    assert_eq!(legacy_loaded.video.fps, 60);
+    assert_eq!(legacy_loaded.video.sw_fps, 24);
+    assert!(legacy_loaded.video.allow_sw_fallback);
 
     assert!(paths.tui_log_path().ends_with("gander.log"));
     assert!(paths.worker_log_path().ends_with("video-worker.log"));
@@ -226,6 +251,7 @@ async fn protocol_and_ipc_framing_roundtrips() {
             hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
             sw_encoders: vec![Codec::H264],
             sw_decoders: vec![Codec::H264],
+            supports_share_tuning: true,
         }),
         ControlMessage::ChatMsg {
             id: Uuid::now_v7(),
@@ -243,6 +269,14 @@ async fn protocol_and_ipc_framing_roundtrips() {
             height: 1080,
         },
         ControlMessage::RequestKeyframe,
+        ControlMessage::ShareTuning {
+            quality: Some(QualityPreset::Low),
+            fps: Some(60),
+        },
+        ControlMessage::ShareTuning {
+            quality: None,
+            fps: Some(0),
+        },
         ControlMessage::StopShare,
     ];
 
@@ -285,6 +319,19 @@ async fn protocol_and_ipc_framing_roundtrips() {
             data: Bytes::from_static(b"encoded_au"),
         },
         IpcMessage::RequestKeyframe,
+        IpcMessage::SetTransportPath(TransportPath::Relay),
+        IpcMessage::SetTransportPath(TransportPath::DirectP2p),
+        IpcMessage::SetQuality(QualityPreset::High),
+        IpcMessage::StreamInfo(StreamInfo {
+            width: 2560,
+            height: 1440,
+            fps: 30,
+            target_bitrate_kbps: 8700,
+            max_bitrate_kbps: 10900,
+            path: TransportPath::DirectP2p,
+            quality: QualityPreset::Auto,
+            rate_control: "qvbr".into(),
+        }),
         IpcMessage::ViewerClosed,
         IpcMessage::Error("vaapi init failed".into()),
         IpcMessage::Stop,
@@ -335,4 +382,141 @@ async fn protocol_and_ipc_framing_roundtrips() {
         assert!(read_ipc_msg(&mut server).await.unwrap().is_none());
         ipc_writer.await.unwrap();
     }
+}
+
+#[test]
+fn adaptive_bitrate_scaling_caps_and_presets() {
+    let hw_hevc = CodecChoice::hw(Codec::Hevc);
+    let hw_av1 = CodecChoice::hw(Codec::Av1);
+    let hw_h264 = CodecChoice::hw(Codec::H264);
+    let sw_h264 = CodecChoice::sw(Codec::H264);
+
+    // 1. Resolution scaling monotonicity (1080p < 1440p < 4K) at 30 fps and 60 fps.
+    let p1080_30 = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        codec: hw_hevc,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    let p1440_30 = compute_bitrate(BitrateInput {
+        width: 2560,
+        height: 1440,
+        fps: 30,
+        codec: hw_hevc,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    let p4k_30 = compute_bitrate(BitrateInput {
+        width: 3840,
+        height: 2160,
+        fps: 30,
+        codec: hw_hevc,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    assert_eq!(p1080_30.target_kbps, 5_700);
+    assert_eq!(p1440_30.target_kbps, 8_700);
+    assert_eq!(p4k_30.target_kbps, 16_000);
+    assert!(p1080_30.target_kbps < p1440_30.target_kbps);
+    assert!(p1440_30.target_kbps < p4k_30.target_kbps);
+    assert!(p1080_30.max_kbps > p1080_30.target_kbps);
+
+    let p1080_60 = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: hw_hevc,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    assert_eq!(p1080_60.target_kbps, 8_000);
+    assert_eq!(p1080_60.max_kbps, 10_000);
+    assert!(p1080_60.target_kbps > p1080_30.target_kbps);
+
+    // 2. Codec ordering: AV1 < HEVC < H264.
+    let av1_1080 = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: hw_av1,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    let h264_1080 = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: hw_h264,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    assert!(av1_1080.target_kbps < p1080_60.target_kbps);
+    assert!(p1080_60.target_kbps < h264_1080.target_kbps);
+
+    // 3. Quality presets: Low < Auto < High.
+    let low = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: hw_hevc,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Low,
+    });
+    let high = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: hw_hevc,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::High,
+    });
+    assert_eq!(low.target_kbps, 4_000);
+    assert_eq!(high.target_kbps, 12_000);
+
+    // 4. Relay caps HW to 6000 kbps and SW to 3000 kbps.
+    let relay_4k = compute_bitrate(BitrateInput {
+        width: 3840,
+        height: 2160,
+        fps: 60,
+        codec: hw_hevc,
+        path: TransportPath::Relay,
+        quality: QualityPreset::High,
+    });
+    assert_eq!(relay_4k.target_kbps, 6_000);
+    assert_eq!(relay_4k.max_kbps, 6_000);
+
+    let sw_p2p = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 24,
+        codec: sw_h264,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    let sw_relay = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 24,
+        codec: sw_h264,
+        path: TransportPath::Relay,
+        quality: QualityPreset::Auto,
+    });
+    assert_eq!(sw_p2p.target_kbps, 4_000);
+    assert_eq!(sw_relay.target_kbps, 3_000);
+
+    // 5. 0x0 falls back to 1080p baseline, and GOP scales cleanly to 2s.
+    let fallback = compute_bitrate(BitrateInput {
+        width: 0,
+        height: 0,
+        fps: 60,
+        codec: hw_hevc,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    assert_eq!(fallback, p1080_60);
+    assert_eq!(gop_size_for_fps(24), 48);
+    assert_eq!(gop_size_for_fps(30), 60);
+    assert_eq!(gop_size_for_fps(60), 120);
 }

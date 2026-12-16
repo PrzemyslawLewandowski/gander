@@ -48,12 +48,14 @@ async fn p2p_loopback_handshake_outbox_and_video_transport() {
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Capabilities::default()
     };
     let caps_mac_m3 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Capabilities::default()
     };
 
     let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {

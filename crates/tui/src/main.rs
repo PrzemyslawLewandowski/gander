@@ -151,7 +151,7 @@ mod tests {
     fn slash_command_matching_and_parsing() {
         // Bare `/` returns all commands.
         let all = matching_commands("/");
-        assert_eq!(all.len(), 13);
+        assert_eq!(all.len(), 15);
 
         let v_matches: Vec<&str> = matching_commands("/v").into_iter().map(|c| c.name).collect();
         assert_eq!(v_matches, vec!["/view"]);
@@ -165,6 +165,7 @@ mod tests {
                 "/stop",
                 "/stats",
                 "/pick-screen",
+                "/fps",
                 "/rejected-peers"
             ]
         );
@@ -188,6 +189,10 @@ mod tests {
         assert_eq!(parse_command("/view"), Some(ParsedCommand::View));
         assert_eq!(parse_command("/stop"), Some(ParsedCommand::Stop));
         assert_eq!(parse_command("/pick-screen"), Some(ParsedCommand::PickScreen));
+        assert_eq!(parse_command("/quality low"), Some(ParsedCommand::Quality("low")));
+        assert_eq!(parse_command("/quality"), Some(ParsedCommand::Quality("")));
+        assert_eq!(parse_command("/fps 60"), Some(ParsedCommand::Fps("60")));
+        assert_eq!(parse_command("/fps auto"), Some(ParsedCommand::Fps("auto")));
         assert_eq!(parse_command("/id"), Some(ParsedCommand::Id));
         assert_eq!(
             parse_command("/add-peer  xyz123 "),

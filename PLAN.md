@@ -37,18 +37,19 @@ flowchart LR
 
 ## Agreed Design Decisions
 
-1. **HW-First Codec Negotiation + CPU-Saving Software Fallback + Benchmarking**:
+1. **HW-First Codec Negotiation + Adaptive Bitrate (`QVBR`/`VBR`) + Software Fallback + Benchmarking**:
    - Priority order: `AV1-HW > HEVC-HW > H264-HW > H264-SW` (when `allow_sw_fallback = true`).
-   - Software fallback caps resolution (`sw_max_height = 1080`), framerate (`sw_fps = 24`), threads (`sw_threads = 2`), and bitrate (`sw_bitrate_kbps = 2500`) using `x264enc speed-preset=ultrafast tune=zerolatency bframes=0` (or `openh264enc`) → `avdec_h264 max-threads=2` (or `openh264dec`).
+   - **Adaptive bitrate & rate control**: Default HW framerate is `30 fps` (with 2-second GOP scaling `fps * 2`). Target & peak bitrates scale automatically from negotiated capture resolution (`pixels^0.75`), framerate (`fps^0.5`), codec efficiency (`AV1: 0.80×`, `HEVC: 1.00×`, `H264: 1.30×`), transport path (`DirectP2p` up to `30 Mbps` vs. `Relay` capped at `6 Mbps`, updated live over IPC on path changes), and optional session quality multiplier (`/quality low|auto|high`). Hardware encoders prefer quality-targeted VBR (`QVBR` → `VBR` → `ABR`) with `max-bitrate` configured so static screens drop to ~70–140 kbps while text stays crisp.
+   - Software fallback caps resolution (`sw_max_height = 1080`), framerate (`sw_fps = 24`), threads (`sw_threads = 2`), and adaptive bitrate (`1000–6000 kbps` P2P / `1000–3000 kbps` Relay) using `x264enc speed-preset=ultrafast tune=zerolatency bframes=0` (or `openh264enc`) → `avdec_h264 max-threads=2` (or `openh264dec`).
    - **Startup HW warning**: If `--probe` finds missing HW encoders or decoders, `gander` displays a prominent warning in the TUI with exact platform install hints (`gst-plugin-va` + Intel VA driver on Linux; GStreamer VideoToolbox plugins on macOS; GStreamer MSVC complete runtime + GPU drivers on Windows).
    - **Benchmarking & measurement**:
-     - `gander-video-worker --bench [--duration 5]` runs synthetic 1080p test loops across all available HW and SW codecs and prints FPS, avg frame latency, encoded bitrate, and CPU%.
-     - Live `/stats` command in TUI displays active transport metrics (datagram vs stream frames, drop count, avg frame size, effective bitrate, FPS).
+     - `gander-video-worker --bench [--duration 5]` runs synthetic 1080p test loops across all available HW and SW codecs using production adaptive bitrate + rate-control settings and prints FPS, encoded bitrate, and CPU%.
+     - Live `/stats` command in TUI displays active transport metrics (datagram vs stream frames, drop count, avg frame size, effective bitrate, FPS) plus active TX encode details (`<W>x<H> @ <fps> fps | <quality> <target> kbps (peak <max>, <rc>, <path>)`).
 2. **Linux Wayland RX**: Pure `waylandsink fullscreen=true` (zero extra GUI deps; compositor handles window close/fullscreen toggle, plus TUI `/stop` or `Ctrl+S` stops viewing/sharing).
 3. **macOS RX**: Hosts `osxvideosink` inside a minimal Cocoa `NSWindow` (`gst::macos_main` + `objc2-app-kit` + `GstVideoOverlay`) to enter fullscreen immediately and capture `F` (toggle fullscreen) and `Esc` (close viewer & send `StopShare`).
 4. **Windows 11 TX & RX**: Captures via `d3d12screencapturesrc` / `d3d11screencapturesrc` with HW-first encoders (`d3d12*`, `nv*`, `qsv*`, `amf*`, `mf*`) and SW H.264 fallback; RX hosts `d3d12videosink` / `d3d11videosink` inside a native Win32 borderless fullscreen window (`windows-sys` + `GstVideoOverlay`) with `F` (toggle fullscreen) and `Esc` (close viewer & send `StopShare`). Communicates with `gander` over a local Windows Named Pipe (`\\.\pipe\gander-<pid>-<seq>`).
 4. **Two Streams + Datagrams on Single `iroh::Connection`**:
-   - Stream #1 (reliable `bi` stream): `Capabilities`, `ChatMsg`, `Ack`, `StartShare`, `StopShare`, `RequestKeyframe`.
+   - Stream #1 (reliable `bi` stream): `Capabilities`, `ChatMsg`, `Ack`, `StartShare`, `StopShare`, `RequestKeyframe`, `ShareTuning` (capability-gated).
    - Stream #2 (dedicated video stream) + QUIC Datagram fast-path for small frames (`<= max_datagram_size()`): avoids QUIC-level head-of-line blocking on chat while collecting live transport metrics.
 5. **One-Way Screen Sharing with Automatic Takeover**:
    - At most **one** active screen share at a time (at most one `gander-video-worker` process per machine).
@@ -57,11 +58,15 @@ flowchart LR
    - Shell CLI: `gander --id` prints local `EndpointId` and exits; `gander --add-peer <endpoint_id>` validates & saves `peer_endpoint_id` to `~/.config/gander/config.toml` and exits cleanly.
    - Inside the TUI, typing `/` opens a compact inline command matcher directly above the input box (live prefix/substring filtering, `Up`/`Down` to select, `Tab` to complete, `Enter` to run, `Esc` to dismiss):
      - `/share` — start / stop screen sharing (takeover if currently viewing)
+     - `/view` — reopen peer's shared screen viewer window
      - `/stop` — stop sharing or close active viewer
+     - `/pick-screen` — clear saved Wayland screen selection and re-prompt picker
+     - `/quality <low|auto|high>` — adjust share bitrate quality multiplier (`0.5×` / `1.0×` / `1.5×`, bidirectional)
+     - `/fps <15|30|60|auto>` — adjust share framerate for the session (bidirectional; seamless TX worker restart)
      - `/id` — display local `EndpointId`
      - `/add-peer <id>` — save peer `EndpointId` to `config.toml` and connect live
      - `/copy` — copy latest message (or URL in it) to clipboard
-     - `/stats` — show live video transport metrics (datagram vs stream, FPS, bitrate, drops)
+     - `/stats` — show live video transport & TX encode metrics (datagram vs stream, FPS, bitrate, drops, caps)
      - `/help` — show commands & shortcuts
      - `/quit` — exit cleanly
    - Keyboard shortcuts (`Ctrl+S`, `Ctrl+Y`, `Ctrl+Q`/`Ctrl+C`) remain active as fast aliases.
@@ -86,8 +91,9 @@ flowchart LR
 - `.gitignore` — ignores `/target`, `*.sock`, `.DS_Store`.
 
 ### `crates/core` (`gander-core`)
+- `src/bitrate.rs` — `TransportPath`, `QualityPreset`, `BitrateInput`, `BitratePlan`, `compute_bitrate`, `gop_size_for_fps`.
 - `src/paths.rs` — `~/.config/gander/...` & `~/.local/share/gander/...` (Unix) or `%APPDATA%\gander` & `%LOCALAPPDATA%\gander` (Windows), plus runtime UDS / Named Pipe path.
-- `src/config.rs` — `AppConfig`, `VideoConfig` (`fps`, `bitrate_kbps`, `allow_sw_fallback`, `sw_fps`, `sw_max_height`, `sw_bitrate_kbps`, `sw_threads`, `force_codec`), `secret.key` load/generate.
+- `src/config.rs` — `AppConfig`, `VideoConfig` (`fps = 30`, `allow_sw_fallback`, `sw_fps`, `sw_max_height`, `sw_threads`, `force_codec`; legacy static bitrate keys ignored), `secret.key` load/generate.
 - `src/codec.rs` — `Codec`, `CodecChoice`, `Capabilities`, directional `negotiate`, `missing_hw_warning`.
 - `src/storage.rs` — append-only JSONL `ChatStore` + UUIDv7 + `Outbox` reconstruction + deduplication + `Ack`.
 - `src/protocol.rs` — `ALPN = b"gander/1"`, `ControlMessage`, binary `VideoFrame` stream & datagram framing.

@@ -1,12 +1,14 @@
 use crate::common::{
-    WorkerArgs, WorkerMode, attach_appsink, get_appsrc, parser_element, run_ipc_pipeline_loop,
-    sw_decoder_element, sw_encoder_element,
+    AdaptiveBitrateController, WorkerArgs, WorkerMode, attach_appsink, configure_hw_rate_control,
+    get_appsrc, parser_element, run_ipc_pipeline_loop, set_bool_prop_if_matching,
+    set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element,
 };
 use crate::probe::{
     has_element, pick_win_capture_src, pick_win_hw_decoder, pick_win_hw_encoder,
     pick_win_video_sink,
 };
 use anyhow::{Context, Result, bail};
+use gander_core::bitrate::{BitrateInput, compute_bitrate};
 use gander_core::codec::Codec;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -46,6 +48,14 @@ pub fn run_windows(args: WorkerArgs) -> Result<()> {
 
 fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
     let parse = parser_element(args.choice.codec);
+    let initial_plan = compute_bitrate(BitrateInput {
+        width: 0,
+        height: 0,
+        fps: args.fps,
+        codec: args.choice,
+        path: args.transport_path,
+        quality: args.quality,
+    });
 
     if std::env::var_os("GANDER_FAKE_VIDEO").is_some() {
         let enc = if args.choice.hw {
@@ -53,7 +63,7 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
                 .ok_or_else(|| anyhow::anyhow!("no Windows HW encoder for {}", args.choice.codec))?;
             format!("{hw_enc} name=enc")
         } else {
-            sw_encoder_element(args.bitrate_kbps, args.threads)?
+            sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?
         };
         return Ok(format!(
             "videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate={}/1 ! \
@@ -110,37 +120,13 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
             ))
         }
     } else {
-        let enc = sw_encoder_element(args.bitrate_kbps, args.threads)?;
+        let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
         Ok(format!(
             "{cap_src} name=capsrc ! {download} ! video/x-raw,framerate={}/1 ! \
              videoscale ! video/x-raw,height=[1,{}] ! videoconvert ! {enc} ! \
              {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
             args.fps, args.max_height
         ))
-    }
-}
-
-fn set_u32_prop_if_matching(el: &gst::Element, name: &str, value: u32) {
-    if let Some(pspec) = el.find_property(name)
-        && pspec.value_type() == u32::static_type()
-    {
-        el.set_property(name, value);
-    }
-}
-
-fn set_i32_prop_if_matching(el: &gst::Element, name: &str, value: i32) {
-    if let Some(pspec) = el.find_property(name)
-        && pspec.value_type() == i32::static_type()
-    {
-        el.set_property(name, value);
-    }
-}
-
-fn set_bool_prop_if_matching(el: &gst::Element, name: &str, value: bool) {
-    if let Some(pspec) = el.find_property(name)
-        && pspec.value_type() == bool::static_type()
-    {
-        el.set_property(name, value);
     }
 }
 
@@ -155,24 +141,43 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         set_bool_prop_if_matching(&cap_el, "show-cursor", true);
     }
 
-    if let Some(enc_el) = pipeline.by_name("enc") {
-        set_u32_prop_if_matching(&enc_el, "bitrate", args.bitrate_kbps);
-        set_u32_prop_if_matching(&enc_el, "b-frames", 0);
-        set_u32_prop_if_matching(&enc_el, "bframes", 0);
-        set_u32_prop_if_matching(&enc_el, "gop-size", 120);
-        set_i32_prop_if_matching(&enc_el, "gop-size", 120);
-        set_u32_prop_if_matching(&enc_el, "key-int-max", 120);
-        set_bool_prop_if_matching(&enc_el, "low-latency", true);
-        set_bool_prop_if_matching(&enc_el, "zerolatency", true);
-    }
+    let rate_control = if args.choice.hw {
+        pipeline
+            .by_name("enc")
+            .map(|enc_el| configure_hw_rate_control(&enc_el, args.fps))
+            .unwrap_or_else(|| "default".to_string())
+    } else {
+        "sw".to_string()
+    };
 
     if let Some(parse_el) = pipeline.by_name("parse") {
         set_i32_prop_if_matching(&parse_el, "config-interval", -1);
     }
 
+    let (controller, info_rx) = AdaptiveBitrateController::attach(
+        &pipeline,
+        args.choice,
+        args.fps,
+        args.transport_path,
+        args.quality,
+        rate_control,
+    )
+    .map(|(c, rx)| (Some(c), Some(rx)))
+    .unwrap_or((None, None));
+
     let (tx, rx) = mpsc::channel(32);
     let appsink = attach_appsink(&pipeline, tx)?;
-    run_ipc_pipeline_loop(&args.socket, pipeline, Some(appsink), None, rx, None).await
+    run_ipc_pipeline_loop(
+        &args.socket,
+        pipeline,
+        Some(appsink),
+        None,
+        rx,
+        None,
+        controller,
+        info_rx,
+    )
+    .await
 }
 
 struct SendHwnd(isize);
@@ -402,6 +407,8 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
             Some(appsrc),
             rx,
             Some(close_rx),
+            None,
+            None,
         ));
         unsafe {
             let h = send_hwnd.as_hwnd();

@@ -1,7 +1,9 @@
+use crate::common::{apply_encoder_bitrate, configure_hw_rate_control, sw_encoder_element};
 #[cfg(target_os = "windows")]
 use crate::probe::{pick_win_hw_decoder, pick_win_hw_encoder};
-use crate::probe::{pick_sw_h264_decoder, pick_sw_h264_encoder, probe_capabilities};
+use crate::probe::{pick_sw_h264_decoder, probe_capabilities};
 use anyhow::{Result, bail};
+use gander_core::bitrate::{BitrateInput, QualityPreset, TransportPath, compute_bitrate};
 use gander_core::codec::{Codec, CodecChoice};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -65,10 +67,18 @@ pub fn run_bench(duration_secs: u64) -> Result<()> {
 }
 
 fn bench_one(choice: CodecChoice, duration_secs: u64) -> Result<BenchResult> {
-    let fps = if choice.hw { 60u64 } else { 24u64 };
+    let fps = if choice.hw { 30u64 } else { 24u64 };
     let num_buffers = fps * duration_secs;
+    let plan = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: fps as u32,
+        codec: choice,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
 
-    let (enc, parse, dec) = build_elements_desc(choice)?;
+    let (enc, parse, dec) = build_elements_desc(choice, plan.target_kbps, fps as u32)?;
     let pre = if choice.hw && cfg!(target_os = "linux") {
         "vapostproc"
     } else {
@@ -85,11 +95,11 @@ fn bench_one(choice: CodecChoice, duration_secs: u64) -> Result<BenchResult> {
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
-    if let Some(enc_el) = pipeline.by_name("enc")
-        && enc_el.has_property("bitrate")
-        && choice.hw
-    {
-        enc_el.set_property("bitrate", 4000u32);
+    if let Some(enc_el) = pipeline.by_name("enc") {
+        if choice.hw {
+            let _ = configure_hw_rate_control(&enc_el, fps as u32);
+        }
+        let _ = apply_encoder_bitrate(&enc_el, plan, false);
     }
 
     let frames = Arc::new(AtomicU64::new(0));
@@ -150,7 +160,11 @@ fn bench_one(choice: CodecChoice, duration_secs: u64) -> Result<BenchResult> {
     })
 }
 
-fn build_elements_desc(choice: CodecChoice) -> Result<(String, &'static str, String)> {
+fn build_elements_desc(
+    choice: CodecChoice,
+    target_kbps: u32,
+    fps: u32,
+) -> Result<(String, &'static str, String)> {
     match (choice.codec, choice.hw) {
         #[cfg(target_os = "linux")]
         (Codec::Av1, true) => Ok(("vaav1enc name=enc".into(), "av1parse", "vaav1dec".into())),
@@ -160,13 +174,13 @@ fn build_elements_desc(choice: CodecChoice) -> Result<(String, &'static str, Str
         (Codec::H264, true) => Ok(("vah264enc name=enc".into(), "h264parse", "vah264dec".into())),
         #[cfg(target_os = "macos")]
         (Codec::Hevc, true) => Ok((
-            "vtenc_h265 realtime=true allow-frame-reordering=false bitrate=4000".into(),
+            "vtenc_h265 name=enc realtime=true allow-frame-reordering=false".into(),
             "h265parse",
             "vtdec_hw".into(),
         )),
         #[cfg(target_os = "macos")]
         (Codec::H264, true) => Ok((
-            "vtenc_h264 realtime=true allow-frame-reordering=false bitrate=4000".into(),
+            "vtenc_h264 name=enc realtime=true allow-frame-reordering=false".into(),
             "h264parse",
             "vtdec_hw".into(),
         )),
@@ -184,19 +198,13 @@ fn build_elements_desc(choice: CodecChoice) -> Result<(String, &'static str, Str
             Ok((format!("{enc} name=enc"), parse, dec.into()))
         }
         (Codec::H264, false) => {
-            let enc = match pick_sw_h264_encoder() {
-                Some("x264enc") => {
-                    "x264enc speed-preset=ultrafast tune=zerolatency bframes=0 threads=2 bitrate=2500 key-int-max=120"
-                }
-                Some("openh264enc") => "openh264enc bitrate=2500000 complexity=low",
-                _ => bail!("no SW H.264 encoder found"),
-            };
+            let enc = sw_encoder_element(target_kbps, fps, 2)?;
             let dec = match pick_sw_h264_decoder() {
                 Some("avdec_h264") => "avdec_h264 max-threads=2",
                 Some("openh264dec") => "openh264dec",
                 _ => bail!("no SW H.264 decoder found"),
             };
-            Ok((enc.into(), "h264parse", dec.into()))
+            Ok((enc, "h264parse", dec.into()))
         }
         _ => bail!("unsupported benchmark target {choice}"),
     }

@@ -1,13 +1,15 @@
 use crate::common::{
-    PipelineRunOpts, PipelineStopReason, WorkerArgs, WorkerMode, attach_appsink,
-    attach_appsink_counted, get_appsrc, parser_element, run_ipc_pipeline_loop, run_pipeline_on_ipc,
-    sw_decoder_element, sw_encoder_element,
+    AdaptiveBitrateController, PipelineRunOpts, PipelineStopReason, WorkerArgs, WorkerMode,
+    attach_appsink, attach_appsink_counted, configure_hw_rate_control, get_appsrc, parser_element,
+    run_ipc_pipeline_loop, run_pipeline_on_ipc, set_i32_prop_if_matching, sw_decoder_element,
+    sw_encoder_element,
 };
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+use gander_core::bitrate::{BitrateInput, QualityPreset, TransportPath, compute_bitrate};
 use gander_core::codec::Codec;
-use gander_core::ipc::{IpcMessage, read_ipc_msg, write_ipc_msg};
+use gander_core::ipc::{IpcMessage, StreamInfo, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::{AppPaths, write_private_file};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -39,7 +41,12 @@ pub(crate) fn is_transient_pipewire_startup_error(err: &str) -> bool {
     lower.contains("pipewiresrc") && lower.contains("target not found")
 }
 
-async fn sleep_or_stop(reader: &mut OwnedReadHalf, delay: Duration) -> bool {
+async fn sleep_or_stop(
+    reader: &mut OwnedReadHalf,
+    delay: Duration,
+    current_path: &mut TransportPath,
+    current_quality: &mut QualityPreset,
+) -> bool {
     let deadline = tokio::time::Instant::now() + delay;
     loop {
         tokio::select! {
@@ -47,6 +54,8 @@ async fn sleep_or_stop(reader: &mut OwnedReadHalf, delay: Duration) -> bool {
             ipc_res = read_ipc_msg(reader) => {
                 match ipc_res {
                     Ok(Some(IpcMessage::Stop)) | Ok(None) | Err(_) => return true,
+                    Ok(Some(IpcMessage::SetTransportPath(path))) => *current_path = path,
+                    Ok(Some(IpcMessage::SetQuality(preset))) => *current_quality = preset,
                     Ok(Some(_)) => {}
                 }
             }
@@ -55,6 +64,9 @@ async fn sleep_or_stop(reader: &mut OwnedReadHalf, delay: Duration) -> bool {
 }
 
 async fn run_tx(args: WorkerArgs) -> Result<()> {
+    let mut current_path = args.transport_path;
+    let mut current_quality = args.quality;
+
     if std::env::var_os("GANDER_FAKE_VIDEO").is_some() {
         let parse = parser_element(args.choice.codec);
         let enc = match args.choice.codec {
@@ -68,10 +80,21 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
              appsink name=sink sync=false drop=true max-buffers=8",
             args.fps
         );
-        let pipeline = build_tx_pipeline(&args, &pipeline_str)?;
+        let (pipeline, ctrl, info_rx) =
+            build_tx_pipeline(&args, current_path, current_quality, &pipeline_str)?;
         let (tx, rx) = mpsc::channel(32);
         let appsink = attach_appsink(&pipeline, tx)?;
-        return run_ipc_pipeline_loop(&args.socket, pipeline, Some(appsink), None, rx, None).await;
+        return run_ipc_pipeline_loop(
+            &args.socket,
+            pipeline,
+            Some(appsink),
+            None,
+            rx,
+            None,
+            ctrl,
+            info_rx,
+        )
+        .await;
     }
 
     let paths = AppPaths::resolve()?;
@@ -139,7 +162,13 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                         MAX_PIPEWIRE_STARTUP_RETRIES + 1
                     );
                     if let Some((reader, _)) = ipc_pair.as_mut()
-                        && sleep_or_stop(reader, PIPEWIRE_STARTUP_RETRY_DELAY).await
+                        && sleep_or_stop(
+                            reader,
+                            PIPEWIRE_STARTUP_RETRY_DELAY,
+                            &mut current_path,
+                            &mut current_quality,
+                        )
+                        .await
                     {
                         return Ok(());
                     }
@@ -175,7 +204,15 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                 args.fps
             )
         } else {
-            let enc = sw_encoder_element(args.bitrate_kbps, args.threads)?;
+            let initial_plan = compute_bitrate(BitrateInput {
+                width: 0,
+                height: 0,
+                fps: args.fps,
+                codec: args.choice,
+                path: current_path,
+                quality: current_quality,
+            });
+            let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
             format!(
                 "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
                  video/x-raw,max-framerate={}/1 ! videoscale ! \
@@ -187,7 +224,8 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             )
         };
 
-        let pipeline = build_tx_pipeline(&args, &pipeline_str)?;
+        let (pipeline, bitrate_controller, stream_info_rx) =
+            build_tx_pipeline(&args, current_path, current_quality, &pipeline_str)?;
         // PipeWire + xdg-desktop-portal-wlr stamps buffer PTS with raw CLOCK_MONOTONIC uptime;
         // after our Paused settle, GstPipeline's base_time is also CLOCK_MONOTONIC, which would
         // cause GstBaseSrc::do_sync to wait for `base_time + pts` (~system uptime). Since
@@ -208,6 +246,8 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                 out_rx: rx,
                 extra_stop_rx: None,
                 tx_frame_counter: Some(frame_counter),
+                bitrate_controller,
+                stream_info_rx,
                 paused_settle: Some(PIPEWIRE_PAUSED_SETTLE),
             },
         )
@@ -229,7 +269,14 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                     MAX_PIPEWIRE_STARTUP_RETRIES + 1,
                     PIPEWIRE_STARTUP_RETRY_DELAY
                 );
-                if sleep_or_stop(reader, PIPEWIRE_STARTUP_RETRY_DELAY).await {
+                if sleep_or_stop(
+                    reader,
+                    PIPEWIRE_STARTUP_RETRY_DELAY,
+                    &mut current_path,
+                    &mut current_quality,
+                )
+                .await
+                {
                     break;
                 }
             }
@@ -271,31 +318,46 @@ fn attach_corrupted_buffer_drop_probe(pipeline: &gst::Pipeline) {
     });
 }
 
-fn build_tx_pipeline(args: &WorkerArgs, pipeline_str: &str) -> Result<gst::Pipeline> {
+fn build_tx_pipeline(
+    args: &WorkerArgs,
+    path: TransportPath,
+    quality: QualityPreset,
+    pipeline_str: &str,
+) -> Result<(
+    gst::Pipeline,
+    Option<AdaptiveBitrateController>,
+    Option<mpsc::UnboundedReceiver<StreamInfo>>,
+)> {
     tracing::info!("linux TX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
-    // Apply low-latency properties safely where supported by the element.
-    if let Some(enc_el) = pipeline.by_name("enc") {
-        if enc_el.has_property("bitrate") {
-            enc_el.set_property("bitrate", args.bitrate_kbps);
-        }
-        if enc_el.has_property("b-frames") {
-            enc_el.set_property("b-frames", 0u32);
-        }
-        if enc_el.has_property("key-int-max") {
-            enc_el.set_property("key-int-max", 120u32);
-        }
-    }
-    if let Some(parse_el) = pipeline.by_name("parse")
-        && parse_el.has_property("config-interval")
-    {
-        parse_el.set_property("config-interval", -1i32);
+    let rate_control = if args.choice.hw {
+        pipeline
+            .by_name("enc")
+            .map(|enc_el| configure_hw_rate_control(&enc_el, args.fps))
+            .unwrap_or_else(|| "default".to_string())
+    } else {
+        "sw".to_string()
+    };
+
+    if let Some(parse_el) = pipeline.by_name("parse") {
+        set_i32_prop_if_matching(&parse_el, "config-interval", -1);
     }
 
-    Ok(pipeline)
+    let (controller, info_rx) = AdaptiveBitrateController::attach(
+        &pipeline,
+        args.choice,
+        args.fps,
+        path,
+        quality,
+        rate_control,
+    )
+    .map(|(c, rx)| (Some(c), Some(rx)))
+    .unwrap_or((None, None));
+
+    Ok((pipeline, controller, info_rx))
 }
 
 pub(crate) fn is_wayland_window_closed_error(err: &str) -> bool {
@@ -343,6 +405,8 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
             out_rx: rx,
             extra_stop_rx: None,
             tx_frame_counter: None,
+            bitrate_controller: None,
+            stream_info_rx: None,
             paused_settle: None,
         },
     )

@@ -17,21 +17,19 @@ pub enum ForceCodec {
 }
 
 /// Video encoding and software-fallback configuration stored under `[video]` in `config.toml`.
+/// Bitrate is computed automatically from negotiated capture resolution, framerate, codec, and
+/// connection path (legacy `bitrate_kbps` / `sw_bitrate_kbps` keys in existing configs are ignored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoConfig {
-    /// Target framerate for hardware encoding (30 or 60).
+    /// Target framerate for hardware encoding (default: 30; adjustable per-session via `/fps`).
     pub fps: u32,
-    /// Target bitrate in kbps for hardware encoding (~4000).
-    pub bitrate_kbps: u32,
     /// Allow falling back to CPU H.264 encoding/decoding when no common HW codec is available.
     pub allow_sw_fallback: bool,
     /// Capped framerate in software fallback mode to conserve CPU.
     pub sw_fps: u32,
     /// Maximum vertical resolution in software fallback mode (e.g., 1080p).
     pub sw_max_height: u32,
-    /// Target bitrate in kbps in software fallback mode.
-    pub sw_bitrate_kbps: u32,
     /// Maximum encoder/decoder CPU threads in software fallback mode.
     pub sw_threads: u32,
     /// Optional codec override (`"auto"`, `"av1"`, `"hevc"`, `"h264"`, `"h264-sw"`).
@@ -41,12 +39,10 @@ pub struct VideoConfig {
 impl Default for VideoConfig {
     fn default() -> Self {
         Self {
-            fps: 60,
-            bitrate_kbps: 4000,
+            fps: 30,
             allow_sw_fallback: true,
             sw_fps: 24,
             sw_max_height: 1080,
-            sw_bitrate_kbps: 2500,
             sw_threads: 2,
             force_codec: ForceCodec::Auto,
         }
@@ -68,12 +64,11 @@ const DEFAULT_CONFIG_TEMPLATE: &str = r#"# gander configuration (~/.config/gande
 # peer_endpoint_id = ""
 
 [video]
-fps = 60
-bitrate_kbps = 4000
+# Bitrate scales automatically with capture resolution, framerate, codec, and connection path.
+fps = 30
 allow_sw_fallback = true
 sw_fps = 24
 sw_max_height = 1080
-sw_bitrate_kbps = 2500
 sw_threads = 2
 force_codec = "auto"
 "#;

@@ -1,3 +1,4 @@
+use crate::bitrate::QualityPreset;
 use crate::codec::{Capabilities, CodecChoice};
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -29,6 +30,7 @@ const TAG_ACK: u8 = 0x03;
 const TAG_START_SHARE: u8 = 0x04;
 const TAG_STOP_SHARE: u8 = 0x05;
 const TAG_REQUEST_KEYFRAME: u8 = 0x06;
+const TAG_SHARE_TUNING: u8 = 0x07;
 
 /// Reliable control & chat messages exchanged on `STREAM_CONTROL`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,12 @@ pub enum ControlMessage {
     },
     StopShare,
     RequestKeyframe,
+    /// Bidirectional session tuning request (`/quality` and/or `/fps`).
+    /// `fps == Some(0)` resets framerate to `auto` (`config.video.fps`).
+    ShareTuning {
+        quality: Option<QualityPreset>,
+        fps: Option<u32>,
+    },
 }
 
 impl ControlMessage {
@@ -62,6 +70,7 @@ impl ControlMessage {
             Self::StartShare { .. } => TAG_START_SHARE,
             Self::StopShare => TAG_STOP_SHARE,
             Self::RequestKeyframe => TAG_REQUEST_KEYFRAME,
+            Self::ShareTuning { .. } => TAG_SHARE_TUNING,
         }
     }
 }
@@ -85,6 +94,14 @@ struct StartSharePayload {
     fps: u32,
     width: u32,
     height: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShareTuningPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<QualityPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fps: Option<u32>,
 }
 
 /// Write a framed `ControlMessage` as `[u8 tag][u32 be len][payload]`.
@@ -112,6 +129,10 @@ pub async fn write_control_msg<W: AsyncWrite + Unpin>(
             height: *height,
         })?,
         ControlMessage::StopShare | ControlMessage::RequestKeyframe => Vec::new(),
+        ControlMessage::ShareTuning { quality, fps } => serde_json::to_vec(&ShareTuningPayload {
+            quality: *quality,
+            fps: *fps,
+        })?,
     };
 
     if payload.len() > MAX_CONTROL_LEN {
@@ -183,6 +204,13 @@ pub async fn read_control_msg<R: AsyncRead + Unpin>(
         }
         TAG_STOP_SHARE => ControlMessage::StopShare,
         TAG_REQUEST_KEYFRAME => ControlMessage::RequestKeyframe,
+        TAG_SHARE_TUNING => {
+            let p: ShareTuningPayload = serde_json::from_slice(&payload)?;
+            ControlMessage::ShareTuning {
+                quality: p.quality,
+                fps: p.fps,
+            }
+        }
         other => bail!("unknown control message tag 0x{other:02x}"),
     };
 

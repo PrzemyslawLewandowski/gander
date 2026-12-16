@@ -1,3 +1,4 @@
+use crate::bitrate::QualityPreset;
 use crate::codec::{Capabilities, CodecChoice, NegotiatedCodecs, negotiate};
 use crate::config::VideoConfig;
 use crate::protocol::{
@@ -172,6 +173,10 @@ pub enum NetEvent {
     /// Emitted once per established connection immediately after the `Capabilities` handshake.
     /// The caller should flush its pending `Outbox` messages upon receiving this event.
     SessionReady(NegotiatedCodecs),
+    /// Emitted alongside `SessionReady` to advertise optional protocol features supported by peer.
+    PeerCapabilities {
+        supports_share_tuning: bool,
+    },
     IncomingChat {
         id: Uuid,
         ts: u64,
@@ -189,6 +194,12 @@ pub enum NetEvent {
     },
     PeerStoppedShare,
     KeyframeRequested,
+    /// Remote peer requested a session quality and/or framerate change for the active share.
+    /// `fps == Some(0)` means reset to `auto`.
+    PeerRequestedTuning {
+        quality: Option<QualityPreset>,
+        fps: Option<u32>,
+    },
     IncomingVideoFrame(VideoFrame),
     UnauthorizedAttempt(EndpointId),
     StatusNotice(String),
@@ -268,6 +279,20 @@ impl P2pHandle {
         let _ = self
             .cmd_tx
             .send(SessionCommand::Control(ControlMessage::RequestKeyframe));
+        Ok(())
+    }
+
+    pub fn send_share_tuning(
+        &self,
+        quality: Option<QualityPreset>,
+        fps: Option<u32>,
+    ) -> Result<()> {
+        let _ = self
+            .cmd_tx
+            .send(SessionCommand::Control(ControlMessage::ShareTuning {
+                quality,
+                fps,
+            }));
         Ok(())
     }
 
@@ -735,7 +760,9 @@ async fn run_session(
         open_or_accept_streams(&conn, is_initiator).await?;
 
     // 2. Exchange Capabilities concurrently to avoid any half-duplex stall.
-    let local_msg = ControlMessage::Capabilities(local_caps.clone());
+    let mut advertised_caps = local_caps.clone();
+    advertised_caps.supports_share_tuning = true;
+    let local_msg = ControlMessage::Capabilities(advertised_caps);
     let (_, first_remote) = tokio::try_join!(
         write_control_msg(&mut ctrl_send, &local_msg),
         read_control_msg(&mut ctrl_recv),
@@ -748,9 +775,12 @@ async fn run_session(
 
     let negotiated = negotiate(&local_caps, &remote_caps, &video_config);
 
-    // Emit initial connection state (DirectP2p vs Relay) and SessionReady.
+    // Emit initial connection state (DirectP2p vs Relay), peer feature flags, and SessionReady.
     let initial_state = classify_conn_state(&conn);
     let _ = event_tx.send(NetEvent::ConnStateChanged(initial_state));
+    let _ = event_tx.send(NetEvent::PeerCapabilities {
+        supports_share_tuning: remote_caps.supports_share_tuning,
+    });
     let _ = event_tx.send(NetEvent::SessionReady(negotiated));
 
     // 3–8. Run all session I/O tasks in a JoinSet so every task is aborted cleanly on exit.
@@ -816,6 +846,9 @@ async fn run_session(
                     }
                     ControlMessage::RequestKeyframe => {
                         let _ = event_tx.send(NetEvent::KeyframeRequested);
+                    }
+                    ControlMessage::ShareTuning { quality, fps } => {
+                        let _ = event_tx.send(NetEvent::PeerRequestedTuning { quality, fps });
                     }
                 }
             }

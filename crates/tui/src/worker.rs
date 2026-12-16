@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use gander_core::bitrate::{QualityPreset, TransportPath};
 use gander_core::codec::{Capabilities, CodecChoice};
 use gander_core::config::VideoConfig;
-use gander_core::ipc::{IpcMessage, read_ipc_msg, write_ipc_msg};
+use gander_core::ipc::{IpcMessage, StreamInfo, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::AppPaths;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -27,17 +28,30 @@ pub enum ShareMode {
     Viewing,
 }
 
-/// Events coming back from the active `gander-video-worker` subprocess over UDS.
+/// Events coming back from the active `gander-video-worker` subprocess over IPC.
+/// Lifecycle events carry `worker_gen` so stale events from a restarted worker are ignored.
 #[derive(Debug)]
 pub enum WorkerEvent {
     CapturedFrame {
+        worker_gen: u64,
         pts_ns: u64,
         flags: u8,
         data: Bytes,
     },
-    ViewerClosed,
-    Error(String),
-    Exited,
+    StreamInfo {
+        worker_gen: u64,
+        info: StreamInfo,
+    },
+    ViewerClosed {
+        worker_gen: u64,
+    },
+    Error {
+        worker_gen: u64,
+        message: String,
+    },
+    Exited {
+        worker_gen: u64,
+    },
 }
 
 /// Resolve the path to the companion `gander-video-worker` binary:
@@ -124,10 +138,11 @@ pub async fn probe_capabilities() -> Capabilities {
     }
 }
 
-/// Manages at most one ephemeral `gander-video-worker` process communicating over a private UDS.
+/// Manages at most one ephemeral `gander-video-worker` process communicating over a private IPC channel.
 pub struct VideoWorkerManager {
     paths: AppPaths,
     mode: ShareMode,
+    active_gen: u64,
     socket_path: Option<PathBuf>,
     child: Option<Child>,
     ipc_tx: Option<mpsc::Sender<IpcMessage>>,
@@ -142,6 +157,7 @@ impl VideoWorkerManager {
             Self {
                 paths,
                 mode: ShareMode::Idle,
+                active_gen: 0,
                 socket_path: None,
                 child: None,
                 ipc_tx: None,
@@ -156,13 +172,25 @@ impl VideoWorkerManager {
         self.mode
     }
 
+    #[cfg(test)]
+    pub fn active_gen(&self) -> u64 {
+        self.active_gen
+    }
+
+    pub fn is_current_gen(&self, worker_gen: u64) -> bool {
+        self.active_gen == worker_gen
+    }
+
     /// Spawn `gander-video-worker` in TX or RX mode, automatically stopping any existing worker
     /// first (enforcing one-way screen-sharing takeover semantics).
     pub async fn start(
         &mut self,
         mode: ShareMode,
         choice: CodecChoice,
+        fps_override: Option<u32>,
         video_cfg: &VideoConfig,
+        path: TransportPath,
+        quality: QualityPreset,
     ) -> Result<()> {
         if mode == ShareMode::Idle {
             self.stop().await;
@@ -174,6 +202,7 @@ impl VideoWorkerManager {
         self.paths.ensure_dirs()?;
 
         let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let worker_gen = seq;
         let sock_path = self.paths.worker_socket_path(std::process::id(), seq);
 
         #[cfg(unix)]
@@ -201,11 +230,11 @@ impl VideoWorkerManager {
             ShareMode::Idle => unreachable!(),
         };
 
-        let (fps, bitrate) = if choice.hw {
-            (video_cfg.fps, video_cfg.bitrate_kbps)
+        let fps = fps_override.unwrap_or(if choice.hw {
+            video_cfg.fps
         } else {
-            (video_cfg.sw_fps, video_cfg.sw_bitrate_kbps)
-        };
+            video_cfg.sw_fps
+        });
 
         let bin = resolve_worker_binary();
         let worker_stderr = std::fs::OpenOptions::new()
@@ -215,11 +244,14 @@ impl VideoWorkerManager {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
         tracing::info!(
-            "spawning {} --mode {} --codec {} --hw {}",
+            "spawning {} --mode {} --codec {} --hw {} --fps {} --path {} --quality {}",
             bin.display(),
             mode_arg,
             choice.codec.as_str(),
-            choice.hw
+            choice.hw,
+            fps,
+            path,
+            quality
         );
         let mut cmd = Command::new(&bin);
         cmd.args([
@@ -233,8 +265,10 @@ impl VideoWorkerManager {
                 &sock_path.to_string_lossy(),
                 "--fps",
                 &fps.to_string(),
-                "--bitrate",
-                &bitrate.to_string(),
+                "--path",
+                path.as_str(),
+                "--quality",
+                quality.as_str(),
                 "--max-height",
                 &video_cfg.sw_max_height.to_string(),
                 "--threads",
@@ -261,17 +295,19 @@ impl VideoWorkerManager {
             {
                 match tokio::time::timeout(accept_timeout, listener.accept()).await {
                     Ok(Ok((stream, _))) => {
-                        run_ipc_bridge(stream, ipc_rx, event_tx.clone()).await;
+                        run_ipc_bridge(worker_gen, stream, ipc_rx, event_tx.clone()).await;
                     }
                     Ok(Err(e)) => {
-                        let _ = event_tx.send(WorkerEvent::Error(format!(
-                            "video worker socket accept failed: {e}"
-                        )));
+                        let _ = event_tx.send(WorkerEvent::Error {
+                            worker_gen,
+                            message: format!("video worker socket accept failed: {e}"),
+                        });
                     }
                     Err(_) => {
-                        let _ = event_tx.send(WorkerEvent::Error(
-                            "video worker did not connect to Unix socket in time".into(),
-                        ));
+                        let _ = event_tx.send(WorkerEvent::Error {
+                            worker_gen,
+                            message: "video worker did not connect to Unix socket in time".into(),
+                        });
                     }
                 }
             }
@@ -279,24 +315,27 @@ impl VideoWorkerManager {
             {
                 match tokio::time::timeout(accept_timeout, pipe_server.connect()).await {
                     Ok(Ok(())) => {
-                        run_ipc_bridge(pipe_server, ipc_rx, event_tx.clone()).await;
+                        run_ipc_bridge(worker_gen, pipe_server, ipc_rx, event_tx.clone()).await;
                     }
                     Ok(Err(e)) => {
-                        let _ = event_tx.send(WorkerEvent::Error(format!(
-                            "video worker named pipe accept failed: {e}"
-                        )));
+                        let _ = event_tx.send(WorkerEvent::Error {
+                            worker_gen,
+                            message: format!("video worker named pipe accept failed: {e}"),
+                        });
                     }
                     Err(_) => {
-                        let _ = event_tx.send(WorkerEvent::Error(
-                            "video worker did not connect to named pipe in time".into(),
-                        ));
+                        let _ = event_tx.send(WorkerEvent::Error {
+                            worker_gen,
+                            message: "video worker did not connect to named pipe in time".into(),
+                        });
                     }
                 }
             }
-            let _ = event_tx.send(WorkerEvent::Exited);
+            let _ = event_tx.send(WorkerEvent::Exited { worker_gen });
         });
 
         self.mode = mode;
+        self.active_gen = worker_gen;
         self.socket_path = Some(sock_path);
         self.child = Some(child);
         self.ipc_tx = Some(ipc_tx);
@@ -319,6 +358,24 @@ impl VideoWorkerManager {
         }
         if let Some(tx) = &self.ipc_tx {
             let _ = tx.send(IpcMessage::RequestKeyframe).await;
+        }
+    }
+
+    pub fn set_transport_path(&self, path: TransportPath) {
+        if self.mode != ShareMode::Sharing {
+            return;
+        }
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.try_send(IpcMessage::SetTransportPath(path));
+        }
+    }
+
+    pub fn set_quality(&self, preset: QualityPreset) {
+        if self.mode != ShareMode::Sharing {
+            return;
+        }
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.try_send(IpcMessage::SetQuality(preset));
         }
     }
 
@@ -349,6 +406,7 @@ impl VideoWorkerManager {
 }
 
 async fn run_ipc_bridge<S>(
+    worker_gen: u64,
     stream: S,
     mut ipc_rx: mpsc::Receiver<IpcMessage>,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -375,21 +433,32 @@ async fn run_ipc_bridge<S>(
                     data,
                 })) => {
                     let _ = event_tx.send(WorkerEvent::CapturedFrame {
+                        worker_gen,
                         pts_ns,
                         flags,
                         data,
                     });
                 }
+                Ok(Some(IpcMessage::StreamInfo(info))) => {
+                    let _ = event_tx.send(WorkerEvent::StreamInfo { worker_gen, info });
+                }
                 Ok(Some(IpcMessage::ViewerClosed)) => {
-                    let _ = event_tx.send(WorkerEvent::ViewerClosed);
+                    let _ = event_tx.send(WorkerEvent::ViewerClosed { worker_gen });
                     break;
                 }
                 Ok(Some(IpcMessage::Error(err))) => {
                     tracing::error!("video-worker reported error: {err}");
-                    let _ = event_tx.send(WorkerEvent::Error(err));
+                    let _ = event_tx.send(WorkerEvent::Error {
+                        worker_gen,
+                        message: err,
+                    });
                 }
                 Ok(Some(IpcMessage::Stop)) | Ok(None) => break,
-                Ok(Some(IpcMessage::RequestKeyframe)) => {}
+                Ok(Some(
+                    IpcMessage::RequestKeyframe
+                    | IpcMessage::SetTransportPath(_)
+                    | IpcMessage::SetQuality(_),
+                )) => {}
                 Err(e) => {
                     debug!("video worker IPC read ended: {e}");
                     break;

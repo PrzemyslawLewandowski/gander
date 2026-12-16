@@ -11,12 +11,14 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use gander_core::EndpointId;
+use gander_core::bitrate::{MAX_USER_FPS, MIN_USER_FPS, QualityPreset, TransportPath};
 use gander_core::codec::{Capabilities, CodecChoice, NegotiatedCodecs, missing_hw_warning};
 use gander_core::config::{AppConfig, load_or_create_secret_key};
+use gander_core::ipc::StreamInfo;
 use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode};
 use gander_core::paths::AppPaths;
 use gander_core::storage::ChatStore;
-use gander_core::EndpointId;
 use n0_future::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -65,7 +67,11 @@ pub struct App {
     pub local_caps: Capabilities,
     pub conn_state: ConnState,
     pub codecs: NegotiatedCodecs,
+    pub peer_supports_share_tuning: bool,
     pub peer_share: Option<ActivePeerShare>,
+    pub session_quality: QualityPreset,
+    pub session_fps: Option<u32>,
+    pub tx_stream_info: Option<StreamInfo>,
     pub timeline: Vec<TimelineItem>,
     pub pending_unauthorized_peer: Option<EndpointId>,
     pub rejected_peers: Vec<EndpointId>,
@@ -318,6 +324,8 @@ impl App {
                 ParsedCommand::View => self.reopen_viewer().await,
                 ParsedCommand::Stop => self.stop_active_video(true).await,
                 ParsedCommand::PickScreen => self.pick_screen().await,
+                ParsedCommand::Quality(arg) => self.handle_quality_command(arg).await,
+                ParsedCommand::Fps(arg) => self.handle_fps_command(arg).await,
                 ParsedCommand::Id => {
                     let id = self.p2p.local_id().to_string();
                     self.push_notice(NoticeLevel::Info, format!("Local EndpointId: {id}"));
@@ -398,10 +406,25 @@ impl App {
                         .max_datagram_size
                         .map(|m| format!("{m} B"))
                         .unwrap_or_else(|| "disabled".to_string());
+                    let tx_encode_line = if let Some(info) = &self.tx_stream_info {
+                        format!(
+                            "\nTX encode: {}x{} @ {} fps | {} {} kbps (peak {}, {}, {})",
+                            info.width,
+                            info.height,
+                            info.fps,
+                            info.quality,
+                            info.target_bitrate_kbps,
+                            info.max_bitrate_kbps,
+                            info.rate_control,
+                            info.path,
+                        )
+                    } else {
+                        String::new()
+                    };
                     self.push_notice(
                         NoticeLevel::Info,
                         format!(
-                            "Stats ({:.1}s) | TX: {} stream, {} dgram, {} dropped ({:.1} fps, {:.0} kbps, avg {} B) | RX: {} stream, {} dgram ({:.1} fps, {:.0} kbps, avg {} B) | MaxDgram: {}\nLocal codecs: HW enc {:?} / dec {:?} | SW enc {:?} / dec {:?}",
+                            "Stats ({:.1}s) | TX: {} stream, {} dgram, {} dropped ({:.1} fps, {:.0} kbps, avg {} B) | RX: {} stream, {} dgram ({:.1} fps, {:.0} kbps, avg {} B) | MaxDgram: {}{}\nLocal codecs: HW enc {:?} / dec {:?} | SW enc {:?} / dec {:?}",
                             s.elapsed_secs,
                             s.frames_tx_stream,
                             s.frames_tx_datagram,
@@ -415,6 +438,7 @@ impl App {
                             s.rx_kbps,
                             s.avg_rx_frame_bytes,
                             dgram_mtu,
+                            tx_encode_line,
                             self.local_caps.hw_encoders,
                             self.local_caps.hw_decoders,
                             self.local_caps.sw_encoders,
@@ -426,7 +450,7 @@ impl App {
                 ParsedCommand::Help => {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "Commands: /share, /view, /stop, /pick-screen, /id, /add-peer <id>, /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
+                        "Commands: /share, /view, /stop, /pick-screen, /quality <low|auto|high>, /fps <15|30|60|auto>, /id, /add-peer <id>, /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
                     );
                     self.scroll_from_bottom = 0;
                 }
@@ -511,15 +535,20 @@ impl App {
             let _ = self.p2p.send_stop_share();
         }
 
-        let fps = if tx_codec.hw {
-            self.config.video.fps
-        } else {
-            self.config.video.sw_fps
-        };
+        let fps = self.effective_tx_fps(tx_codec);
+        let path = TransportPath::from(self.conn_state);
+        self.tx_stream_info = None;
 
         match self
             .worker
-            .start(ShareMode::Sharing, tx_codec, &self.config.video)
+            .start(
+                ShareMode::Sharing,
+                tx_codec,
+                Some(fps),
+                &self.config.video,
+                path,
+                self.session_quality,
+            )
             .await
         {
             Ok(()) => {
@@ -531,13 +560,235 @@ impl App {
                 };
                 self.push_notice(
                     NoticeLevel::Info,
-                    format!("Started screen sharing ({tx_codec} @ {fps} fps){hint}."),
+                    format!(
+                        "Started screen sharing ({tx_codec} @ {fps} fps, quality: {}){hint}.",
+                        self.session_quality
+                    ),
                 );
             }
             Err(e) => {
                 self.push_notice(
                     NoticeLevel::Error,
                     format!("Failed to start video worker: {e}"),
+                );
+            }
+        }
+    }
+
+    fn effective_tx_fps(&self, choice: CodecChoice) -> u32 {
+        self.session_fps.unwrap_or(if choice.hw {
+            self.config.video.fps
+        } else {
+            self.config.video.sw_fps
+        })
+    }
+
+    async fn handle_quality_command(&mut self, arg: &str) {
+        if arg.is_empty() {
+            self.push_notice(
+                NoticeLevel::Info,
+                format!(
+                    "Current share quality: {} (use /quality low|auto|high).",
+                    self.session_quality
+                ),
+            );
+            self.scroll_from_bottom = 0;
+            return;
+        }
+
+        let preset = match QualityPreset::from_str(arg) {
+            Ok(p) => p,
+            Err(_) => {
+                self.push_notice(
+                    NoticeLevel::Error,
+                    format!("Invalid quality '{arg}'. Usage: /quality <low|auto|high>"),
+                );
+                self.scroll_from_bottom = 0;
+                return;
+            }
+        };
+
+        // If viewing peer's share (even with viewer window currently closed), forward request.
+        if self.worker.mode() == ShareMode::Viewing || self.peer_share.is_some() {
+            if self.conn_state == ConnState::Offline {
+                self.push_notice(NoticeLevel::Warning, "Cannot adjust peer quality while offline.");
+            } else if !self.peer_supports_share_tuning {
+                self.push_notice(
+                    NoticeLevel::Warning,
+                    "Peer is running an older version without remote tuning; ask them to run /quality.",
+                );
+            } else {
+                let _ = self.p2p.send_share_tuning(Some(preset), None);
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!("Requested peer share quality: {preset}."),
+                );
+                self.set_toast(format!("Requested quality: {preset}"));
+            }
+            self.scroll_from_bottom = 0;
+            return;
+        }
+
+        self.apply_local_quality(preset, false);
+        self.scroll_from_bottom = 0;
+    }
+
+    fn apply_local_quality(&mut self, preset: QualityPreset, from_peer: bool) {
+        self.session_quality = preset;
+        let mult = preset.multiplier();
+        if self.worker.mode() == ShareMode::Sharing {
+            self.worker.set_quality(preset);
+            let msg = if from_peer {
+                format!("Peer requested share quality: {preset} ({mult:.1}x auto bitrate).")
+            } else {
+                format!("Share quality set to {preset} ({mult:.1}x auto bitrate).")
+            };
+            self.push_notice(NoticeLevel::Info, msg);
+            self.set_toast(format!("Quality: {preset}"));
+        } else if !from_peer {
+            self.push_notice(
+                NoticeLevel::Info,
+                format!(
+                    "Share quality set to {preset} ({mult:.1}x auto bitrate; applies to next share)."
+                ),
+            );
+        }
+    }
+
+    async fn handle_fps_command(&mut self, arg: &str) {
+        if arg.is_empty() {
+            let desc = match self.session_fps {
+                Some(fps) => format!("{fps} fps (session override)"),
+                None => format!("auto ({} fps HW / {} fps SW)", self.config.video.fps, self.config.video.sw_fps),
+            };
+            self.push_notice(
+                NoticeLevel::Info,
+                format!("Current share framerate: {desc} (use /fps <15|30|60|auto>)."),
+            );
+            self.scroll_from_bottom = 0;
+            return;
+        }
+
+        let parsed: Option<u32> = if arg.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            match arg.parse::<u32>() {
+                Ok(n) if (MIN_USER_FPS..=MAX_USER_FPS).contains(&n) => Some(n),
+                _ => {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        format!(
+                            "Invalid framerate '{arg}'. Use 'auto' or an integer between {MIN_USER_FPS} and {MAX_USER_FPS} (e.g. /fps 30 or /fps 60)."
+                        ),
+                    );
+                    self.scroll_from_bottom = 0;
+                    return;
+                }
+            }
+        };
+
+        // If viewing peer's share, forward the request over STREAM_CONTROL when supported.
+        if self.worker.mode() == ShareMode::Viewing || self.peer_share.is_some() {
+            if self.conn_state == ConnState::Offline {
+                self.push_notice(NoticeLevel::Warning, "Cannot adjust peer framerate while offline.");
+            } else if !self.peer_supports_share_tuning {
+                self.push_notice(
+                    NoticeLevel::Warning,
+                    "Peer is running an older version without remote tuning; ask them to run /fps.",
+                );
+            } else {
+                let wire_fps = parsed.unwrap_or(0);
+                let _ = self.p2p.send_share_tuning(None, Some(wire_fps));
+                let label = parsed
+                    .map(|n| format!("{n} fps"))
+                    .unwrap_or_else(|| "auto".to_string());
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!("Requested peer share framerate: {label}."),
+                );
+                self.set_toast(format!("Requested fps: {label}"));
+            }
+            self.scroll_from_bottom = 0;
+            return;
+        }
+
+        self.apply_local_fps(parsed, false).await;
+        self.scroll_from_bottom = 0;
+    }
+
+    async fn apply_local_fps(&mut self, requested: Option<u32>, from_peer: bool) {
+        let prev_override = self.session_fps;
+        self.session_fps = requested;
+
+        if self.worker.mode() != ShareMode::Sharing {
+            if !from_peer {
+                let label = requested
+                    .map(|n| format!("{n} fps"))
+                    .unwrap_or_else(|| format!("auto ({} fps)", self.config.video.fps));
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!("Share framerate set to {label} (applies to next share)."),
+                );
+            }
+            return;
+        }
+
+        let Some(tx_codec) = self.codecs.tx else {
+            return;
+        };
+        let prev_effective = prev_override.unwrap_or(if tx_codec.hw {
+            self.config.video.fps
+        } else {
+            self.config.video.sw_fps
+        });
+        let next_effective = self.effective_tx_fps(tx_codec);
+
+        if prev_effective == next_effective {
+            let msg = if from_peer {
+                format!("Peer requested {next_effective} fps (already active).")
+            } else {
+                format!("Share framerate is already {next_effective} fps.")
+            };
+            self.push_notice(NoticeLevel::Info, msg);
+            return;
+        }
+
+        // Restart only the local TX worker cleanly in-place without sending StopShare, so the
+        // peer's viewer window stays open seamlessly and picks up the fresh IDR + framerate.
+        self.tx_stream_info = None;
+        let path = TransportPath::from(self.conn_state);
+        match self
+            .worker
+            .start(
+                ShareMode::Sharing,
+                tx_codec,
+                Some(next_effective),
+                &self.config.video,
+                path,
+                self.session_quality,
+            )
+            .await
+        {
+            Ok(()) => {
+                let sw_note = if !tx_codec.hw && next_effective > self.config.video.sw_fps {
+                    " (software encoding may use higher CPU)"
+                } else {
+                    ""
+                };
+                let msg = if from_peer {
+                    format!(
+                        "Peer requested {next_effective} fps — switched screen share to {next_effective} fps{sw_note}."
+                    )
+                } else {
+                    format!("Switched screen share to {next_effective} fps{sw_note}.")
+                };
+                self.push_notice(NoticeLevel::Info, msg);
+                self.set_toast(format!("FPS: {next_effective}"));
+            }
+            Err(e) => {
+                self.push_notice(
+                    NoticeLevel::Error,
+                    format!("Failed restarting TX worker at {next_effective} fps: {e}"),
                 );
             }
         }
@@ -588,7 +839,14 @@ impl App {
 
         match self
             .worker
-            .start(ShareMode::Viewing, share.codec, &self.config.video)
+            .start(
+                ShareMode::Viewing,
+                share.codec,
+                Some(share.fps),
+                &self.config.video,
+                TransportPath::from(self.conn_state),
+                QualityPreset::Auto,
+            )
             .await
         {
             Ok(()) => {
@@ -615,6 +873,7 @@ impl App {
     async fn stop_active_video(&mut self, notify_peer: bool) {
         let prev = self.worker.mode();
         let had_peer_share = self.peer_share.take().is_some();
+        self.tx_stream_info = None;
         if prev == ShareMode::Idle && !had_peer_share {
             self.set_toast("No active screen share");
             return;
@@ -639,6 +898,8 @@ impl App {
                 self.conn_state = state;
                 if state == ConnState::Offline {
                     self.codecs = NegotiatedCodecs::default();
+                    self.peer_supports_share_tuning = false;
+                    self.tx_stream_info = None;
                     let had_peer_share = self.peer_share.take().is_some();
                     if self.worker.mode() != ShareMode::Idle {
                         self.worker.stop().await;
@@ -652,7 +913,14 @@ impl App {
                             "Peer disconnected — peer screen share ended.",
                         );
                     }
+                } else if self.worker.mode() == ShareMode::Sharing {
+                    self.worker.set_transport_path(TransportPath::from(state));
                 }
+            }
+            NetEvent::PeerCapabilities {
+                supports_share_tuning,
+            } => {
+                self.peer_supports_share_tuning = supports_share_tuning;
             }
             NetEvent::SessionReady(codecs) => {
                 self.codecs = codecs;
@@ -692,10 +960,18 @@ impl App {
                         "Peer started sharing — stopping local share and switching to viewer.",
                     );
                 }
+                self.tx_stream_info = None;
                 self.p2p.reset_stats();
                 match self
                     .worker
-                    .start(ShareMode::Viewing, codec, &self.config.video)
+                    .start(
+                        ShareMode::Viewing,
+                        codec,
+                        Some(fps),
+                        &self.config.video,
+                        TransportPath::from(self.conn_state),
+                        QualityPreset::Auto,
+                    )
                     .await
                 {
                     Ok(()) => {
@@ -729,6 +1005,25 @@ impl App {
             NetEvent::KeyframeRequested => {
                 self.worker.request_keyframe().await;
             }
+            NetEvent::PeerRequestedTuning { quality, fps } => {
+                if self.worker.mode() == ShareMode::Sharing {
+                    if let Some(preset) = quality {
+                        self.apply_local_quality(preset, true);
+                    }
+                    if let Some(wire_fps) = fps {
+                        let requested = if wire_fps == 0 {
+                            None
+                        } else if (MIN_USER_FPS..=MAX_USER_FPS).contains(&wire_fps) {
+                            Some(wire_fps)
+                        } else {
+                            None
+                        };
+                        if wire_fps == 0 || requested.is_some() {
+                            self.apply_local_fps(requested, true).await;
+                        }
+                    }
+                }
+            }
             NetEvent::IncomingVideoFrame(frame) => {
                 self.worker
                     .send_frame_to_viewer(frame.pts_ns, frame.flags, frame.data)
@@ -759,13 +1054,24 @@ impl App {
     async fn handle_worker_event(&mut self, ev: WorkerEvent) {
         match ev {
             WorkerEvent::CapturedFrame {
+                worker_gen,
                 pts_ns,
                 flags,
                 data,
             } => {
-                self.p2p.send_video_frame(pts_ns, flags, data).await;
+                if self.worker.is_current_gen(worker_gen) {
+                    self.p2p.send_video_frame(pts_ns, flags, data).await;
+                }
             }
-            WorkerEvent::ViewerClosed => {
+            WorkerEvent::StreamInfo { worker_gen, info } => {
+                if self.worker.is_current_gen(worker_gen) {
+                    self.tx_stream_info = Some(info);
+                }
+            }
+            WorkerEvent::ViewerClosed { worker_gen } => {
+                if !self.worker.is_current_gen(worker_gen) {
+                    return;
+                }
                 self.worker.stop().await;
                 if self.peer_share.is_some() {
                     self.push_notice(
@@ -777,12 +1083,21 @@ impl App {
                     self.push_notice(NoticeLevel::Info, "Closed screen viewer.");
                 }
             }
-            WorkerEvent::Error(err) => {
-                self.push_notice(NoticeLevel::Error, format!("Video worker: {err}"));
+            WorkerEvent::Error {
+                worker_gen,
+                message,
+            } => {
+                if self.worker.is_current_gen(worker_gen) {
+                    self.push_notice(NoticeLevel::Error, format!("Video worker: {message}"));
+                }
             }
-            WorkerEvent::Exited => {
+            WorkerEvent::Exited { worker_gen } => {
+                if !self.worker.is_current_gen(worker_gen) {
+                    return;
+                }
                 if self.worker.mode() != ShareMode::Idle {
                     let was_sharing = self.worker.mode() == ShareMode::Sharing;
+                    self.tx_stream_info = None;
                     self.worker.stop().await;
                     if was_sharing {
                         let _ = self.p2p.send_stop_share();
@@ -848,7 +1163,11 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
         local_caps,
         conn_state: ConnState::Offline,
         codecs: NegotiatedCodecs::default(),
+        peer_supports_share_tuning: false,
         peer_share: None,
+        session_quality: QualityPreset::Auto,
+        session_fps: None,
+        tx_stream_info: None,
         timeline,
         pending_unauthorized_peer: None,
         rejected_peers: Vec::new(),
@@ -1002,7 +1321,11 @@ mod tests {
             local_caps,
             conn_state: ConnState::Offline,
             codecs: NegotiatedCodecs::default(),
+            peer_supports_share_tuning: false,
             peer_share: None,
+            session_quality: QualityPreset::Auto,
+            session_fps: None,
+            tx_stream_info: None,
             timeline: Vec::new(),
             pending_unauthorized_peer: None,
             rejected_peers: Vec::new(),
@@ -1112,7 +1435,11 @@ mod tests {
             fps: 60,
         };
         app.peer_share = Some(share);
-        app.handle_worker_event(WorkerEvent::ViewerClosed).await;
+        let cur_gen = app.worker.active_gen();
+        app.handle_worker_event(WorkerEvent::ViewerClosed {
+            worker_gen: cur_gen,
+        })
+        .await;
 
         assert_eq!(app.worker.mode(), ShareMode::Idle);
         assert_eq!(
@@ -1157,6 +1484,117 @@ mod tests {
         app.handle_net_event(NetEvent::ConnStateChanged(ConnState::Offline))
             .await;
         assert_eq!(app.peer_share, None);
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quality_fps_commands_stats_and_stale_worker_gen_filtering() {
+        use gander_core::codec::Codec;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        app.conn_state = ConnState::DirectP2p;
+
+        // Defaults: 30 fps config, auto quality, no fps override.
+        assert_eq!(app.config.video.fps, 30);
+        assert_eq!(app.session_quality, QualityPreset::Auto);
+        assert_eq!(app.session_fps, None);
+
+        // `/quality` updates session quality & rejects invalid input.
+        app.execute_input("/quality low").await;
+        assert_eq!(app.session_quality, QualityPreset::Low);
+        app.execute_input("/quality bogus").await;
+        assert_eq!(app.session_quality, QualityPreset::Low);
+        app.execute_input("/quality auto").await;
+        assert_eq!(app.session_quality, QualityPreset::Auto);
+
+        // `/fps` validates bounds and supports `auto` reset.
+        app.execute_input("/fps 60").await;
+        assert_eq!(app.session_fps, Some(60));
+        app.execute_input("/fps 999").await;
+        assert_eq!(app.session_fps, Some(60));
+        app.execute_input("/fps auto").await;
+        assert_eq!(app.session_fps, None);
+
+        // Viewer side without `peer_supports_share_tuning` warns politely instead of failing.
+        app.peer_share = Some(ActivePeerShare {
+            codec: CodecChoice::hw(Codec::Hevc),
+            fps: 30,
+        });
+        app.peer_supports_share_tuning = false;
+        app.execute_input("/quality high").await;
+        assert!(app.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice {
+                level: NoticeLevel::Warning,
+                text,
+                ..
+            } if text.contains("older version")
+        )));
+
+        // Once peer advertises tuning capability, viewer requests forward cleanly.
+        app.handle_net_event(NetEvent::PeerCapabilities {
+            supports_share_tuning: true,
+        })
+        .await;
+        assert!(app.peer_supports_share_tuning);
+        app.execute_input("/fps 60").await;
+        assert!(app.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice {
+                level: NoticeLevel::Info,
+                text,
+                ..
+            } if text.contains("Requested peer share framerate: 60 fps")
+        )));
+
+        // Stale worker generation events are ignored; current generation populates `/stats`.
+        let cur_gen = app.worker.active_gen();
+        let stale_info = StreamInfo {
+            width: 640,
+            height: 360,
+            fps: 15,
+            target_bitrate_kbps: 1500,
+            max_bitrate_kbps: 1900,
+            path: TransportPath::Relay,
+            quality: QualityPreset::Low,
+            rate_control: "cbr".into(),
+        };
+        app.handle_worker_event(WorkerEvent::StreamInfo {
+            worker_gen: cur_gen.wrapping_add(99),
+            info: stale_info,
+        })
+        .await;
+        assert!(app.tx_stream_info.is_none());
+
+        let current_info = StreamInfo {
+            width: 2560,
+            height: 1440,
+            fps: 30,
+            target_bitrate_kbps: 8700,
+            max_bitrate_kbps: 10900,
+            path: TransportPath::DirectP2p,
+            quality: QualityPreset::Auto,
+            rate_control: "qvbr".into(),
+        };
+        app.handle_worker_event(WorkerEvent::StreamInfo {
+            worker_gen: cur_gen,
+            info: current_info,
+        })
+        .await;
+        app.execute_input("/stats").await;
+        assert!(app.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice { text, .. }
+                if text.contains("TX encode: 2560x1440 @ 30 fps | auto 8700 kbps (peak 10900, qvbr, p2p)")
+        )));
+
+        // Disconnect clears `tx_stream_info` and `peer_supports_share_tuning`.
+        app.handle_net_event(NetEvent::ConnStateChanged(ConnState::Offline))
+            .await;
+        assert!(app.tx_stream_info.is_none());
+        assert!(!app.peer_supports_share_tuning);
 
         app.p2p.shutdown().await;
     }

@@ -36,6 +36,7 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Capabilities::default()
     };
 
     let (p2p, mut net_rx) = P2pNode::spawn(P2pConfig {
@@ -79,6 +80,14 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
                         emit(json!({
                             "event": "conn_state",
                             "state": state.to_string(),
+                        }));
+                    }
+                    NetEvent::PeerCapabilities {
+                        supports_share_tuning,
+                    } => {
+                        emit(json!({
+                            "event": "peer_capabilities",
+                            "supports_share_tuning": supports_share_tuning,
                         }));
                     }
                     NetEvent::SessionReady(codecs) => {
@@ -137,6 +146,13 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
                     }
                     NetEvent::KeyframeRequested => {
                         emit(json!({ "event": "keyframe_requested" }));
+                    }
+                    NetEvent::PeerRequestedTuning { quality, fps } => {
+                        emit(json!({
+                            "event": "peer_requested_tuning",
+                            "quality": quality.map(|q| q.as_str()),
+                            "fps": fps,
+                        }));
                     }
                     NetEvent::IncomingVideoFrame(frame) => {
                         emit(json!({

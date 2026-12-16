@@ -10,6 +10,7 @@ mod windows;
 
 use anyhow::{Context, Result, bail};
 use common::{WorkerArgs, WorkerMode};
+use gander_core::bitrate::{QualityPreset, TransportPath};
 use gander_core::codec::{Codec, CodecChoice};
 use gander_core::paths::AppPaths;
 use std::fs::OpenOptions;
@@ -79,9 +80,12 @@ fn main() -> Result<()> {
     let worker_args = parse_worker_args(&args)?;
     init_worker_logging();
     tracing::info!(
-        "video-worker starting: mode={:?} codec={} socket={}",
+        "video-worker starting: mode={:?} codec={} fps={} path={} quality={} socket={}",
         worker_args.mode,
         worker_args.choice,
+        worker_args.fps,
+        worker_args.transport_path,
+        worker_args.quality,
         worker_args.socket.display()
     );
 
@@ -120,8 +124,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
     let mut codec: Option<Codec> = None;
     let mut hw: bool = true;
     let mut socket: Option<PathBuf> = None;
-    let mut fps: u32 = 60;
-    let mut bitrate_kbps: u32 = 4000;
+    let mut fps: u32 = 30;
+    let mut transport_path = TransportPath::DirectP2p;
+    let mut quality = QualityPreset::Auto;
     let mut max_height: u32 = 1080;
     let mut threads: u32 = 2;
 
@@ -149,7 +154,8 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
             }
             "--socket" => socket = Some(PathBuf::from(next)),
             "--fps" => fps = next.parse().context("invalid --fps")?,
-            "--bitrate" => bitrate_kbps = next.parse().context("invalid --bitrate")?,
+            "--path" => transport_path = TransportPath::from_str(next)?,
+            "--quality" => quality = QualityPreset::from_str(next)?,
             "--max-height" => max_height = next.parse().context("invalid --max-height")?,
             "--threads" => threads = next.parse().context("invalid --threads")?,
             other => bail!("unknown argument '{other}'"),
@@ -165,7 +171,8 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
         },
         socket: socket.context("--socket is required")?,
         fps,
-        bitrate_kbps,
+        transport_path,
+        quality,
         max_height,
         threads,
     })
