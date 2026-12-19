@@ -1,6 +1,6 @@
 # Contact Lifecycle: Nicknames, Pending Requests Inbox, Blocklist & Removal
 
-- **Status**: `Proposed`
+- **Status**: `Implemented`
 - **Related Crates**: `gander-core`, `gander-tui`
 - **Depends On**: `specs/multi-contact-tui.md` (Session 3 of 4 in the multi-contact roadmap)
 

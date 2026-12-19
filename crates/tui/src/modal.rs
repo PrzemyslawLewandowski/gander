@@ -9,7 +9,39 @@ struct UrgencyKey {
     neg_activity_ts: std::cmp::Reverse<u64>,
 }
 
-/// An entry rendered in the bottom `/to` fuzzy contact picker.
+/// Purpose of an open bottom-anchored fuzzy picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerPurpose {
+    SwitchChat,
+    AcceptRequest { preferred_alias: Option<String> },
+    RejectRequest,
+    RemoveContact,
+    UnblockPeer,
+}
+
+impl PickerPurpose {
+    pub fn header_prefix(&self) -> &'static str {
+        match self {
+            Self::SwitchChat => " Switch chat (/to) > ",
+            Self::AcceptRequest { .. } => " Accept request (/accept) > ",
+            Self::RejectRequest => " Reject request (/reject) > ",
+            Self::RemoveContact => " Remove contact (/remove) > ",
+            Self::UnblockPeer => " Unblock peer (/unblock) > ",
+        }
+    }
+
+    pub fn footer_hint(&self) -> &'static str {
+        match self {
+            Self::SwitchChat => " ↑↓ select · Enter switch · type to filter · Esc cancel",
+            Self::AcceptRequest { .. } => " ↑↓ select · Enter accept · type to filter · Esc cancel",
+            Self::RejectRequest => " ↑↓ select · Enter reject · type to filter · Esc cancel",
+            Self::RemoveContact => " ↑↓ select · Enter remove · type to filter · Esc cancel",
+            Self::UnblockPeer => " ↑↓ select · Enter unblock · type to filter · Esc cancel",
+        }
+    }
+}
+
+/// An entry rendered in a bottom-anchored fuzzy picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerEntry {
     Contact {
@@ -30,6 +62,9 @@ pub enum PickerEntry {
         peer_id: EndpointId,
         advertised_name: Option<String>,
         received_at: u64,
+    },
+    BlockedPeer {
+        peer_id: EndpointId,
     },
 }
 
@@ -87,6 +122,13 @@ impl PickerEntry {
                     .map(str::to_ascii_lowercase)
                     .unwrap_or_else(|| peer_id.to_string()),
             ),
+            Self::BlockedPeer { peer_id } => (
+                UrgencyKey {
+                    tier: 8,
+                    neg_activity_ts: std::cmp::Reverse(0),
+                },
+                peer_id.to_string(),
+            ),
         }
     }
 
@@ -132,6 +174,7 @@ impl PickerEntry {
                 }
                 best
             }
+            Self::BlockedPeer { peer_id } => fuzzy_score(q, &peer_id.to_string()),
         }
     }
 }
@@ -181,7 +224,6 @@ pub fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
     }
 
     if qi == q_chars.len() {
-        // Slightly prefer shorter targets when match quality is otherwise equal.
         score -= (t_chars.len().saturating_sub(q_chars.len()) as i32).min(50);
         Some(score)
     } else {
@@ -189,9 +231,10 @@ pub fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
     }
 }
 
-/// Bottom-anchored fuzzy contact picker state for `/to`.
+/// Bottom-anchored fuzzy picker state for `/to`, `/accept`, `/reject`, `/remove`, and `/unblock`.
 #[derive(Debug, Clone)]
 pub struct ContactPickerState {
+    pub purpose: PickerPurpose,
     pub query: String,
     pub cursor: usize,
     pub selected: usize,
@@ -199,20 +242,23 @@ pub struct ContactPickerState {
 }
 
 impl ContactPickerState {
-    pub fn new(mut entries: Vec<PickerEntry>, initial_query: impl Into<String>) -> Self {
+    pub fn new(
+        purpose: PickerPurpose,
+        mut entries: Vec<PickerEntry>,
+        initial_query: impl Into<String>,
+    ) -> Self {
         entries.sort_by_key(PickerEntry::sort_key);
         let query = initial_query.into();
         let cursor = query.len();
         let mut state = Self {
+            purpose,
             query,
             cursor,
             selected: 0,
             entries,
         };
-        // When opened without a filter query, highlight the highest-urgency non-active item
-        // (e.g. incoming share offer, pending request, unread, previous contact) so `/t` + Enter
-        // + Enter jumps directly to whoever needs attention.
-        if state.query.is_empty()
+        if state.purpose == PickerPurpose::SwitchChat
+            && state.query.is_empty()
             && let Some(idx) = state.entries.iter().position(|e| !e.is_active())
         {
             state.selected = idx;
@@ -312,6 +358,17 @@ impl ContactPickerState {
 pub enum ConfirmAction {
     AcceptShareOffer(EndpointId),
     DeclineShareOffer(EndpointId),
+    AcceptRequest {
+        peer_id: EndpointId,
+        preferred_alias: Option<String>,
+    },
+    RejectRequest(EndpointId),
+    BlockPeer(EndpointId),
+    RemoveContact {
+        peer_id: EndpointId,
+        delete_history: bool,
+    },
+    Cancel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,6 +537,7 @@ mod tests {
         let offline = make_contact("offline-dan", ConnState::Offline);
 
         let picker = ContactPickerState::new(
+            PickerPurpose::SwitchChat,
             vec![offline, active_online, unread, req, caller],
             "",
         );
@@ -490,16 +548,15 @@ mod tests {
             .map(|e| match e {
                 PickerEntry::Contact { alias, .. } => alias.clone(),
                 PickerEntry::PendingRequest { .. } => "?req".into(),
+                PickerEntry::BlockedPeer { .. } => "blocked".into(),
             })
             .collect();
         assert_eq!(
             order,
             vec!["caller-carol", "?req", "unread-bob", "active", "offline-dan"]
         );
-        // Default selection highlights top non-active urgent contact ("caller-carol").
         assert_eq!(picker.selected, 0);
 
-        // When the top entry IS active, default selection skips to the first non-active entry.
         let mut active_caller = make_contact("active-caller", ConnState::DirectP2p);
         if let PickerEntry::Contact {
             is_active,
@@ -511,7 +568,8 @@ mod tests {
             *has_incoming_offer = true;
         }
         let other = make_contact("bob", ConnState::DirectP2p);
-        let picker2 = ContactPickerState::new(vec![other, active_caller], "");
+        let picker2 =
+            ContactPickerState::new(PickerPurpose::SwitchChat, vec![other, active_caller], "");
         assert_eq!(picker2.selected, 1);
     }
 }

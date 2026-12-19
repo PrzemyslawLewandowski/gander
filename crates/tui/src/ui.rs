@@ -469,7 +469,7 @@ fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPick
     )));
 
     // Header / live fuzzy query line.
-    let prefix = " Switch chat (/to) > ";
+    let prefix = picker.purpose.header_prefix();
     let count_str = format!(" [{}/{}] ", filtered.len(), picker.entries.len());
     let header_used = prefix.chars().count() + picker.query.chars().count() + count_str.chars().count();
     let header_pad = w.saturating_sub(header_used);
@@ -638,12 +638,43 @@ fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPick
                                     .fg(Color::Yellow)
                                     .add_modifier(Modifier::BOLD),
                             ),
-                            Span::styled(format!("{:<24}", truncate_ellipsis(&label, 24)), row_style),
+                            Span::styled(
+                                format!("{:<24}", truncate_ellipsis(&label, 24)),
+                                row_style,
+                            ),
                             Span::styled(
                                 "[request]",
                                 Style::default()
                                     .bg(row_bg)
                                     .fg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ])
+                        .style(row_style),
+                    );
+                }
+                PickerEntry::BlockedPeer { peer_id } => {
+                    let id_str = peer_id.to_string();
+                    let max_id = w.saturating_sub(16).max(8);
+                    lines.push(
+                        Line::from(vec![
+                            Span::styled(marker, Style::default().bg(row_bg).fg(Color::Red)),
+                            Span::styled(
+                                "⊘ ",
+                                Style::default()
+                                    .bg(row_bg)
+                                    .fg(Color::Red)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("{} ", truncate_ellipsis(&id_str, max_id)),
+                                row_style,
+                            ),
+                            Span::styled(
+                                "[blocked]",
+                                Style::default()
+                                    .bg(row_bg)
+                                    .fg(Color::Red)
                                     .add_modifier(Modifier::BOLD),
                             ),
                         ])
@@ -657,7 +688,7 @@ fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPick
     // Footer hint.
     lines.push(
         Line::from(Span::styled(
-            " ↑↓ select · Enter switch · type to filter · Esc cancel",
+            picker.purpose.footer_hint(),
             Style::default().fg(Color::DarkGray),
         ))
         .style(Style::default().bg(Color::Black)),

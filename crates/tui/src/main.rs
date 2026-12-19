@@ -56,8 +56,8 @@ fn print_help() {
          \n\
          TUI SHORTCUTS:\n\
            Enter      Send message / execute command\n\
-           /          Open live slash-command matcher (/share, /stop, /id, /add-peer, /copy, /stats, /help, /quit)\n\
-           Ctrl+S     Start / stop screen sharing (one-way takeover if viewing)\n\
+           /          Open live slash-command matcher (/to, /unread, /add, /name, /rename, /accept, /reject, /block, /unblock, /remove, /share, /view, /decline, /stop, /id, /copy, /stats, /help, /quit)\n\
+           Ctrl+S     Offer or stop screen sharing\n\
            Ctrl+Y     Copy latest message (or URL within it) to clipboard\n\
            Ctrl+Q     Quit"
     );
@@ -181,7 +181,7 @@ mod tests {
     fn slash_command_matching_and_parsing() {
         // Bare `/` returns all commands.
         let all = matching_commands("/");
-        assert_eq!(all.len(), 18);
+        assert_eq!(all.len(), 23);
 
         let t_matches: Vec<&str> = matching_commands("/t").into_iter().map(|c| c.name).collect();
         assert_eq!(
@@ -190,32 +190,24 @@ mod tests {
                 "/to",
                 "/stop",
                 "/quality",
-                "/accept-peer",
-                "/reject-peer",
-                "/rejected-peers",
+                "/accept",
+                "/reject",
                 "/stats",
                 "/quit"
             ]
         );
 
         let u_matches: Vec<&str> = matching_commands("/u").into_iter().map(|c| c.name).collect();
-        assert_eq!(u_matches, vec!["/unread", "/quality", "/quit"]);
+        assert_eq!(u_matches, vec!["/unread", "/unblock", "/quality", "/quit"]);
 
         let v_matches: Vec<&str> = matching_commands("/v").into_iter().map(|c| c.name).collect();
-        assert_eq!(v_matches, vec!["/view"]);
+        assert_eq!(v_matches, vec!["/view", "/remove"]);
 
         // Prefix match prioritized before substring match.
         let s_matches: Vec<&str> = matching_commands("/s").into_iter().map(|c| c.name).collect();
         assert_eq!(
             s_matches,
-            vec![
-                "/share",
-                "/stop",
-                "/stats",
-                "/pick-screen",
-                "/fps",
-                "/rejected-peers"
-            ]
+            vec!["/share", "/stop", "/stats", "/pick-screen", "/fps"]
         );
 
         // Once arguments start (whitespace present), popup closes.
@@ -243,9 +235,18 @@ mod tests {
             parse_command("/add  xyz123 alice "),
             Some(ParsedCommand::Add("xyz123 alice"))
         );
-        assert_eq!(parse_command("/accept-peer"), Some(ParsedCommand::AcceptPeer("")));
-        assert_eq!(parse_command("/reject-peer"), Some(ParsedCommand::RejectPeer));
-        assert_eq!(parse_command("/rejected-peers"), Some(ParsedCommand::RejectedPeers));
+        assert_eq!(parse_command("/name"), Some(ParsedCommand::Name("")));
+        assert_eq!(parse_command("/name Alice"), Some(ParsedCommand::Name("Alice")));
+        assert_eq!(parse_command("/rename bob"), Some(ParsedCommand::Rename("bob")));
+        assert_eq!(parse_command("/accept"), Some(ParsedCommand::Accept("")));
+        assert_eq!(parse_command("/accept bob"), Some(ParsedCommand::Accept("bob")));
+        assert_eq!(parse_command("/reject"), Some(ParsedCommand::Reject));
+        assert_eq!(parse_command("/block"), Some(ParsedCommand::Block("")));
+        assert_eq!(parse_command("/block bob"), Some(ParsedCommand::Block("bob")));
+        assert_eq!(parse_command("/unblock"), Some(ParsedCommand::Unblock("")));
+        assert_eq!(parse_command("/blocked"), Some(ParsedCommand::Blocked));
+        assert_eq!(parse_command("/remove"), Some(ParsedCommand::Remove("")));
+        assert_eq!(parse_command("/remove bob"), Some(ParsedCommand::Remove("bob")));
         assert_eq!(parse_command("/copy"), Some(ParsedCommand::Copy));
         assert_eq!(parse_command("/stats"), Some(ParsedCommand::Stats));
         assert_eq!(parse_command("/quit"), Some(ParsedCommand::Quit));

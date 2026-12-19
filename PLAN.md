@@ -71,6 +71,11 @@ flowchart LR
      - `/fps <15|30|60|auto>` — adjust share framerate for the session (bidirectional; seamless TX worker restart)
      - `/id` — display and copy local `EndpointId`
      - `/add <id> [alias]` — add a contact by `EndpointId` and connect live
+     - `/name [your_name|clear]` — view, set, or clear your self-advertised display name
+     - `/rename [old] <new>` — rename active contact (or specify old & new alias); local alias always wins over peer-advertised names
+     - `/accept [alias]` / `/reject` — accept or session-mute pending contact requests (bounded inbox of 20 surfaced at top of `/to` with interactive action modal)
+     - `/block [contact|id]` / `/unblock [id]` / `/blocked` — manage persistent QUIC-level blocklist
+     - `/remove [contact]` — remove a contact with an interactive bottom confirmation modal (`Keep history` / `Delete history` / `Cancel`)
      - `/copy` — copy latest message (or URL in it) to clipboard
      - `/stats` — show live video transport & TX encode metrics (datagram vs stream, FPS, bitrate, drops, caps)
      - `/help` — show commands & shortcuts

@@ -1,7 +1,7 @@
 use crate::commands::{ParsedCommand, SlashCommand, matching_commands, parse_command};
 use crate::modal::{
     ActiveModal, ConfirmAction, ConfirmModalState, ConfirmOption, ContactPickerState, PickerEntry,
-    fuzzy_score,
+    PickerPurpose, fuzzy_score,
 };
 use crate::platform::{copy_to_clipboard, extract_copy_target, send_notification_async};
 use crate::ui;
@@ -22,11 +22,11 @@ use gander_core::config::{AppConfig, load_or_create_secret_key};
 use gander_core::ipc::StreamInfo;
 use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode, PeerDialSpec};
 use gander_core::paths::AppPaths;
-use gander_core::storage::{ChatMessage, ChatStore, now_unix_secs};
+use gander_core::storage::{ChatMessage, ChatStore, delete_peer_history, now_unix_secs};
 use n0_future::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::stdout;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -34,6 +34,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Duration before an unanswered outgoing screen-share ring automatically cancels.
 pub const SHARE_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum number of unique unknown peers held in the pending contact requests inbox.
+pub const MAX_PENDING_REQUESTS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeLevel {
@@ -124,6 +127,13 @@ impl ContactViewState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRequest {
+    pub peer_id: EndpointId,
+    pub advertised_name: Option<String>,
+    pub received_at: u64,
+}
+
 pub struct App {
     pub paths: AppPaths,
     pub config: AppConfig,
@@ -140,8 +150,8 @@ pub struct App {
     pub session_quality: QualityPreset,
     pub session_fps: Option<u32>,
     pub tx_stream_info: Option<StreamInfo>,
-    pub pending_unauthorized_peer: Option<(EndpointId, Option<String>, u64)>,
-    pub rejected_peers: Vec<EndpointId>,
+    pub pending_requests: Vec<PendingRequest>,
+    pub session_rejected: HashSet<EndpointId>,
     pub modal: ActiveModal,
     pub input: String,
     pub cursor: usize,
@@ -247,7 +257,7 @@ impl App {
     }
 
     pub fn pending_request_count(&self) -> usize {
-        usize::from(self.pending_unauthorized_peer.is_some())
+        self.pending_requests.len()
     }
 
     pub fn active_command_matches(&self) -> Vec<&'static SlashCommand> {
@@ -310,21 +320,28 @@ impl App {
         }
     }
 
-    fn clear_unauthorized_notice(&mut self) {
-        self.pending_unauthorized_peer = None;
-        let retain_fn = |item: &TimelineItem| {
-            !matches!(
-                item,
-                TimelineItem::Notice {
-                    tag: NoticeTag::UnauthorizedPeer,
-                    ..
-                }
-            )
-        };
-        self.global_timeline.retain(retain_fn);
-        for c in self.contacts.values_mut() {
-            c.timeline.retain(retain_fn);
+    fn remove_pending_request(&mut self, peer_id: EndpointId) -> Option<PendingRequest> {
+        let pos = self
+            .pending_requests
+            .iter()
+            .position(|r| r.peer_id == peer_id)?;
+        let req = self.pending_requests.remove(pos);
+        if self.pending_requests.is_empty() {
+            let retain_fn = |item: &TimelineItem| {
+                !matches!(
+                    item,
+                    TimelineItem::Notice {
+                        tag: NoticeTag::UnauthorizedPeer,
+                        ..
+                    }
+                )
+            };
+            self.global_timeline.retain(retain_fn);
+            for c in self.contacts.values_mut() {
+                c.timeline.retain(retain_fn);
+            }
         }
+        Some(req)
     }
 
     pub fn switch_to_contact(&mut self, peer_id: EndpointId) {
@@ -412,14 +429,45 @@ impl App {
             })
             .collect();
 
-        if let Some((peer_id, advertised_name, received_at)) = &self.pending_unauthorized_peer {
+        for req in &self.pending_requests {
             entries.push(PickerEntry::PendingRequest {
-                peer_id: *peer_id,
-                advertised_name: advertised_name.clone(),
-                received_at: *received_at,
+                peer_id: req.peer_id,
+                advertised_name: req.advertised_name.clone(),
+                received_at: req.received_at,
             });
         }
         entries
+    }
+
+    fn build_contact_only_entries(&self) -> Vec<PickerEntry> {
+        self.contacts
+            .values()
+            .map(|c| PickerEntry::Contact {
+                peer_id: c.peer_id,
+                alias: c.alias.clone(),
+                advertised_name: c.advertised_name.clone(),
+                conn_state: c.conn_state,
+                has_incoming_offer: c.incoming_share_offer.is_some(),
+                is_sharing_to_us: c.peer_share.is_some(),
+                is_active: self.active_contact == Some(c.peer_id),
+                is_previous: self.previous_contact == Some(c.peer_id),
+                unread_count: c.unread_count,
+                outbox_count: c.store.outbox_len(),
+                preview: c.store.latest_preview().map(str::to_string),
+                last_activity_ts: c.last_activity_ts,
+            })
+            .collect()
+    }
+
+    fn build_request_entries(&self) -> Vec<PickerEntry> {
+        self.pending_requests
+            .iter()
+            .map(|req| PickerEntry::PendingRequest {
+                peer_id: req.peer_id,
+                advertised_name: req.advertised_name.clone(),
+                received_at: req.received_at,
+            })
+            .collect()
     }
 
     fn open_contact_picker(&mut self, initial_query: &str) {
@@ -428,7 +476,79 @@ impl App {
             self.set_toast("No contacts yet — use /add <id> [alias]");
             return;
         }
-        self.modal = ActiveModal::ContactPicker(ContactPickerState::new(entries, initial_query));
+        self.modal = ActiveModal::ContactPicker(ContactPickerState::new(
+            PickerPurpose::SwitchChat,
+            entries,
+            initial_query,
+        ));
+    }
+
+    fn open_request_action_modal(&mut self, peer_id: EndpointId, advertised_name: Option<String>) {
+        let short_id = AppConfig::short_id_prefix(peer_id);
+        let who = advertised_name
+            .as_deref()
+            .map(|n| format!("'{n}' ({short_id}…)"))
+            .unwrap_or_else(|| format!("{short_id}…"));
+        self.modal = ActiveModal::Confirm(ConfirmModalState::new(
+            format!("Contact request from {who}"),
+            Some(format!("EndpointId: {peer_id}")),
+            vec![
+                ConfirmOption {
+                    label: "Accept contact".into(),
+                    action: ConfirmAction::AcceptRequest {
+                        peer_id,
+                        preferred_alias: advertised_name,
+                    },
+                },
+                ConfirmOption {
+                    label: "Reject (this session)".into(),
+                    action: ConfirmAction::RejectRequest(peer_id),
+                },
+                ConfirmOption {
+                    label: "Block permanently".into(),
+                    action: ConfirmAction::BlockPeer(peer_id),
+                },
+                ConfirmOption {
+                    label: "Cancel".into(),
+                    action: ConfirmAction::Cancel,
+                },
+            ],
+        ));
+    }
+
+    fn open_remove_confirm_modal(&mut self, peer_id: EndpointId) {
+        let Some(view) = self.contacts.get(&peer_id) else {
+            return;
+        };
+        let alias = view.alias.clone();
+        let short_id = AppConfig::short_id_prefix(peer_id);
+        let msg_count = view.store.messages().len();
+        self.modal = ActiveModal::Confirm(ConfirmModalState::new(
+            format!("Remove contact '{alias}'?"),
+            Some(format!(
+                "EndpointId: {short_id}… · {msg_count} messages in history"
+            )),
+            vec![
+                ConfirmOption {
+                    label: "Remove & keep history".into(),
+                    action: ConfirmAction::RemoveContact {
+                        peer_id,
+                        delete_history: false,
+                    },
+                },
+                ConfirmOption {
+                    label: "Remove & delete history".into(),
+                    action: ConfirmAction::RemoveContact {
+                        peer_id,
+                        delete_history: true,
+                    },
+                },
+                ConfirmOption {
+                    label: "Cancel".into(),
+                    action: ConfirmAction::Cancel,
+                },
+            ],
+        ));
     }
 
     fn handle_to_command(&mut self, arg: &str) {
@@ -542,14 +662,8 @@ impl App {
             }
         }
 
-        self.rejected_peers.retain(|id| *id != peer_id);
-        if self
-            .pending_unauthorized_peer
-            .as_ref()
-            .is_some_and(|(id, _, _)| *id == peer_id)
-        {
-            self.clear_unauthorized_notice();
-        }
+        self.session_rejected.remove(&peer_id);
+        self.remove_pending_request(peer_id);
         self.p2p.add_peer(peer_id, None);
         self.switch_to_contact(peer_id);
         self.push_notice(
@@ -557,6 +671,160 @@ impl App {
             format!("Added contact '{alias}' ({peer_id}) and connecting..."),
         );
         self.set_toast(format!("Added {alias}"));
+    }
+
+    fn reject_pending_request(&mut self, peer_id: EndpointId) {
+        self.remove_pending_request(peer_id);
+        self.session_rejected.insert(peer_id);
+        self.set_toast("Rejected & muted peer for this session");
+    }
+
+    async fn block_peer_now(&mut self, peer_id: EndpointId) {
+        let local_id = self.p2p.local_id();
+        if peer_id == local_id {
+            self.push_notice(NoticeLevel::Error, "Cannot block your own EndpointId.");
+            return;
+        }
+
+        let label = self
+            .contacts
+            .get(&peer_id)
+            .map(|c| format!("'{}' ({peer_id})", c.alias))
+            .unwrap_or_else(|| peer_id.to_string());
+
+        // Tear down any active share/ring targeting this peer before blocking.
+        if self
+            .outgoing_share_offer
+            .as_ref()
+            .is_some_and(|o| o.peer_id == peer_id)
+        {
+            self.cancel_outgoing_offer(true, "cancelled").await;
+        }
+        if self.active_video_peer == Some(peer_id) {
+            self.active_video_peer = None;
+            self.tx_stream_info = None;
+            if self.worker.mode() != ShareMode::Idle {
+                self.worker.stop().await;
+            }
+            let _ = self.p2p.send_stop_share(peer_id);
+        }
+        self.close_call_modal_if_for(peer_id);
+
+        self.remove_pending_request(peer_id);
+        self.session_rejected.remove(&peer_id);
+        self.contacts.remove(&peer_id);
+        if self.previous_contact == Some(peer_id) {
+            self.previous_contact = None;
+        }
+
+        if let Err(e) = self.config.block_peer(&self.paths, local_id, peer_id) {
+            self.push_notice(NoticeLevel::Error, format!("Failed saving blocklist: {e}"));
+            return;
+        }
+        self.p2p.block_peer(peer_id);
+
+        if self.active_contact == Some(peer_id) {
+            self.active_contact = None;
+            self.input.clear();
+            self.cursor = 0;
+            if let Some(next_id) = self
+                .config
+                .active_contact_id()
+                .filter(|id| self.contacts.contains_key(id))
+                .or_else(|| self.contacts.keys().next().copied())
+            {
+                self.switch_to_contact(next_id);
+            }
+        }
+
+        self.push_notice(
+            NoticeLevel::Info,
+            format!("Permanently blocked {label}."),
+        );
+        self.set_toast("Peer blocked");
+    }
+
+    fn unblock_peer_now(&mut self, peer_id: EndpointId) {
+        match self.config.unblock_peer(&self.paths, peer_id) {
+            Ok(true) => {
+                self.p2p.unblock_peer(peer_id);
+                self.push_notice(NoticeLevel::Info, format!("Unblocked peer {peer_id}."));
+                self.set_toast("Peer unblocked");
+            }
+            Ok(false) => {
+                self.set_toast("Peer is not in the blocklist");
+            }
+            Err(e) => {
+                self.push_notice(NoticeLevel::Error, format!("Failed updating blocklist: {e}"));
+            }
+        }
+    }
+
+    async fn remove_contact_confirmed(&mut self, peer_id: EndpointId, delete_history: bool) {
+        let alias = self.contact_alias(peer_id);
+
+        if self
+            .outgoing_share_offer
+            .as_ref()
+            .is_some_and(|o| o.peer_id == peer_id)
+        {
+            self.cancel_outgoing_offer(true, "cancelled").await;
+        }
+        if self.active_video_peer == Some(peer_id) {
+            self.active_video_peer = None;
+            self.tx_stream_info = None;
+            if self.worker.mode() != ShareMode::Idle {
+                self.worker.stop().await;
+            }
+            let _ = self.p2p.send_stop_share(peer_id);
+        }
+        self.close_call_modal_if_for(peer_id);
+
+        self.p2p.remove_peer(peer_id);
+
+        // Drop ContactViewState (and its open ChatStore file handle) before deleting history on disk.
+        self.contacts.remove(&peer_id);
+        if self.previous_contact == Some(peer_id) {
+            self.previous_contact = None;
+        }
+        if let Err(e) = self.config.remove_contact(&self.paths, peer_id) {
+            self.push_notice(NoticeLevel::Error, format!("Failed removing contact: {e}"));
+            return;
+        }
+
+        if delete_history
+            && let Err(e) = delete_peer_history(&self.paths, peer_id)
+        {
+            self.push_notice(
+                NoticeLevel::Error,
+                format!("Removed '{alias}', but failed deleting history: {e}"),
+            );
+        }
+
+        if self.active_contact == Some(peer_id) {
+            self.active_contact = None;
+            self.input.clear();
+            self.cursor = 0;
+            if let Some(next_id) = self
+                .config
+                .active_contact_id()
+                .filter(|id| self.contacts.contains_key(id))
+                .or_else(|| self.contacts.keys().next().copied())
+            {
+                self.switch_to_contact(next_id);
+            }
+        }
+
+        let hist_note = if delete_history {
+            "history deleted"
+        } else {
+            "history kept"
+        };
+        self.push_notice(
+            NoticeLevel::Info,
+            format!("Removed contact '{alias}' ({hist_note})."),
+        );
+        self.set_toast(format!("Removed {alias}"));
     }
 
     fn flush_outbox(&mut self, peer_id: EndpointId) {
@@ -767,20 +1035,59 @@ impl App {
                     KeyCode::Backspace => picker.backspace(),
                     KeyCode::Delete => picker.delete(),
                     KeyCode::Enter => {
+                        let purpose = picker.purpose.clone();
                         let chosen = picker.selected_entry().cloned();
                         self.modal = ActiveModal::None;
                         if let Some(entry) = chosen {
-                            match entry {
-                                PickerEntry::Contact { peer_id, .. } => {
+                            match (purpose, entry) {
+                                (
+                                    PickerPurpose::SwitchChat,
+                                    PickerEntry::Contact { peer_id, .. },
+                                ) => {
                                     self.switch_to_contact(peer_id);
                                 }
-                                PickerEntry::PendingRequest {
-                                    peer_id,
-                                    advertised_name,
-                                    ..
-                                } => {
-                                    self.pair_peer(peer_id, advertised_name.as_deref());
+                                (
+                                    PickerPurpose::SwitchChat,
+                                    PickerEntry::PendingRequest {
+                                        peer_id,
+                                        advertised_name,
+                                        ..
+                                    },
+                                ) => {
+                                    self.open_request_action_modal(peer_id, advertised_name);
                                 }
+                                (
+                                    PickerPurpose::AcceptRequest { preferred_alias },
+                                    PickerEntry::PendingRequest {
+                                        peer_id,
+                                        advertised_name,
+                                        ..
+                                    },
+                                ) => {
+                                    let alias = preferred_alias
+                                        .as_deref()
+                                        .or(advertised_name.as_deref());
+                                    self.pair_peer(peer_id, alias);
+                                }
+                                (
+                                    PickerPurpose::RejectRequest,
+                                    PickerEntry::PendingRequest { peer_id, .. },
+                                ) => {
+                                    self.reject_pending_request(peer_id);
+                                }
+                                (
+                                    PickerPurpose::RemoveContact,
+                                    PickerEntry::Contact { peer_id, .. },
+                                ) => {
+                                    self.open_remove_confirm_modal(peer_id);
+                                }
+                                (
+                                    PickerPurpose::UnblockPeer,
+                                    PickerEntry::BlockedPeer { peer_id },
+                                ) => {
+                                    self.unblock_peer_now(peer_id);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -814,6 +1121,25 @@ impl App {
             ConfirmAction::DeclineShareOffer(peer_id) => {
                 self.decline_share_offer(peer_id);
             }
+            ConfirmAction::AcceptRequest {
+                peer_id,
+                preferred_alias,
+            } => {
+                self.pair_peer(peer_id, preferred_alias.as_deref());
+            }
+            ConfirmAction::RejectRequest(peer_id) => {
+                self.reject_pending_request(peer_id);
+            }
+            ConfirmAction::BlockPeer(peer_id) => {
+                self.block_peer_now(peer_id).await;
+            }
+            ConfirmAction::RemoveContact {
+                peer_id,
+                delete_history,
+            } => {
+                self.remove_contact_confirmed(peer_id, delete_history).await;
+            }
+            ConfirmAction::Cancel => {}
         }
     }
 
@@ -868,56 +1194,14 @@ impl App {
                     }
                     self.set_active_scroll_from_bottom(0);
                 }
-                ParsedCommand::AcceptPeer(arg) => {
-                    if !arg.is_empty() {
-                        match EndpointId::from_str(arg) {
-                            Ok(peer_id) => self.pair_peer(peer_id, None),
-                            Err(e) => {
-                                self.push_notice(
-                                    NoticeLevel::Error,
-                                    format!("Invalid EndpointId '{arg}': {e}"),
-                                );
-                            }
-                        }
-                    } else if let Some((peer_id, name, _)) = self.pending_unauthorized_peer.clone()
-                    {
-                        self.pair_peer(peer_id, name.as_deref());
-                    } else {
-                        self.set_toast("No pending contact request");
-                    }
-                    self.set_active_scroll_from_bottom(0);
-                }
-                ParsedCommand::RejectPeer => {
-                    if let Some((peer_id, _, _)) = self.pending_unauthorized_peer.take() {
-                        if !self.rejected_peers.contains(&peer_id) {
-                            self.rejected_peers.push(peer_id);
-                        }
-                        self.clear_unauthorized_notice();
-                        self.set_toast("Rejected & muted peer for this session");
-                    } else {
-                        self.set_toast("No pending contact request");
-                    }
-                }
-                ParsedCommand::RejectedPeers => {
-                    if self.rejected_peers.is_empty() {
-                        self.push_notice(
-                            NoticeLevel::Info,
-                            "No rejected peers in this session.",
-                        );
-                    } else {
-                        let list = self
-                            .rejected_peers
-                            .iter()
-                            .map(|id| format!("  {id}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        self.push_notice(
-                            NoticeLevel::Info,
-                            format!("Rejected peers (this session):\n{list}"),
-                        );
-                    }
-                    self.set_active_scroll_from_bottom(0);
-                }
+                ParsedCommand::Name(arg) => self.handle_name_command(arg),
+                ParsedCommand::Rename(arg) => self.handle_rename_command(arg),
+                ParsedCommand::Accept(arg) => self.handle_accept_command(arg),
+                ParsedCommand::Reject => self.handle_reject_command(),
+                ParsedCommand::Block(arg) => self.handle_block_command(arg).await,
+                ParsedCommand::Unblock(arg) => self.handle_unblock_command(arg),
+                ParsedCommand::Blocked => self.handle_blocked_command(),
+                ParsedCommand::Remove(arg) => self.handle_remove_command(arg),
                 ParsedCommand::Copy => self.copy_latest().await,
                 ParsedCommand::Stats => {
                     let target_peer = self.active_video_peer.or(self.active_contact);
@@ -975,7 +1259,7 @@ impl App {
                 ParsedCommand::Help => {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "Commands: /to [name|-], /unread, /share, /view [alias], /decline [alias], /stop, /pick-screen, /quality <low|auto|high>, /fps <15|30|60|auto>, /id, /add <id> [alias], /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
+                        "Commands: /to [name|-], /unread, /add <id> [alias], /name [name|clear], /rename [old] <new>, /accept [alias], /reject, /block [contact|id], /unblock [id], /blocked, /remove [contact], /share, /view [alias], /decline [alias], /stop, /pick-screen, /quality <low|auto|high>, /fps <15|30|60|auto>, /id, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
                     );
                     self.set_active_scroll_from_bottom(0);
                 }
@@ -1017,6 +1301,320 @@ impl App {
                 self.push_notice(NoticeLevel::Error, format!("Failed saving message: {e}"));
             }
         }
+    }
+
+    fn handle_name_command(&mut self, arg: &str) {
+        if arg.is_empty() {
+            match &self.config.display_name {
+                Some(name) => self.push_notice(
+                    NoticeLevel::Info,
+                    format!("Your display name: {name} (use /name <new> or /name clear)."),
+                ),
+                None => self.push_notice(
+                    NoticeLevel::Info,
+                    "No display name set (use /name <your_name>).",
+                ),
+            }
+            self.set_active_scroll_from_bottom(0);
+            return;
+        }
+
+        let target = if arg.eq_ignore_ascii_case("clear") {
+            None
+        } else {
+            Some(arg)
+        };
+        match self.config.set_display_name(&self.paths, target) {
+            Ok(saved) => {
+                self.p2p.set_display_name(saved.clone());
+                match saved {
+                    Some(name) => {
+                        self.push_notice(
+                            NoticeLevel::Info,
+                            format!("Display name set to '{name}' (advertised on new handshakes)."),
+                        );
+                        self.set_toast(format!("Name: {name}"));
+                    }
+                    None => {
+                        self.push_notice(NoticeLevel::Info, "Cleared local display name.");
+                        self.set_toast("Display name cleared");
+                    }
+                }
+            }
+            Err(e) => {
+                self.push_notice(NoticeLevel::Error, format!("{e}"));
+            }
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    fn handle_rename_command(&mut self, arg: &str) {
+        let tokens: Vec<&str> = arg.split_whitespace().collect();
+        let (target_id, new_alias) = match tokens.as_slice() {
+            [new_alias] => {
+                let Some(active) = self.active_contact else {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        "No active contact. Usage: /rename <old_alias> <new_alias>",
+                    );
+                    return;
+                };
+                (active, *new_alias)
+            }
+            [old_alias, new_alias] => {
+                let Some(id) = self.config.resolve_contact(old_alias) else {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        format!("Unknown contact '{old_alias}'."),
+                    );
+                    return;
+                };
+                (id, *new_alias)
+            }
+            _ => {
+                self.push_notice(
+                    NoticeLevel::Error,
+                    "Usage: /rename <new_alias> or /rename <old_alias> <new_alias>",
+                );
+                return;
+            }
+        };
+
+        let old_name = self.contact_alias(target_id);
+        match self.config.rename_contact(&self.paths, target_id, new_alias) {
+            Ok(normalized) => {
+                if let Some(view) = self.contacts.get_mut(&target_id) {
+                    view.alias = normalized.clone();
+                }
+                self.push_notice_for_peer(
+                    target_id,
+                    NoticeLevel::Info,
+                    format!("Renamed '{old_name}' to '{normalized}'."),
+                );
+                self.set_toast(format!("Renamed to {normalized}"));
+            }
+            Err(e) => {
+                self.push_notice(NoticeLevel::Error, format!("Rename failed: {e}"));
+            }
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    fn handle_accept_command(&mut self, arg: &str) {
+        // Explicit EndpointId still works if someone pastes one directly.
+        if !arg.is_empty()
+            && let Ok(peer_id) = EndpointId::from_str(arg)
+        {
+            let adv = self
+                .pending_requests
+                .iter()
+                .find(|r| r.peer_id == peer_id)
+                .and_then(|r| r.advertised_name.clone());
+            self.pair_peer(peer_id, adv.as_deref());
+            self.set_active_scroll_from_bottom(0);
+            return;
+        }
+
+        let preferred_alias = if arg.is_empty() {
+            None
+        } else {
+            Some(arg.to_string())
+        };
+
+        match self.pending_requests.len() {
+            0 => {
+                self.set_toast("No pending contact requests");
+            }
+            1 => {
+                let req = self.pending_requests[0].clone();
+                let alias = preferred_alias
+                    .as_deref()
+                    .or(req.advertised_name.as_deref());
+                self.pair_peer(req.peer_id, alias);
+            }
+            _ => {
+                let entries = self.build_request_entries();
+                self.modal = ActiveModal::ContactPicker(ContactPickerState::new(
+                    PickerPurpose::AcceptRequest { preferred_alias },
+                    entries,
+                    "",
+                ));
+            }
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    fn handle_reject_command(&mut self) {
+        match self.pending_requests.len() {
+            0 => {
+                self.set_toast("No pending contact requests");
+            }
+            1 => {
+                let peer_id = self.pending_requests[0].peer_id;
+                self.reject_pending_request(peer_id);
+            }
+            _ => {
+                let entries = self.build_request_entries();
+                self.modal = ActiveModal::ContactPicker(ContactPickerState::new(
+                    PickerPurpose::RejectRequest,
+                    entries,
+                    "",
+                ));
+            }
+        }
+    }
+
+    async fn handle_block_command(&mut self, arg: &str) {
+        let target_id = if !arg.is_empty() {
+            self.config
+                .resolve_contact(arg)
+                .or_else(|| EndpointId::from_str(arg).ok())
+                .or_else(|| {
+                    self.pending_requests
+                        .iter()
+                        .find(|r| {
+                            r.advertised_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(arg))
+                                || r.peer_id.to_string().starts_with(arg)
+                        })
+                        .map(|r| r.peer_id)
+                })
+        } else if let Some(active) = self.active_contact {
+            Some(active)
+        } else if self.pending_requests.len() == 1 {
+            Some(self.pending_requests[0].peer_id)
+        } else {
+            None
+        };
+
+        let Some(peer_id) = target_id else {
+            self.push_notice(
+                NoticeLevel::Error,
+                if arg.is_empty() {
+                    "Usage: /block <contact|endpoint_id>".to_string()
+                } else {
+                    format!("Unknown contact or EndpointId '{arg}'.")
+                },
+            );
+            return;
+        };
+
+        self.block_peer_now(peer_id).await;
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    fn handle_unblock_command(&mut self, arg: &str) {
+        let blocked: Vec<EndpointId> = self.config.parsed_blocked_peers().into_iter().collect();
+        if blocked.is_empty() {
+            self.set_toast("No blocked peers");
+            return;
+        }
+
+        if arg.is_empty() {
+            let entries: Vec<PickerEntry> = blocked
+                .into_iter()
+                .map(|peer_id| PickerEntry::BlockedPeer { peer_id })
+                .collect();
+            self.modal = ActiveModal::ContactPicker(ContactPickerState::new(
+                PickerPurpose::UnblockPeer,
+                entries,
+                "",
+            ));
+            return;
+        }
+
+        if let Ok(peer_id) = EndpointId::from_str(arg) {
+            self.unblock_peer_now(peer_id);
+            self.set_active_scroll_from_bottom(0);
+            return;
+        }
+
+        let prefix_matches: Vec<EndpointId> = blocked
+            .into_iter()
+            .filter(|id| id.to_string().starts_with(arg))
+            .collect();
+        if prefix_matches.len() == 1 {
+            self.unblock_peer_now(prefix_matches[0]);
+        } else {
+            let entries: Vec<PickerEntry> = self
+                .config
+                .parsed_blocked_peers()
+                .into_iter()
+                .map(|peer_id| PickerEntry::BlockedPeer { peer_id })
+                .collect();
+            self.modal = ActiveModal::ContactPicker(ContactPickerState::new(
+                PickerPurpose::UnblockPeer,
+                entries,
+                arg,
+            ));
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    fn handle_blocked_command(&mut self) {
+        if self.config.blocked_peers.is_empty() {
+            self.push_notice(NoticeLevel::Info, "No blocked peers.");
+        } else {
+            let list = self
+                .config
+                .blocked_peers
+                .iter()
+                .map(|id| format!("  {id}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.push_notice(
+                NoticeLevel::Info,
+                format!("Permanently blocked peers:\n{list}"),
+            );
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    fn handle_remove_command(&mut self, arg: &str) {
+        if self.contacts.is_empty() {
+            self.set_toast("No contacts to remove");
+            return;
+        }
+
+        if arg.is_empty() {
+            if let Some(active) = self.active_contact {
+                self.open_remove_confirm_modal(active);
+            } else {
+                let entries = self.build_contact_only_entries();
+                self.modal = ActiveModal::ContactPicker(ContactPickerState::new(
+                    PickerPurpose::RemoveContact,
+                    entries,
+                    "",
+                ));
+            }
+            return;
+        }
+
+        if let Some(peer_id) = self.config.resolve_contact(arg)
+            && self.contacts.contains_key(&peer_id)
+        {
+            self.open_remove_confirm_modal(peer_id);
+            return;
+        }
+
+        let mut fuzzy_matches: Vec<(i32, EndpointId)> = self
+            .contacts
+            .values()
+            .filter_map(|c| fuzzy_score(arg, &c.alias).map(|s| (s, c.peer_id)))
+            .collect();
+        fuzzy_matches.sort_by_key(|a| std::cmp::Reverse(a.0));
+        if fuzzy_matches.len() == 1 {
+            self.open_remove_confirm_modal(fuzzy_matches[0].1);
+            return;
+        }
+
+        let entries = self.build_contact_only_entries();
+        self.modal = ActiveModal::ContactPicker(ContactPickerState::new(
+            PickerPurpose::RemoveContact,
+            entries,
+            arg,
+        ));
     }
 
     async fn copy_latest(&mut self) {
@@ -1752,13 +2350,7 @@ impl App {
                         view.advertised_name = Some(name);
                     }
                 }
-                if self
-                    .pending_unauthorized_peer
-                    .as_ref()
-                    .is_some_and(|(id, _, _)| *id == peer_id)
-                {
-                    self.clear_unauthorized_notice();
-                }
+                self.remove_pending_request(peer_id);
                 self.flush_outbox(peer_id);
             }
             NetEvent::IncomingChat {
@@ -2037,28 +2629,49 @@ impl App {
                 peer_id: remote,
                 display_name,
             } => {
-                if self.rejected_peers.contains(&remote)
-                    || self
-                        .pending_unauthorized_peer
-                        .as_ref()
-                        .is_some_and(|(id, _, _)| *id == remote)
+                if self.contacts.contains_key(&remote)
+                    || self.session_rejected.contains(&remote)
+                    || self.config.parsed_blocked_peers().contains(&remote)
                 {
                     return;
                 }
-                self.clear_unauthorized_notice();
-                self.pending_unauthorized_peer =
-                    Some((remote, display_name.clone(), now_unix_secs()));
-                let who = match display_name {
-                    Some(name) => format!("'{name}' ({remote})"),
-                    None => remote.to_string(),
+                if let Some(existing) = self
+                    .pending_requests
+                    .iter_mut()
+                    .find(|r| r.peer_id == remote)
+                {
+                    if display_name.is_some() {
+                        existing.advertised_name = display_name;
+                    }
+                    return;
+                }
+                if self.pending_requests.len() >= MAX_PENDING_REQUESTS {
+                    return;
+                }
+                self.pending_requests.push(PendingRequest {
+                    peer_id: remote,
+                    advertised_name: display_name.clone(),
+                    received_at: now_unix_secs(),
+                });
+                let who = match &display_name {
+                    Some(name) => format!("'{name}' ({})", AppConfig::short_id_prefix(remote)),
+                    None => AppConfig::short_id_prefix(remote),
                 };
                 self.push_tagged_notice(
                     NoticeLevel::Warning,
                     NoticeTag::UnauthorizedPeer,
                     format!(
-                        "Incoming contact request from {who}. Run /accept-peer (or open /to) to pair, or /reject-peer to ignore."
+                        "Incoming contact request from {who}. Open /to or run /accept, /reject, or /block."
                     ),
                 );
+                if self.terminal_focused {
+                    self.set_toast(format!("Contact request from {who} (/to or /accept)"));
+                } else {
+                    send_notification_async(
+                        "gander · contact request",
+                        &format!("{who} wants to connect"),
+                    );
+                }
             }
             NetEvent::InviteRedeemed {
                 peer_id,
@@ -2242,8 +2855,8 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
         session_quality: QualityPreset::Auto,
         session_fps: None,
         tx_stream_info: None,
-        pending_unauthorized_peer: None,
-        rejected_peers: Vec::new(),
+        pending_requests: Vec::new(),
+        session_rejected: HashSet::new(),
         modal: ActiveModal::None,
         input: String::new(),
         cursor: 0,
@@ -2404,8 +3017,8 @@ mod tests {
             session_quality: QualityPreset::Auto,
             session_fps: None,
             tx_stream_info: None,
-            pending_unauthorized_peer: None,
-            rejected_peers: Vec::new(),
+            pending_requests: Vec::new(),
+            session_rejected: HashSet::new(),
             modal: ActiveModal::None,
             input: String::new(),
             cursor: 0,
@@ -2610,12 +3223,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unauthorized_warning_shows_once_and_clears_on_accept_or_reject() {
+    async fn pending_requests_inbox_cap_to_actions_and_blocklist_lifecycle() {
         let tmp = TempDir::new().unwrap();
         let mut app = test_app(&tmp).await;
         let rogue_id = SecretKey::generate().public();
         let friend_id = SecretKey::generate().public();
+        let blocked_id = SecretKey::generate().public();
 
+        // Repeated contact requests from the same peer deduplicate cleanly.
         app.handle_net_event(NetEvent::ContactRequest {
             peer_id: rogue_id,
             display_name: None,
@@ -2623,51 +3238,196 @@ mod tests {
         .await;
         app.handle_net_event(NetEvent::ContactRequest {
             peer_id: rogue_id,
-            display_name: None,
+            display_name: Some("rogue".into()),
         })
         .await;
+        assert_eq!(app.pending_requests.len(), 1);
         assert_eq!(unauthorized_notice_count(&app), 1);
         assert_eq!(
-            app.pending_unauthorized_peer.as_ref().map(|(id, _, _)| *id),
-            Some(rogue_id)
+            app.pending_requests[0].advertised_name.as_deref(),
+            Some("rogue")
         );
 
-        app.execute_input("/reject-peer").await;
-        assert_eq!(unauthorized_notice_count(&app), 0);
-        assert!(app.pending_unauthorized_peer.is_none());
-        assert_eq!(app.rejected_peers, vec![rogue_id]);
-
+        // `/reject` clears pending request and mutes requester for the session.
+        app.execute_input("/reject").await;
+        assert!(app.pending_requests.is_empty());
+        assert!(app.session_rejected.contains(&rogue_id));
         app.handle_net_event(NetEvent::ContactRequest {
             peer_id: rogue_id,
             display_name: None,
         })
         .await;
-        assert_eq!(unauthorized_notice_count(&app), 0);
+        assert!(app.pending_requests.is_empty());
 
-        app.execute_input("/rejected-peers").await;
-        assert!(app.active_timeline().iter().any(|item| matches!(
-            item,
-            TimelineItem::Notice { text, .. } if text.contains(&rogue_id.to_string())
-        )));
-
+        // Multiple pending requests open a picker on `/accept`, and `/to` opens action modal.
         app.handle_net_event(NetEvent::ContactRequest {
             peer_id: friend_id,
             display_name: Some("friend".into()),
         })
         .await;
-        assert_eq!(unauthorized_notice_count(&app), 1);
+        app.handle_net_event(NetEvent::ContactRequest {
+            peer_id: blocked_id,
+            display_name: Some("spammer".into()),
+        })
+        .await;
+        assert_eq!(app.pending_requests.len(), 2);
 
-        app.execute_input("/accept-peer").await;
-        assert_eq!(unauthorized_notice_count(&app), 0);
-        assert!(app.pending_unauthorized_peer.is_none());
+        // `/accept` with 2 pending requests opens picker.
+        app.execute_input("/accept").await;
+        assert!(matches!(
+            app.modal,
+            ActiveModal::ContactPicker(ref p)
+                if matches!(p.purpose, PickerPurpose::AcceptRequest { .. })
+        ));
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(app.modal.is_none());
+
+        // Open `/to`, filter "spammer", hit Enter -> opens ConfirmModal (Accept/Reject/Block/Cancel).
+        app.execute_input("/to").await;
+        for ch in "spammer".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await;
+        }
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(matches!(app.modal, ActiveModal::Confirm(_)));
+        // Navigate Down x2 -> "Block permanently", press Enter!
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(app.modal.is_none());
+        assert!(app.config.parsed_blocked_peers().contains(&blocked_id));
+        assert_eq!(app.pending_requests.len(), 1);
+
+        // `/blocked` lists the permanently blocked peer; `/unblock` opens picker & unblocks.
+        app.execute_input("/blocked").await;
+        assert!(app.active_timeline().iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice { text, .. } if text.contains(&blocked_id.to_string())
+        )));
+        app.execute_input("/unblock").await;
+        assert!(matches!(
+            app.modal,
+            ActiveModal::ContactPicker(ref p) if p.purpose == PickerPurpose::UnblockPeer
+        ));
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(!app.config.parsed_blocked_peers().contains(&blocked_id));
+
+        // Now only 1 pending request remains (`friend_id`) -> `/accept buddy` pairs directly!
+        app.execute_input("/accept buddy").await;
+        assert!(app.pending_requests.is_empty());
         assert_eq!(app.active_contact, Some(friend_id));
-        assert!(app.config.find_contact(friend_id).is_some());
+        assert_eq!(app.contacts[&friend_id].alias, "buddy");
 
+        // Cap enforcement: inbox never grows beyond MAX_PENDING_REQUESTS (20).
+        for _ in 0..(MAX_PENDING_REQUESTS + 5) {
+            app.handle_net_event(NetEvent::ContactRequest {
+                peer_id: SecretKey::generate().public(),
+                display_name: None,
+            })
+            .await;
+        }
+        assert_eq!(app.pending_requests.len(), MAX_PENDING_REQUESTS);
+
+        // `/pick-screen` removes saved wayland_token cleanly.
         let tok_path = app.paths.wayland_token_path();
         std::fs::write(&tok_path, "dummy-token\n").unwrap();
         assert!(tok_path.exists());
         app.execute_input("/pick-screen").await;
         assert!(!tok_path.exists());
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn name_rename_and_remove_keep_delete_cancel_confirmations() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+        let bob = add_test_contact(&mut app, "bob", ConnState::DirectP2p);
+        let carol = add_test_contact(&mut app, "carol", ConnState::DirectP2p);
+
+        // 1. `/name` sets, views, and clears local display_name.
+        app.execute_input("/name Przemek").await;
+        assert_eq!(app.config.display_name.as_deref(), Some("Przemek"));
+        app.execute_input("/name clear").await;
+        assert_eq!(app.config.display_name, None);
+
+        // 2. `/rename` active contact (1-arg), 2-arg rename, collision rejection, local alias wins.
+        app.switch_to_contact(alice);
+        app.execute_input("/rename ally").await;
+        assert_eq!(app.contacts[&alice].alias, "ally");
+        assert_eq!(app.config.find_contact(alice).unwrap().alias, "ally");
+
+        // Collision with existing alias "bob" rejected cleanly.
+        app.execute_input("/rename BOB").await;
+        assert_eq!(app.contacts[&alice].alias, "ally");
+
+        // Two-arg rename works on non-active contact.
+        app.execute_input("/rename bob robert").await;
+        assert_eq!(app.contacts[&bob].alias, "robert");
+
+        // Peer advertising a different name updates advertised_name without overwriting local alias.
+        app.handle_net_event(NetEvent::SessionReady {
+            peer_id: alice,
+            codecs: NegotiatedCodecs::default(),
+            display_name: Some("AliceRealName".into()),
+        })
+        .await;
+        assert_eq!(app.contacts[&alice].alias, "ally");
+        assert_eq!(
+            app.contacts[&alice].advertised_name.as_deref(),
+            Some("AliceRealName")
+        );
+
+        // Write a message to both alice and bob so their JSONL history files exist on disk.
+        app.switch_to_contact(alice);
+        app.execute_input("hello ally").await;
+        assert!(app.paths.chat_history_path(alice).exists());
+
+        app.switch_to_contact(bob);
+        app.execute_input("hello robert").await;
+        assert!(app.paths.chat_history_path(bob).exists());
+
+        // 3a. `/remove` -> Cancel (option 3) mutates nothing.
+        app.execute_input("/remove").await;
+        assert!(matches!(app.modal, ActiveModal::Confirm(_)));
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(app.contacts.contains_key(&bob));
+        assert!(app.paths.chat_history_path(bob).exists());
+
+        // 3b. `/remove` -> Option 1 ("Remove & keep history") removes contact but preserves JSONL!
+        app.execute_input("/remove").await;
+        assert!(matches!(app.modal, ActiveModal::Confirm(_)));
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(!app.contacts.contains_key(&bob));
+        assert!(app.config.find_contact(bob).is_none());
+        assert!(
+            app.paths.chat_history_path(bob).exists(),
+            "keep history option must preserve chats/<id>.jsonl"
+        );
+
+        // 3c. `/remove ally` -> Option 2 ("Remove & delete history") removes contact AND deletes JSONL!
+        app.execute_input("/remove ally").await;
+        assert!(matches!(app.modal, ActiveModal::Confirm(_)));
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(!app.contacts.contains_key(&alice));
+        assert!(app.config.find_contact(alice).is_none());
+        assert!(
+            !app.paths.chat_history_path(alice).exists(),
+            "delete history option must delete chats/<id>.jsonl"
+        );
+
+        // 4. Blocking active contact with an active ring clears ring & removes contact cleanly.
+        app.switch_to_contact(carol);
+        app.execute_input("/share").await;
+        assert_eq!(app.outgoing_share_offer.map(|o| o.peer_id), Some(carol));
+        app.execute_input("/block").await;
+        assert!(app.outgoing_share_offer.is_none());
+        assert!(!app.contacts.contains_key(&carol));
+        assert!(app.config.parsed_blocked_peers().contains(&carol));
+        assert_eq!(app.active_contact, None);
 
         app.p2p.shutdown().await;
     }
