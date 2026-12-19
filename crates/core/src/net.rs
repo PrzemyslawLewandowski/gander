@@ -2,8 +2,9 @@ use crate::bitrate::QualityPreset;
 use crate::codec::{Capabilities, CodecChoice, NegotiatedCodecs, negotiate};
 use crate::config::VideoConfig;
 use crate::protocol::{
-    ALPN, ControlMessage, FRAME_FLAG_KEYFRAME, STREAM_CONTROL, STREAM_VIDEO, VideoFrame,
-    read_control_msg, read_video_frame, write_control_msg, write_video_frame,
+    ALPN, ControlMessage, FRAME_FLAG_KEYFRAME, MAX_UNAUTH_HELLO_LEN, PeerHello, STREAM_CONTROL,
+    STREAM_VIDEO, VideoFrame, read_control_msg, read_control_msg_bounded, read_video_frame,
+    write_control_msg, write_video_frame,
 };
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -11,16 +12,24 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-/// Maximum number of queued outgoing video frames before stale delta frames are dropped.
+/// Maximum number of queued outgoing video frames per peer before stale delta frames are dropped.
 const VIDEO_TX_QUEUE_CAP: usize = 32;
+
+/// Timeout applied when peeking `PeerHello` from an unknown peer.
+const UNAUTH_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Minimum spacing between unknown-peer peek tasks for the same `EndpointId`.
+const UNAUTH_PEEK_COOLDOWN: Duration = Duration::from_millis(200);
 
 /// Connection status displayed in the TUI top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,11 +159,47 @@ impl TransportStatsInner {
     }
 }
 
-/// Configuration used to spawn a `P2pNode`.
+/// Metadata returned when an incoming unknown peer redeems a valid single-use invite token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedeemedInvite {
+    pub label: Option<String>,
+}
+
+/// Verifier seam plugged into `P2pConfig` to validate & atomically consume single-use invite tokens.
+pub trait InviteVerifier: Send + Sync + fmt::Debug {
+    fn verify_and_consume(&self, token: &str) -> Option<RedeemedInvite>;
+}
+
+/// Initial peer specification passed to `P2pConfig`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerDialSpec {
+    pub peer_id: EndpointId,
+    pub invite_token: Option<String>,
+}
+
+impl PeerDialSpec {
+    pub fn new(peer_id: EndpointId) -> Self {
+        Self {
+            peer_id,
+            invite_token: None,
+        }
+    }
+
+    pub fn with_invite_token(peer_id: EndpointId, token: impl Into<String>) -> Self {
+        Self {
+            peer_id,
+            invite_token: Some(token.into()),
+        }
+    }
+}
+
+/// Configuration used to spawn a multi-peer `P2pNode`.
 #[derive(Debug, Clone)]
 pub struct P2pConfig {
     pub secret_key: SecretKey,
-    pub peer_id: Option<EndpointId>,
+    pub peers: Vec<PeerDialSpec>,
+    pub blocked_peers: HashSet<EndpointId>,
+    pub display_name: Option<String>,
     pub local_caps: Capabilities,
     pub video_config: VideoConfig,
     /// Use `iroh::endpoint::presets::N0` (public N0 relays + DNS/Pkarr lookup).
@@ -164,62 +209,128 @@ pub struct P2pConfig {
     pub relay_mode: Option<RelayMode>,
     /// Enable local LAN mDNS peer discovery without internet access.
     pub enable_mdns: bool,
+    /// Optional invite verifier hook (wired in Spec 4).
+    pub invite_verifier: Option<Arc<dyn InviteVerifier>>,
 }
 
 /// Events emitted by `P2pNode` to the TUI or application controller.
 #[derive(Debug, Clone)]
 pub enum NetEvent {
-    ConnStateChanged(ConnState),
-    /// Emitted once per established connection immediately after the `Capabilities` handshake.
-    /// The caller should flush its pending `Outbox` messages upon receiving this event.
-    SessionReady(NegotiatedCodecs),
-    /// Emitted alongside `SessionReady` to advertise optional protocol features supported by peer.
-    PeerCapabilities {
-        supports_share_tuning: bool,
+    ConnStateChanged {
+        peer_id: EndpointId,
+        state: ConnState,
+    },
+    /// Emitted once per established peer connection immediately after the `PeerHello` handshake.
+    /// The caller should flush that peer's pending `Outbox` messages upon receiving this event.
+    SessionReady {
+        peer_id: EndpointId,
+        codecs: NegotiatedCodecs,
+        display_name: Option<String>,
     },
     IncomingChat {
+        peer_id: EndpointId,
         id: Uuid,
         ts: u64,
         body: String,
     },
     AckReceived {
+        peer_id: EndpointId,
         id: Uuid,
         ts: u64,
     },
+    PeerOfferedShare {
+        peer_id: EndpointId,
+        codec: CodecChoice,
+        fps: u32,
+    },
+    PeerAcceptedShare {
+        peer_id: EndpointId,
+    },
+    PeerDeclinedShare {
+        peer_id: EndpointId,
+    },
     PeerStartedShare {
+        peer_id: EndpointId,
         codec: CodecChoice,
         fps: u32,
         width: u32,
         height: u32,
     },
-    PeerStoppedShare,
-    KeyframeRequested,
+    PeerStoppedShare {
+        peer_id: EndpointId,
+    },
+    KeyframeRequested {
+        peer_id: EndpointId,
+    },
     /// Remote peer requested a session quality and/or framerate change for the active share.
     /// `fps == Some(0)` means reset to `auto`.
     PeerRequestedTuning {
+        peer_id: EndpointId,
         quality: Option<QualityPreset>,
         fps: Option<u32>,
     },
-    IncomingVideoFrame(VideoFrame),
-    UnauthorizedAttempt(EndpointId),
-    StatusNotice(String),
+    IncomingVideoFrame {
+        peer_id: EndpointId,
+        frame: VideoFrame,
+    },
+    /// Unknown non-blocked peer attempted to connect without redeeming an invite.
+    ContactRequest {
+        peer_id: EndpointId,
+        display_name: Option<String>,
+    },
+    /// Unknown non-blocked peer presented a valid single-use invite token and was promoted live.
+    InviteRedeemed {
+        peer_id: EndpointId,
+        label: Option<String>,
+        display_name: Option<String>,
+    },
+    /// Permanently blocked peer was dropped immediately at the QUIC accept layer.
+    BlockedAttempt(EndpointId),
+    StatusNotice {
+        peer_id: Option<EndpointId>,
+        message: String,
+    },
 }
 
 enum SessionCommand {
-    Control(ControlMessage),
-    SetPeer(Option<EndpointId>),
+    Control {
+        peer_id: EndpointId,
+        msg: ControlMessage,
+    },
+    AddPeer {
+        peer_id: EndpointId,
+        invite_token: Option<String>,
+    },
+    RemovePeer(EndpointId),
+    BlockPeer(EndpointId),
+    UnblockPeer(EndpointId),
+    SetDisplayName(Option<String>),
     DialHint(EndpointAddr),
     Shutdown,
 }
 
-/// Handle to a running `iroh` 1.x P2P node.
+struct PeerFastPath {
+    video_tx: Option<mpsc::Sender<VideoFrame>>,
+    video_seq: Arc<AtomicU64>,
+    stats: Arc<TransportStatsInner>,
+}
+
+impl PeerFastPath {
+    fn new(stats: Arc<TransportStatsInner>) -> Self {
+        Self {
+            video_tx: None,
+            video_seq: Arc::new(AtomicU64::new(0)),
+            stats,
+        }
+    }
+}
+
+/// Handle to a running multi-peer `iroh` 1.x P2P node.
 #[derive(Clone)]
 pub struct P2pHandle {
     endpoint: Endpoint,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
-    video_tx: Arc<Mutex<Option<mpsc::Sender<VideoFrame>>>>,
-    video_seq: Arc<AtomicU64>,
-    stats: Arc<TransportStatsInner>,
+    fast_paths: Arc<RwLock<HashMap<EndpointId, PeerFastPath>>>,
 }
 
 impl P2pHandle {
@@ -231,82 +342,126 @@ impl P2pHandle {
         self.endpoint.addr()
     }
 
-    pub fn send_chat(&self, id: Uuid, ts: u64, body: String) -> Result<()> {
-        let _ = self
-            .cmd_tx
-            .send(SessionCommand::Control(ControlMessage::ChatMsg {
-                id,
-                ts,
-                body,
-            }));
+    pub fn send_chat(&self, peer_id: EndpointId, id: Uuid, ts: u64, body: String) -> Result<()> {
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::ChatMsg { id, ts, body },
+        });
         Ok(())
     }
 
-    pub fn send_ack(&self, id: Uuid, ts: u64) -> Result<()> {
-        let _ = self
-            .cmd_tx
-            .send(SessionCommand::Control(ControlMessage::Ack { id, ts }));
+    pub fn send_ack(&self, peer_id: EndpointId, id: Uuid, ts: u64) -> Result<()> {
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::Ack { id, ts },
+        });
+        Ok(())
+    }
+
+    pub fn send_offer_share(
+        &self,
+        peer_id: EndpointId,
+        codec: CodecChoice,
+        fps: u32,
+    ) -> Result<()> {
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::OfferShare { codec, fps },
+        });
+        Ok(())
+    }
+
+    pub fn send_accept_share(&self, peer_id: EndpointId) -> Result<()> {
+        self.reset_stats(peer_id);
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::AcceptShare,
+        });
+        Ok(())
+    }
+
+    pub fn send_decline_share(&self, peer_id: EndpointId) -> Result<()> {
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::DeclineShare,
+        });
         Ok(())
     }
 
     pub fn send_start_share(
         &self,
+        peer_id: EndpointId,
         codec: CodecChoice,
         fps: u32,
         width: u32,
         height: u32,
     ) -> Result<()> {
-        self.stats.reset();
-        let _ = self
-            .cmd_tx
-            .send(SessionCommand::Control(ControlMessage::StartShare {
+        self.reset_stats(peer_id);
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::StartShare {
                 codec,
                 fps,
                 width,
                 height,
-            }));
+            },
+        });
         Ok(())
     }
 
-    pub fn send_stop_share(&self) -> Result<()> {
-        let _ = self
-            .cmd_tx
-            .send(SessionCommand::Control(ControlMessage::StopShare));
+    pub fn send_stop_share(&self, peer_id: EndpointId) -> Result<()> {
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::StopShare,
+        });
         Ok(())
     }
 
-    pub fn send_request_keyframe(&self) -> Result<()> {
-        let _ = self
-            .cmd_tx
-            .send(SessionCommand::Control(ControlMessage::RequestKeyframe));
+    pub fn send_request_keyframe(&self, peer_id: EndpointId) -> Result<()> {
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::RequestKeyframe,
+        });
         Ok(())
     }
 
     pub fn send_share_tuning(
         &self,
+        peer_id: EndpointId,
         quality: Option<QualityPreset>,
         fps: Option<u32>,
     ) -> Result<()> {
-        let _ = self
-            .cmd_tx
-            .send(SessionCommand::Control(ControlMessage::ShareTuning {
-                quality,
-                fps,
-            }));
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::ShareTuning { quality, fps },
+        });
         Ok(())
     }
 
-    /// Enqueue an encoded video frame for low-latency transmission.
+    /// Enqueue an encoded video frame for low-latency transmission to `peer_id`.
     ///
-    /// Uses a bounded queue (`VIDEO_TX_QUEUE_CAP = 2`). Under congestion, stale non-keyframe
-    /// packets are dropped immediately rather than accumulating latency.
-    pub async fn send_video_frame(&self, pts_ns: u64, flags: u8, data: Bytes) {
-        let tx_opt = { self.video_tx.lock().await.clone() };
-        let Some(tx) = tx_opt else {
+    /// Uses a bounded per-peer queue. Under congestion, stale non-keyframe packets are dropped
+    /// immediately rather than accumulating latency.
+    pub async fn send_video_frame(
+        &self,
+        peer_id: EndpointId,
+        pts_ns: u64,
+        flags: u8,
+        data: Bytes,
+    ) {
+        let target = {
+            let guard = self.fast_paths.read().expect("fast_paths lock poisoned");
+            guard.get(&peer_id).and_then(|fp| {
+                fp.video_tx
+                    .clone()
+                    .map(|tx| (tx, Arc::clone(&fp.video_seq), Arc::clone(&fp.stats)))
+            })
+        };
+        let Some((tx, seq_counter, stats)) = target else {
             return;
         };
 
-        let seq = self.video_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
         let frame = VideoFrame {
             seq,
             pts_ns,
@@ -315,34 +470,65 @@ impl P2pHandle {
         };
 
         if frame.is_keyframe() {
-            // Give keyframes a brief send window so IDR frames aren't needlessly lost.
             if tokio::time::timeout(Duration::from_millis(50), tx.send(frame))
                 .await
                 .is_err()
             {
-                self.stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
+                stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
             }
         } else if tx.try_send(frame).is_err() {
-            self.stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
+            stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Update the authorized 1-on-1 peer dynamically (e.g. from `/add-peer <id>`).
-    pub fn set_peer(&self, peer_id: Option<EndpointId>) {
-        let _ = self.cmd_tx.send(SessionCommand::SetPeer(peer_id));
+    /// Authorize and begin dialing a peer concurrently.
+    pub fn add_peer(&self, peer_id: EndpointId, invite_token: Option<String>) {
+        let _ = self.cmd_tx.send(SessionCommand::AddPeer {
+            peer_id,
+            invite_token,
+        });
     }
 
-    /// Provide a direct `EndpointAddr` hint (useful in local tests or manual LAN peering).
+    /// Disconnect and stop dialing a peer.
+    pub fn remove_peer(&self, peer_id: EndpointId) {
+        let _ = self.cmd_tx.send(SessionCommand::RemovePeer(peer_id));
+    }
+
+    /// Permanently block a peer (disconnects immediately and drops future QUIC connections).
+    pub fn block_peer(&self, peer_id: EndpointId) {
+        let _ = self.cmd_tx.send(SessionCommand::BlockPeer(peer_id));
+    }
+
+    /// Remove a peer from the QUIC-level blocklist.
+    pub fn unblock_peer(&self, peer_id: EndpointId) {
+        let _ = self.cmd_tx.send(SessionCommand::UnblockPeer(peer_id));
+    }
+
+    /// Update the local display name advertised in future `PeerHello` handshakes.
+    pub fn set_display_name(&self, display_name: Option<String>) {
+        let _ = self
+            .cmd_tx
+            .send(SessionCommand::SetDisplayName(display_name));
+    }
+
+    /// Provide a direct `EndpointAddr` hint for a specific peer (local tests or manual LAN peering).
     pub fn connect_addr(&self, addr: EndpointAddr) {
         let _ = self.cmd_tx.send(SessionCommand::DialHint(addr));
     }
 
-    pub fn stats(&self) -> TransportStatsSnapshot {
-        self.stats.snapshot()
+    pub fn stats(&self, peer_id: EndpointId) -> TransportStatsSnapshot {
+        let guard = self.fast_paths.read().expect("fast_paths lock poisoned");
+        guard
+            .get(&peer_id)
+            .map(|fp| fp.stats.snapshot())
+            .unwrap_or_default()
     }
 
-    pub fn reset_stats(&self) {
-        self.stats.reset();
+    pub fn reset_stats(&self, peer_id: EndpointId) {
+        let guard = self.fast_paths.read().expect("fast_paths lock poisoned");
+        if let Some(fp) = guard.get(&peer_id) {
+            fp.stats.reset();
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -351,8 +537,9 @@ impl P2pHandle {
     }
 }
 
-/// Running `iroh` 1.x P2P node managing endpoint binding, mDNS discovery, 1-on-1 authentication,
-/// reconnects, and dual-stream + datagram sessions.
+/// Running multi-peer `iroh` 1.x P2P node managing endpoint binding, LAN mDNS discovery,
+/// concurrent per-peer dialers, QUIC-level blocking, unknown-peer handshake peeking, and
+/// dual-stream + datagram sessions.
 pub struct P2pNode;
 
 impl P2pNode {
@@ -395,34 +582,64 @@ impl P2pNode {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let video_tx = Arc::new(Mutex::new(None));
-        let stats = Arc::new(TransportStatsInner::new());
+        let fast_paths = Arc::new(RwLock::new(HashMap::new()));
 
         let handle = P2pHandle {
             endpoint: endpoint.clone(),
             cmd_tx,
-            video_tx: Arc::clone(&video_tx),
-            video_seq: Arc::new(AtomicU64::new(0)),
-            stats: Arc::clone(&stats),
+            fast_paths: Arc::clone(&fast_paths),
         };
 
         tokio::spawn(run_node_supervisor(
             endpoint,
             mdns,
-            config.peer_id,
+            config.peers,
+            config.blocked_peers,
+            config.display_name,
             config.local_caps,
             config.video_config,
+            config.invite_verifier,
             cmd_rx,
             event_tx,
-            video_tx,
-            stats,
+            fast_paths,
         ));
 
         Ok((handle, event_rx))
     }
 }
 
+struct PeerPolicy {
+    allowed: HashSet<EndpointId>,
+    blocked: HashSet<EndpointId>,
+    display_name: Option<String>,
+}
+
+struct PreHandshake {
+    ctrl_send: SendStream,
+    ctrl_recv: RecvStream,
+    remote_hello: PeerHello,
+}
+
+enum IncomingConn {
+    Outbound {
+        peer_id: EndpointId,
+        conn: Connection,
+    },
+    InboundAllowed {
+        peer_id: EndpointId,
+        conn: Connection,
+        pre: Option<PreHandshake>,
+    },
+    InboundInviteRedeemed {
+        peer_id: EndpointId,
+        conn: Connection,
+        pre: PreHandshake,
+        label: Option<String>,
+    },
+}
+
 struct ActiveSession {
+    session_id: u64,
     conn: Connection,
     is_initiator: bool,
     started_at: Instant,
@@ -430,51 +647,202 @@ struct ActiveSession {
     task: tokio::task::JoinHandle<()>,
 }
 
+struct PeerEntry {
+    invite_token: Option<String>,
+    connected_tx: watch::Sender<bool>,
+    dial_wake: Arc<Notify>,
+    dial_hint: Arc<Mutex<Option<EndpointAddr>>>,
+    dial_task: tokio::task::JoinHandle<()>,
+    stats: Arc<TransportStatsInner>,
+    active: Option<ActiveSession>,
+}
+
+struct SessionEnded {
+    peer_id: EndpointId,
+    session_id: u64,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_node_supervisor(
     endpoint: Endpoint,
     mdns: Option<MdnsAddressLookup>,
-    initial_peer: Option<EndpointId>,
+    initial_peers: Vec<PeerDialSpec>,
+    initial_blocked: HashSet<EndpointId>,
+    initial_display_name: Option<String>,
     local_caps: Capabilities,
     video_config: VideoConfig,
+    invite_verifier: Option<Arc<dyn InviteVerifier>>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
-    shared_video_tx: Arc<Mutex<Option<mpsc::Sender<VideoFrame>>>>,
-    stats: Arc<TransportStatsInner>,
+    fast_paths: Arc<RwLock<HashMap<EndpointId, PeerFastPath>>>,
 ) {
     let local_id = endpoint.id();
-    let (peer_watch_tx, peer_watch_rx) = watch::channel(initial_peer);
-    let dial_wake = Arc::new(Notify::new());
-    let dial_hint: Arc<Mutex<Option<EndpointAddr>>> = Arc::new(Mutex::new(None));
-    let (conn_in_tx, mut conn_in_rx) = mpsc::unbounded_channel::<(Connection, bool)>();
-    let (session_done_tx, mut session_done_rx) = mpsc::unbounded_channel::<u64>();
-    let (connected_watch_tx, connected_watch_rx) = watch::channel(false);
+    let policy = Arc::new(RwLock::new(PeerPolicy {
+        allowed: HashSet::new(),
+        blocked: initial_blocked,
+        display_name: initial_display_name,
+    }));
 
-    // 1. Accept loop: strictly enforces 1-on-1 peer authentication.
+    let (conn_in_tx, mut conn_in_rx) = mpsc::unbounded_channel::<IncomingConn>();
+    let (session_done_tx, mut session_done_rx) = mpsc::unbounded_channel::<SessionEnded>();
+    let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<EndpointId>();
+    let (mdns_tx, mut mdns_rx) = mpsc::unbounded_channel::<EndpointId>();
+
+    // 1. Accept loop: QUIC-level blocklist drop, fast-path allowed peers, bounded peek for unknowns.
     let accept_task = {
         let endpoint = endpoint.clone();
-        let peer_rx = peer_watch_rx.clone();
+        let policy = Arc::clone(&policy);
         let conn_tx = conn_in_tx.clone();
         let event_tx = event_tx.clone();
+        let verifier = invite_verifier.clone();
+        let peek_limiter: Arc<Mutex<HashMap<EndpointId, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let active_peeks: Arc<Mutex<HashSet<EndpointId>>> = Arc::new(Mutex::new(HashSet::new()));
+
         tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
-                let expected = *peer_rx.borrow();
+                let policy = Arc::clone(&policy);
                 let conn_tx = conn_tx.clone();
                 let event_tx = event_tx.clone();
+                let verifier = verifier.clone();
+                let peek_limiter = Arc::clone(&peek_limiter);
+                let active_peeks = Arc::clone(&active_peeks);
+
                 tokio::spawn(async move {
-                    match incoming.await {
-                        Ok(conn) => {
-                            let remote = conn.remote_id();
-                            if expected != Some(remote) {
-                                warn!("rejecting unauthorized peer connection from {remote}");
-                                conn.close(VarInt::from_u32(1), b"unauthorized");
-                                let _ = event_tx.send(NetEvent::UnauthorizedAttempt(remote));
-                                return;
-                            }
-                            let _ = conn_tx.send((conn, false));
-                        }
+                    let conn = match incoming.await {
+                        Ok(c) => c,
                         Err(e) => {
                             debug!("incoming connection handshake failed: {e}");
+                            return;
+                        }
+                    };
+
+                    let remote = conn.remote_id();
+                    let (is_blocked, is_allowed) = {
+                        let guard = policy.read().expect("policy lock poisoned");
+                        (
+                            guard.blocked.contains(&remote),
+                            guard.allowed.contains(&remote),
+                        )
+                    };
+
+                    if is_blocked {
+                        warn!("dropping QUIC connection from blocked peer {remote}");
+                        conn.close(VarInt::from_u32(1), b"blocked");
+                        let _ = event_tx.send(NetEvent::BlockedAttempt(remote));
+                        return;
+                    }
+
+                    if is_allowed {
+                        let _ = conn_tx.send(IncomingConn::InboundAllowed {
+                            peer_id: remote,
+                            conn,
+                            pre: None,
+                        });
+                        return;
+                    }
+
+                    // Rate-limit bounded peeks per unknown peer.
+                    {
+                        let mut active = active_peeks.lock().await;
+                        if active.contains(&remote) {
+                            conn.close(VarInt::from_u32(4), b"pending-approval");
+                            return;
+                        }
+                        let mut limiter = peek_limiter.lock().await;
+                        let now = Instant::now();
+                        if limiter.len() > 1024 {
+                            limiter.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+                        }
+                        if let Some(prev) = limiter.get(&remote)
+                            && now.duration_since(*prev) < UNAUTH_PEEK_COOLDOWN
+                        {
+                            conn.close(VarInt::from_u32(4), b"pending-approval");
+                            return;
+                        }
+                        limiter.insert(remote, now);
+                        active.insert(remote);
+                    }
+
+                    let peek_res = tokio::time::timeout(
+                        UNAUTH_PEEK_TIMEOUT,
+                        peek_unknown_peer_hello(&conn),
+                    )
+                    .await;
+
+                    active_peeks.lock().await.remove(&remote);
+
+                    match peek_res {
+                        Ok(Ok((ctrl_send, ctrl_recv, remote_hello))) => {
+                            // Re-check policy in case the peer was allowed or blocked while peeking.
+                            let (now_blocked, now_allowed) = {
+                                let guard = policy.read().expect("policy lock poisoned");
+                                (
+                                    guard.blocked.contains(&remote),
+                                    guard.allowed.contains(&remote),
+                                )
+                            };
+                            if now_blocked {
+                                conn.close(VarInt::from_u32(1), b"blocked");
+                                let _ = event_tx.send(NetEvent::BlockedAttempt(remote));
+                                return;
+                            }
+                            if now_allowed {
+                                let _ = conn_tx.send(IncomingConn::InboundAllowed {
+                                    peer_id: remote,
+                                    conn,
+                                    pre: Some(PreHandshake {
+                                        ctrl_send,
+                                        ctrl_recv,
+                                        remote_hello,
+                                    }),
+                                });
+                                return;
+                            }
+
+                            if let (Some(token), Some(ver)) =
+                                (remote_hello.invite_token.as_deref(), verifier.as_ref())
+                                && let Some(redeemed) = ver.verify_and_consume(token)
+                            {
+                                {
+                                    let mut guard = policy.write().expect("policy lock poisoned");
+                                    guard.blocked.remove(&remote);
+                                    guard.allowed.insert(remote);
+                                }
+                                let _ = conn_tx.send(IncomingConn::InboundInviteRedeemed {
+                                    peer_id: remote,
+                                    conn,
+                                    pre: PreHandshake {
+                                        ctrl_send,
+                                        ctrl_recv,
+                                        remote_hello,
+                                    },
+                                    label: redeemed.label,
+                                });
+                                return;
+                            }
+
+                            conn.close(VarInt::from_u32(4), b"pending-approval");
+                            let _ = event_tx.send(NetEvent::ContactRequest {
+                                peer_id: remote,
+                                display_name: remote_hello.display_name,
+                            });
+                        }
+                        Ok(Err(e)) => {
+                            debug!("unknown peer {remote} failed bounded hello peek: {e}");
+                            conn.close(VarInt::from_u32(1), b"unauthorized");
+                            let _ = event_tx.send(NetEvent::ContactRequest {
+                                peer_id: remote,
+                                display_name: None,
+                            });
+                        }
+                        Err(_) => {
+                            debug!("unknown peer {remote} timed out during bounded hello peek");
+                            conn.close(VarInt::from_u32(1), b"unauthorized");
+                            let _ = event_tx.send(NetEvent::ContactRequest {
+                                peer_id: remote,
+                                display_name: None,
+                            });
                         }
                     }
                 });
@@ -482,191 +850,276 @@ async fn run_node_supervisor(
         })
     };
 
-    // 2. mDNS discovery listener: wakes dialer immediately when configured peer appears on LAN.
+    // 2. mDNS discovery listener: forwards discovered peers to supervisor to wake matching dialers.
     let mdns_task = mdns.map(|mdns| {
-        let peer_rx = peer_watch_rx.clone();
-        let wake = Arc::clone(&dial_wake);
+        let mdns_tx = mdns_tx.clone();
         tokio::spawn(async move {
             let mut events = mdns.subscribe().await;
             while let Some(event) = events.next().await {
-                if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
-                    && *peer_rx.borrow() == Some(endpoint_info.endpoint_id)
-                {
-                    debug!("mDNS discovered configured peer {}", endpoint_info.endpoint_id);
-                    wake.notify_one();
+                if let DiscoveryEvent::Discovered { endpoint_info, .. } = event {
+                    let _ = mdns_tx.send(endpoint_info.endpoint_id);
                 }
             }
         })
     });
 
-    // 3. Background dial loop: reconnects with backoff whenever offline and peer is configured.
-    let dial_task = {
-        let endpoint = endpoint.clone();
-        let mut peer_rx = peer_watch_rx.clone();
-        let mut connected_rx = connected_watch_rx.clone();
-        let wake = Arc::clone(&dial_wake);
-        let hint = Arc::clone(&dial_hint);
-        let conn_tx = conn_in_tx.clone();
-        tokio::spawn(async move {
-            let mut backoff = Duration::from_millis(500);
-            let mut last_attempt = Instant::now() - Duration::from_secs(60);
-            loop {
-                // Wait until a peer is configured AND we are not currently connected.
-                let peer_id = loop {
-                    if *connected_rx.borrow() {
-                        let connected_at = Instant::now();
-                        tokio::select! {
-                            res = connected_rx.changed() => {
-                                if res.is_err() { return; }
-                            }
-                            res = peer_rx.changed() => {
-                                if res.is_err() { return; }
-                                backoff = Duration::from_millis(500);
-                            }
-                        }
-                        if connected_at.elapsed() >= Duration::from_secs(2) {
-                            backoff = Duration::from_millis(500);
-                        }
-                        continue;
-                    }
-                    if let Some(pid) = *peer_rx.borrow() {
-                        break pid;
-                    }
-                    if peer_rx.changed().await.is_err() {
-                        return;
-                    }
-                };
+    let mut peers: HashMap<EndpointId, PeerEntry> = HashMap::new();
+    let mut pending_hints: HashMap<EndpointId, EndpointAddr> = HashMap::new();
+    let mut next_session_id: u64 = 1;
 
-                // Enforce backoff if the previous dial/session ended in < 2s (e.g. rejected by unpaired peer).
-                if last_attempt.elapsed() < Duration::from_secs(2) {
-                    tokio::select! {
-                        _ = tokio::time::sleep(backoff) => {}
-                        _ = peer_rx.changed() => { backoff = Duration::from_millis(500); }
-                        _ = connected_rx.changed(), if *connected_rx.borrow() => {}
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(10));
-                    if *connected_rx.borrow() {
-                        continue;
-                    }
-                }
-                last_attempt = Instant::now();
+    let spawn_peer_entry = |peer_id: EndpointId,
+                            invite_token: Option<String>,
+                            initial_hint: Option<EndpointAddr>,
+                            endpoint: &Endpoint,
+                            conn_in_tx: &mpsc::UnboundedSender<IncomingConn>,
+                            fast_paths: &Arc<RwLock<HashMap<EndpointId, PeerFastPath>>>|
+     -> PeerEntry {
+        let (connected_tx, connected_rx) = watch::channel(false);
+        let dial_wake = Arc::new(Notify::new());
+        let dial_hint = Arc::new(Mutex::new(initial_hint));
+        let stats = Arc::new(TransportStatsInner::new());
 
-                let target: EndpointAddr = {
-                    let guard = hint.lock().await;
-                    match guard.as_ref() {
-                        Some(addr) if addr.id == peer_id => addr.clone(),
-                        _ => EndpointAddr::from(peer_id),
-                    }
-                };
+        {
+            let mut guard = fast_paths.write().expect("fast_paths lock poisoned");
+            guard.insert(peer_id, PeerFastPath::new(Arc::clone(&stats)));
+        }
 
-                debug!("dialing peer {peer_id}");
-                let dial_fut = endpoint.connect(target, ALPN);
-                let dial_res = tokio::select! {
-                    res = tokio::time::timeout(Duration::from_secs(10), dial_fut) => Some(res),
-                    _ = peer_rx.changed() => None,
-                    _ = connected_rx.changed(), if *connected_rx.borrow() => None,
-                };
+        let dial_task = spawn_peer_dialer(
+            endpoint.clone(),
+            peer_id,
+            connected_rx,
+            Arc::clone(&dial_wake),
+            Arc::clone(&dial_hint),
+            conn_in_tx.clone(),
+        );
 
-                match dial_res {
-                    Some(Ok(Ok(conn))) => {
-                        info!("connected outbound to peer {}", conn.remote_id());
-                        let _ = conn_tx.send((conn, true));
-                        // Give supervisor a moment to flip connected_watch before looping.
-                        tokio::select! {
-                            _ = connected_rx.changed() => {}
-                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                        }
-                    }
-                    Some(Ok(Err(e))) => {
-                        debug!("dial to {peer_id} failed: {e}");
-                        tokio::select! {
-                            _ = tokio::time::sleep(backoff) => {}
-                            _ = wake.notified() => {}
-                            _ = peer_rx.changed() => { backoff = Duration::from_millis(500); }
-                            _ = connected_rx.changed() => {}
-                        }
-                        backoff = (backoff * 2).min(Duration::from_secs(10));
-                    }
-                    Some(Err(_elapsed)) => {
-                        debug!("dial to {peer_id} timed out");
-                        tokio::select! {
-                            _ = tokio::time::sleep(backoff) => {}
-                            _ = wake.notified() => {}
-                            _ = peer_rx.changed() => { backoff = Duration::from_millis(500); }
-                            _ = connected_rx.changed() => {}
-                        }
-                        backoff = (backoff * 2).min(Duration::from_secs(10));
-                    }
-                    None => {
-                        backoff = Duration::from_millis(500);
-                    }
-                }
-            }
-        })
+        PeerEntry {
+            invite_token,
+            connected_tx,
+            dial_wake,
+            dial_hint,
+            dial_task,
+            stats,
+            active: None,
+        }
     };
 
-    let mut active: Option<(u64, ActiveSession)> = None;
-    let mut next_session_id: u64 = 1;
-    let _ = event_tx.send(NetEvent::ConnStateChanged(ConnState::Offline));
+    // Seed initial peers.
+    for spec in initial_peers {
+        if spec.peer_id == local_id {
+            continue;
+        }
+        {
+            let mut guard = policy.write().expect("policy lock poisoned");
+            if guard.blocked.contains(&spec.peer_id) {
+                continue;
+            }
+            guard.allowed.insert(spec.peer_id);
+        }
+        if peers.contains_key(&spec.peer_id) {
+            continue;
+        }
+        let entry = spawn_peer_entry(
+            spec.peer_id,
+            spec.invite_token,
+            None,
+            &endpoint,
+            &conn_in_tx,
+            &fast_paths,
+        );
+        peers.insert(spec.peer_id, entry);
+        let _ = event_tx.send(NetEvent::ConnStateChanged {
+            peer_id: spec.peer_id,
+            state: ConnState::Offline,
+        });
+    }
 
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(SessionCommand::Control(msg)) => {
-                        if let Some((_, sess)) = active.as_ref() {
+                    Some(SessionCommand::Control { peer_id, msg }) => {
+                        if let Some(entry) = peers.get(&peer_id)
+                            && let Some(sess) = entry.active.as_ref()
+                        {
                             let _ = sess.ctrl_tx.send(msg);
                         }
                     }
-                    Some(SessionCommand::SetPeer(new_peer)) => {
-                        let _ = peer_watch_tx.send(new_peer);
-                        if let Some((_, sess)) = active.take() {
-                            sess.task.abort();
-                            sess.conn.close(VarInt::from_u32(3), b"peer-changed");
-                            *shared_video_tx.lock().await = None;
-                            let _ = connected_watch_tx.send(false);
-                            let _ = event_tx.send(NetEvent::ConnStateChanged(ConnState::Offline));
+                    Some(SessionCommand::AddPeer { peer_id, invite_token }) => {
+                        if peer_id == local_id {
+                            continue;
                         }
-                        dial_wake.notify_one();
+                        {
+                            let mut guard = policy.write().expect("policy lock poisoned");
+                            guard.blocked.remove(&peer_id);
+                            guard.allowed.insert(peer_id);
+                        }
+                        if let Some(entry) = peers.get_mut(&peer_id) {
+                            if invite_token.is_some() {
+                                entry.invite_token = invite_token;
+                            }
+                            entry.dial_wake.notify_one();
+                        } else {
+                            let hint = pending_hints.remove(&peer_id);
+                            let entry = spawn_peer_entry(
+                                peer_id,
+                                invite_token,
+                                hint,
+                                &endpoint,
+                                &conn_in_tx,
+                                &fast_paths,
+                            );
+                            peers.insert(peer_id, entry);
+                            let _ = event_tx.send(NetEvent::ConnStateChanged {
+                                peer_id,
+                                state: ConnState::Offline,
+                            });
+                        }
+                    }
+                    Some(SessionCommand::RemovePeer(peer_id)) => {
+                        {
+                            let mut guard = policy.write().expect("policy lock poisoned");
+                            guard.allowed.remove(&peer_id);
+                        }
+                        if let Some(mut entry) = peers.remove(&peer_id) {
+                            entry.dial_task.abort();
+                            if let Some(sess) = entry.active.take() {
+                                sess.task.abort();
+                                sess.conn.close(VarInt::from_u32(3), b"peer-removed");
+                            }
+                            fast_paths.write().expect("fast_paths lock poisoned").remove(&peer_id);
+                            let _ = event_tx.send(NetEvent::ConnStateChanged {
+                                peer_id,
+                                state: ConnState::Offline,
+                            });
+                        }
+                    }
+                    Some(SessionCommand::BlockPeer(peer_id)) => {
+                        if peer_id == local_id {
+                            continue;
+                        }
+                        {
+                            let mut guard = policy.write().expect("policy lock poisoned");
+                            guard.allowed.remove(&peer_id);
+                            guard.blocked.insert(peer_id);
+                        }
+                        if let Some(mut entry) = peers.remove(&peer_id) {
+                            entry.dial_task.abort();
+                            if let Some(sess) = entry.active.take() {
+                                sess.task.abort();
+                                sess.conn.close(VarInt::from_u32(1), b"blocked");
+                            }
+                            fast_paths.write().expect("fast_paths lock poisoned").remove(&peer_id);
+                            let _ = event_tx.send(NetEvent::ConnStateChanged {
+                                peer_id,
+                                state: ConnState::Offline,
+                            });
+                        }
+                    }
+                    Some(SessionCommand::UnblockPeer(peer_id)) => {
+                        policy
+                            .write()
+                            .expect("policy lock poisoned")
+                            .blocked
+                            .remove(&peer_id);
+                    }
+                    Some(SessionCommand::SetDisplayName(name)) => {
+                        policy.write().expect("policy lock poisoned").display_name = name;
                     }
                     Some(SessionCommand::DialHint(addr)) => {
-                        *dial_hint.lock().await = Some(addr);
-                        dial_wake.notify_one();
+                        let peer_id = addr.id;
+                        if let Some(entry) = peers.get(&peer_id) {
+                            *entry.dial_hint.lock().await = Some(addr);
+                            entry.dial_wake.notify_one();
+                        } else {
+                            pending_hints.insert(peer_id, addr);
+                        }
                     }
                     Some(SessionCommand::Shutdown) | None => {
-                        if let Some((_, sess)) = active.take() {
-                            sess.task.abort();
-                            sess.conn.close(VarInt::from_u32(0), b"shutdown");
+                        for (_, mut entry) in peers.drain() {
+                            entry.dial_task.abort();
+                            if let Some(sess) = entry.active.take() {
+                                sess.task.abort();
+                                sess.conn.close(VarInt::from_u32(0), b"shutdown");
+                            }
                         }
                         break;
                     }
                 }
             }
 
-            Some((conn, is_initiator)) = conn_in_rx.recv() => {
-                let expected = *peer_watch_rx.borrow();
-                let remote_id = conn.remote_id();
-                if expected != Some(remote_id) {
+            Some(discovered_id) = mdns_rx.recv() => {
+                if let Some(entry) = peers.get(&discovered_id) {
+                    debug!("mDNS discovered configured peer {discovered_id}");
+                    entry.dial_wake.notify_one();
+                }
+            }
+
+            Some(ready_peer) = ready_rx.recv() => {
+                if let Some(entry) = peers.get_mut(&ready_peer) {
+                    entry.invite_token = None;
+                }
+            }
+
+            Some(incoming) = conn_in_rx.recv() => {
+                let (peer_id, conn, is_initiator, pre) = match incoming {
+                    IncomingConn::Outbound { peer_id, conn } => (peer_id, conn, true, None),
+                    IncomingConn::InboundAllowed { peer_id, conn, pre } => (peer_id, conn, false, pre),
+                    IncomingConn::InboundInviteRedeemed {
+                        peer_id,
+                        conn,
+                        pre,
+                        label,
+                    } => {
+                        let advertised = pre.remote_hello.display_name.clone();
+                        peers.entry(peer_id).or_insert_with(|| {
+                            let hint = pending_hints.remove(&peer_id);
+                            spawn_peer_entry(
+                                peer_id,
+                                None,
+                                hint,
+                                &endpoint,
+                                &conn_in_tx,
+                                &fast_paths,
+                            )
+                        });
+                        let _ = event_tx.send(NetEvent::InviteRedeemed {
+                            peer_id,
+                            label,
+                            display_name: advertised,
+                        });
+                        (peer_id, conn, false, Some(pre))
+                    }
+                };
+
+                let is_allowed = policy
+                    .read()
+                    .expect("policy lock poisoned")
+                    .allowed
+                    .contains(&peer_id);
+                if !is_allowed {
                     conn.close(VarInt::from_u32(1), b"unauthorized");
                     continue;
                 }
 
-                // Deterministic tie-breaking on simultaneous dial collisions:
-                // - If an active session already exists in the *opposite* direction, the peer with
-                //   the lexicographically smaller EndpointId is the canonical initiator.
-                // - If the new connection is in the *same* direction (reconnect after drop), replace.
-                if let Some((_, existing)) = active.as_ref()
+                let Some(entry) = peers.get_mut(&peer_id) else {
+                    conn.close(VarInt::from_u32(1), b"unauthorized");
+                    continue;
+                };
+
+                // Per-peer deterministic tie-breaking on simultaneous dial collisions.
+                if let Some(existing) = entry.active.as_ref()
                     && existing.is_initiator != is_initiator
                 {
-                    let prefer_initiator = local_id.as_bytes() < remote_id.as_bytes();
+                    let prefer_initiator = local_id.as_bytes() < peer_id.as_bytes();
                     if is_initiator != prefer_initiator {
-                        debug!("closing duplicate simultaneous connection (tie-break)");
+                        debug!("closing duplicate simultaneous connection with {peer_id} (tie-break)");
                         conn.close(VarInt::from_u32(2), b"duplicate");
                         continue;
                     }
                 }
 
-                if let Some((_, old)) = active.take() {
+                if let Some(old) = entry.active.take() {
                     old.task.abort();
                     old.conn.close(VarInt::from_u32(2), b"superseded");
                 }
@@ -676,58 +1129,95 @@ async fn run_node_supervisor(
 
                 let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
                 let (vid_tx, vid_rx) = mpsc::channel(VIDEO_TX_QUEUE_CAP);
-                *shared_video_tx.lock().await = Some(vid_tx);
-                let _ = connected_watch_tx.send(true);
+                {
+                    let mut guard = fast_paths.write().expect("fast_paths lock poisoned");
+                    if let Some(fp) = guard.get_mut(&peer_id) {
+                        fp.video_tx = Some(vid_tx);
+                    }
+                }
+                let _ = entry.connected_tx.send(true);
+
+                let local_display_name = policy
+                    .read()
+                    .expect("policy lock poisoned")
+                    .display_name
+                    .clone();
+                let outbound_invite_token = if is_initiator {
+                    entry.invite_token.clone()
+                } else {
+                    None
+                };
 
                 let conn_clone = conn.clone();
                 let caps_clone = local_caps.clone();
                 let vcfg_clone = video_config.clone();
                 let ev_clone = event_tx.clone();
-                let stats_clone = Arc::clone(&stats);
+                let stats_clone = Arc::clone(&entry.stats);
                 let done_tx = session_done_tx.clone();
+                let ready_tx = ready_tx.clone();
 
                 let task = tokio::spawn(async move {
                     if let Err(e) = run_session(
+                        peer_id,
                         conn_clone,
                         is_initiator,
-                        caps_clone,
+                        pre,
+                        PeerHello {
+                            caps: caps_clone,
+                            display_name: local_display_name,
+                            invite_token: outbound_invite_token,
+                        },
                         vcfg_clone,
                         ctrl_rx,
                         vid_rx,
-                        ev_clone.clone(),
+                        ev_clone,
                         stats_clone,
+                        ready_tx,
                     )
                     .await
                     {
-                        debug!("session {session_id} ended: {e:#}");
+                        debug!("session {session_id} with {peer_id} ended: {e:#}");
                     }
-                    let _ = done_tx.send(session_id);
+                    let _ = done_tx.send(SessionEnded {
+                        peer_id,
+                        session_id,
+                    });
                 });
 
-                active = Some((
+                entry.active = Some(ActiveSession {
                     session_id,
-                    ActiveSession {
-                        conn,
-                        is_initiator,
-                        started_at: Instant::now(),
-                        ctrl_tx,
-                        task,
-                    },
-                ));
+                    conn,
+                    is_initiator,
+                    started_at: Instant::now(),
+                    ctrl_tx,
+                    task,
+                });
             }
 
-            Some(ended_id) = session_done_rx.recv() => {
-                if let Some((id, sess)) = active.as_ref()
-                    && *id == ended_id
+            Some(ended) = session_done_rx.recv() => {
+                if let Some(entry) = peers.get_mut(&ended.peer_id)
+                    && entry.active.as_ref().is_some_and(|s| s.session_id == ended.session_id)
                 {
-                    let lived = sess.started_at.elapsed();
-                    active = None;
-                    *shared_video_tx.lock().await = None;
-                    stats.set_max_datagram_size(None);
-                    let _ = connected_watch_tx.send(false);
-                    let _ = event_tx.send(NetEvent::ConnStateChanged(ConnState::Offline));
+                    let lived = entry
+                        .active
+                        .as_ref()
+                        .map(|s| s.started_at.elapsed())
+                        .unwrap_or_default();
+                    entry.active = None;
+                    {
+                        let mut guard = fast_paths.write().expect("fast_paths lock poisoned");
+                        if let Some(fp) = guard.get_mut(&ended.peer_id) {
+                            fp.video_tx = None;
+                        }
+                    }
+                    entry.stats.set_max_datagram_size(None);
+                    let _ = entry.connected_tx.send(false);
+                    let _ = event_tx.send(NetEvent::ConnStateChanged {
+                        peer_id: ended.peer_id,
+                        state: ConnState::Offline,
+                    });
                     if lived >= Duration::from_secs(2) {
-                        dial_wake.notify_one();
+                        entry.dial_wake.notify_one();
                     }
                 }
             }
@@ -735,58 +1225,233 @@ async fn run_node_supervisor(
     }
 
     accept_task.abort();
-    dial_task.abort();
     if let Some(t) = mdns_task {
         t.abort();
     }
-    *shared_video_tx.lock().await = None;
+    fast_paths.write().expect("fast_paths lock poisoned").clear();
+}
+
+fn spawn_peer_dialer(
+    endpoint: Endpoint,
+    peer_id: EndpointId,
+    mut connected_rx: watch::Receiver<bool>,
+    wake: Arc<Notify>,
+    hint: Arc<Mutex<Option<EndpointAddr>>>,
+    conn_tx: mpsc::UnboundedSender<IncomingConn>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_millis(500);
+        let mut last_attempt = Instant::now() - Duration::from_secs(60);
+
+        loop {
+            // Wait while connected.
+            while *connected_rx.borrow() {
+                let connected_at = Instant::now();
+                if connected_rx.changed().await.is_err() {
+                    return;
+                }
+                if connected_at.elapsed() >= Duration::from_secs(2) {
+                    backoff = Duration::from_millis(500);
+                }
+            }
+
+            // Enforce backoff if the previous dial/session ended in < 2s (e.g. pending approval).
+            if last_attempt.elapsed() < Duration::from_secs(2) {
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = connected_rx.changed(), if *connected_rx.borrow() => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+                if *connected_rx.borrow() {
+                    continue;
+                }
+            }
+            last_attempt = Instant::now();
+
+            let target: EndpointAddr = {
+                let guard = hint.lock().await;
+                match guard.as_ref() {
+                    Some(addr) if addr.id == peer_id => addr.clone(),
+                    _ => EndpointAddr::from(peer_id),
+                }
+            };
+
+            debug!("dialing peer {peer_id}");
+            let dial_fut = endpoint.connect(target, ALPN);
+            let dial_res = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(10), dial_fut) => Some(res),
+                _ = connected_rx.changed(), if *connected_rx.borrow() => None,
+            };
+
+            match dial_res {
+                Some(Ok(Ok(conn))) => {
+                    info!("connected outbound to peer {}", conn.remote_id());
+                    let _ = conn_tx.send(IncomingConn::Outbound { peer_id, conn });
+                    tokio::select! {
+                        _ = connected_rx.changed() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
+                }
+                Some(Ok(Err(e))) => {
+                    debug!("dial to {peer_id} failed: {e}");
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = wake.notified() => {}
+                        _ = connected_rx.changed() => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                }
+                Some(Err(_elapsed)) => {
+                    debug!("dial to {peer_id} timed out");
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = wake.notified() => {}
+                        _ = connected_rx.changed() => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                }
+                None => {
+                    backoff = Duration::from_millis(500);
+                }
+            }
+        }
+    })
+}
+
+async fn peek_unknown_peer_hello(conn: &Connection) -> Result<(SendStream, RecvStream, PeerHello)> {
+    let (ctrl_send, mut ctrl_recv) = conn
+        .accept_bi()
+        .await
+        .context("failed to accept control bi-stream from unknown peer")?;
+    let mut tag = [0u8; 1];
+    ctrl_recv
+        .read_exact(&mut tag)
+        .await
+        .context("failed reading stream tag from unknown peer")?;
+    if tag[0] != STREAM_CONTROL {
+        bail!(
+            "expected STREAM_CONTROL (0x{:02x}) first from unknown peer, got 0x{:02x}",
+            STREAM_CONTROL,
+            tag[0]
+        );
+    }
+    let first = read_control_msg_bounded(&mut ctrl_recv, MAX_UNAUTH_HELLO_LEN).await?;
+    let remote_hello = match first {
+        Some(ControlMessage::Hello(hello)) => hello,
+        other => bail!("expected PeerHello first from unknown peer, got {other:?}"),
+    };
+    Ok((ctrl_send, ctrl_recv, remote_hello))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
+    peer_id: EndpointId,
     conn: Connection,
     is_initiator: bool,
-    local_caps: Capabilities,
+    pre: Option<PreHandshake>,
+    local_hello: PeerHello,
     video_config: VideoConfig,
     mut ctrl_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
     mut vid_out_rx: mpsc::Receiver<VideoFrame>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
     stats: Arc<TransportStatsInner>,
+    ready_tx: mpsc::UnboundedSender<EndpointId>,
 ) -> Result<()> {
     stats.set_max_datagram_size(conn.max_datagram_size());
 
-    // 1. Open or accept the two dedicated streams on the single iroh::Connection.
-    let (mut ctrl_send, mut ctrl_recv, mut vid_send, mut vid_recv) =
-        open_or_accept_streams(&conn, is_initiator).await?;
+    // 1. Auth-before-video handshake on STREAM_CONTROL, then open/accept STREAM_VIDEO.
+    let (mut ctrl_send, mut ctrl_recv, mut vid_send, mut vid_recv, remote_hello) = if is_initiator {
+        let (mut cs, mut cr) = conn
+            .open_bi()
+            .await
+            .context("failed to open control bi-stream")?;
+        cs.write_all(&[STREAM_CONTROL]).await?;
+        write_control_msg(&mut cs, &ControlMessage::Hello(local_hello.clone())).await?;
 
-    // 2. Exchange Capabilities concurrently to avoid any half-duplex stall.
-    let mut advertised_caps = local_caps.clone();
-    advertised_caps.supports_share_tuning = true;
-    let local_msg = ControlMessage::Capabilities(advertised_caps);
-    let (_, first_remote) = tokio::try_join!(
-        write_control_msg(&mut ctrl_send, &local_msg),
-        read_control_msg(&mut ctrl_recv),
-    )?;
+        let remote_hello = match read_control_msg(&mut cr).await? {
+            Some(ControlMessage::Hello(hello)) => hello,
+            other => bail!("expected PeerHello response, got {other:?}"),
+        };
 
-    let remote_caps = match first_remote {
-        Some(ControlMessage::Capabilities(caps)) => caps,
-        other => bail!("expected Capabilities handshake first, got {other:?}"),
+        let (mut vs, vr) = conn
+            .open_bi()
+            .await
+            .context("failed to open video bi-stream")?;
+        vs.write_all(&[STREAM_VIDEO]).await?;
+        vs.flush().await?;
+
+        (cs, cr, vs, vr, remote_hello)
+    } else {
+        let (mut cs, cr, remote_hello) = match pre {
+            Some(PreHandshake {
+                ctrl_send,
+                ctrl_recv,
+                remote_hello,
+            }) => (ctrl_send, ctrl_recv, remote_hello),
+            None => {
+                let (cs, mut cr) = conn
+                    .accept_bi()
+                    .await
+                    .context("failed to accept control bi-stream")?;
+                let mut tag = [0u8; 1];
+                cr.read_exact(&mut tag)
+                    .await
+                    .context("failed reading control stream tag")?;
+                if tag[0] != STREAM_CONTROL {
+                    bail!(
+                        "expected STREAM_CONTROL (0x{:02x}) first, got 0x{:02x}",
+                        STREAM_CONTROL,
+                        tag[0]
+                    );
+                }
+                let remote_hello = match read_control_msg(&mut cr).await? {
+                    Some(ControlMessage::Hello(hello)) => hello,
+                    other => bail!("expected PeerHello first, got {other:?}"),
+                };
+                (cs, cr, remote_hello)
+            }
+        };
+
+        write_control_msg(&mut cs, &ControlMessage::Hello(local_hello.clone())).await?;
+
+        let (vs, mut vr) = conn
+            .accept_bi()
+            .await
+            .context("failed to accept video bi-stream")?;
+        let mut tag = [0u8; 1];
+        vr.read_exact(&mut tag)
+            .await
+            .context("failed reading video stream tag")?;
+        if tag[0] != STREAM_VIDEO {
+            bail!(
+                "expected STREAM_VIDEO (0x{:02x}), got 0x{:02x}",
+                STREAM_VIDEO,
+                tag[0]
+            );
+        }
+
+        (cs, cr, vs, vr, remote_hello)
     };
 
-    let negotiated = negotiate(&local_caps, &remote_caps, &video_config);
+    let negotiated = negotiate(&local_hello.caps, &remote_hello.caps, &video_config);
+    let _ = ready_tx.send(peer_id);
 
-    // Emit initial connection state (DirectP2p vs Relay), peer feature flags, and SessionReady.
+    // Emit initial connection state (DirectP2p vs Relay) and SessionReady.
     let initial_state = classify_conn_state(&conn);
-    let _ = event_tx.send(NetEvent::ConnStateChanged(initial_state));
-    let _ = event_tx.send(NetEvent::PeerCapabilities {
-        supports_share_tuning: remote_caps.supports_share_tuning,
+    let _ = event_tx.send(NetEvent::ConnStateChanged {
+        peer_id,
+        state: initial_state,
     });
-    let _ = event_tx.send(NetEvent::SessionReady(negotiated));
+    let _ = event_tx.send(NetEvent::SessionReady {
+        peer_id,
+        codecs: negotiated,
+        display_name: remote_hello.display_name,
+    });
 
-    // 3–8. Run all session I/O tasks in a JoinSet so every task is aborted cleanly on exit.
+    // 2–7. Run all session I/O tasks in a JoinSet so every task is aborted cleanly on exit.
     let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
 
-    // 3. Live path monitor task (Relay <-> Connected P2P transitions).
+    // 2. Live path monitor task (Relay <-> Connected P2P transitions).
     {
         let conn = conn.clone();
         let event_tx = event_tx.clone();
@@ -797,16 +1462,18 @@ async fn run_session(
                 let next_state = classify_conn_state(&conn);
                 if next_state != last_state {
                     last_state = next_state;
-                    let _ = event_tx.send(NetEvent::ConnStateChanged(next_state));
+                    let _ = event_tx.send(NetEvent::ConnStateChanged {
+                        peer_id,
+                        state: next_state,
+                    });
                 }
             }
-            // Path stream ending does not mean control failed; wait forever until session aborts.
             std::future::pending::<()>().await;
             Ok(())
         });
     }
 
-    // 4. Control writer task (high-priority chat, acks, share signals).
+    // 3. Control writer task (high-priority chat, acks, share signaling).
     tasks.spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
             write_control_msg(&mut ctrl_send, &msg).await?;
@@ -815,18 +1482,36 @@ async fn run_session(
         Ok(())
     });
 
-    // 5. Control reader task.
+    // 4. Control reader task.
     {
         let event_tx = event_tx.clone();
         tasks.spawn(async move {
             while let Some(msg) = read_control_msg(&mut ctrl_recv).await? {
                 match msg {
-                    ControlMessage::Capabilities(_) => {}
+                    ControlMessage::Hello(_) => {}
                     ControlMessage::ChatMsg { id, ts, body } => {
-                        let _ = event_tx.send(NetEvent::IncomingChat { id, ts, body });
+                        let _ = event_tx.send(NetEvent::IncomingChat {
+                            peer_id,
+                            id,
+                            ts,
+                            body,
+                        });
                     }
                     ControlMessage::Ack { id, ts } => {
-                        let _ = event_tx.send(NetEvent::AckReceived { id, ts });
+                        let _ = event_tx.send(NetEvent::AckReceived { peer_id, id, ts });
+                    }
+                    ControlMessage::OfferShare { codec, fps } => {
+                        let _ = event_tx.send(NetEvent::PeerOfferedShare {
+                            peer_id,
+                            codec,
+                            fps,
+                        });
+                    }
+                    ControlMessage::AcceptShare => {
+                        let _ = event_tx.send(NetEvent::PeerAcceptedShare { peer_id });
+                    }
+                    ControlMessage::DeclineShare => {
+                        let _ = event_tx.send(NetEvent::PeerDeclinedShare { peer_id });
                     }
                     ControlMessage::StartShare {
                         codec,
@@ -835,6 +1520,7 @@ async fn run_session(
                         height,
                     } => {
                         let _ = event_tx.send(NetEvent::PeerStartedShare {
+                            peer_id,
                             codec,
                             fps,
                             width,
@@ -842,13 +1528,17 @@ async fn run_session(
                         });
                     }
                     ControlMessage::StopShare => {
-                        let _ = event_tx.send(NetEvent::PeerStoppedShare);
+                        let _ = event_tx.send(NetEvent::PeerStoppedShare { peer_id });
                     }
                     ControlMessage::RequestKeyframe => {
-                        let _ = event_tx.send(NetEvent::KeyframeRequested);
+                        let _ = event_tx.send(NetEvent::KeyframeRequested { peer_id });
                     }
                     ControlMessage::ShareTuning { quality, fps } => {
-                        let _ = event_tx.send(NetEvent::PeerRequestedTuning { quality, fps });
+                        let _ = event_tx.send(NetEvent::PeerRequestedTuning {
+                            peer_id,
+                            quality,
+                            fps,
+                        });
                     }
                 }
             }
@@ -856,8 +1546,7 @@ async fn run_session(
         });
     }
 
-    // 6. Video writer task: send frames in strict encode order on dedicated STREAM_VIDEO
-    // (separate from STREAM_CONTROL so chat never experiences head-of-line blocking).
+    // 5. Video writer task on dedicated STREAM_VIDEO.
     {
         let stats = Arc::clone(&stats);
         tasks.spawn(async move {
@@ -865,14 +1554,16 @@ async fn run_session(
                 let encoded_len = frame.encoded_len();
                 write_video_frame(&mut vid_send, &frame).await?;
                 stats.frames_tx_stream.fetch_add(1, Ordering::Relaxed);
-                stats.bytes_tx.fetch_add(encoded_len as u64, Ordering::Relaxed);
+                stats
+                    .bytes_tx
+                    .fetch_add(encoded_len as u64, Ordering::Relaxed);
             }
             let _ = vid_send.finish();
             Ok(())
         });
     }
 
-    // 7. Video stream reader task.
+    // 6. Video stream reader task.
     {
         let event_tx = event_tx.clone();
         let stats = Arc::clone(&stats);
@@ -881,13 +1572,13 @@ async fn run_session(
                 let len = frame.encoded_len() as u64;
                 stats.frames_rx_stream.fetch_add(1, Ordering::Relaxed);
                 stats.bytes_rx.fetch_add(len, Ordering::Relaxed);
-                let _ = event_tx.send(NetEvent::IncomingVideoFrame(frame));
+                let _ = event_tx.send(NetEvent::IncomingVideoFrame { peer_id, frame });
             }
             Ok(())
         });
     }
 
-    // 8. Video datagram reader task.
+    // 7. Video datagram reader task.
     {
         let conn = conn.clone();
         let event_tx = event_tx.clone();
@@ -900,17 +1591,16 @@ async fn run_session(
                     Ok(frame) => {
                         stats.frames_rx_datagram.fetch_add(1, Ordering::Relaxed);
                         stats.bytes_rx.fetch_add(len, Ordering::Relaxed);
-                        let _ = event_tx.send(NetEvent::IncomingVideoFrame(frame));
+                        let _ = event_tx.send(NetEvent::IncomingVideoFrame { peer_id, frame });
                     }
                     Err(e) => {
-                        debug!("ignoring invalid video datagram: {e}");
+                        debug!("ignoring invalid video datagram from {peer_id}: {e}");
                     }
                 }
             }
         });
     }
 
-    // Wait until any critical task exits or the connection closes; dropping `tasks` aborts the rest.
     let res = tokio::select! {
         maybe_res = tasks.join_next() => {
             match maybe_res {
@@ -924,50 +1614,6 @@ async fn run_session(
 
     tasks.abort_all();
     res
-}
-
-async fn open_or_accept_streams(
-    conn: &Connection,
-    is_initiator: bool,
-) -> Result<(SendStream, RecvStream, SendStream, RecvStream)> {
-    if is_initiator {
-        let (mut ctrl_send, ctrl_recv) = conn
-            .open_bi()
-            .await
-            .context("failed to open control bi-stream")?;
-        ctrl_send.write_all(&[STREAM_CONTROL]).await?;
-
-        let (mut vid_send, vid_recv) = conn
-            .open_bi()
-            .await
-            .context("failed to open video bi-stream")?;
-        vid_send.write_all(&[STREAM_VIDEO]).await?;
-
-        Ok((ctrl_send, ctrl_recv, vid_send, vid_recv))
-    } else {
-        let mut ctrl: Option<(SendStream, RecvStream)> = None;
-        let mut vid: Option<(SendStream, RecvStream)> = None;
-
-        while ctrl.is_none() || vid.is_none() {
-            let (send, mut recv) = conn
-                .accept_bi()
-                .await
-                .context("failed to accept peer bi-stream")?;
-            let mut tag = [0u8; 1];
-            recv.read_exact(&mut tag)
-                .await
-                .context("failed reading stream type tag")?;
-            match tag[0] {
-                STREAM_CONTROL => ctrl = Some((send, recv)),
-                STREAM_VIDEO => vid = Some((send, recv)),
-                other => bail!("unexpected stream tag 0x{other:02x}"),
-            }
-        }
-
-        let (cs, cr) = ctrl.expect("checked Some");
-        let (vs, vr) = vid.expect("checked Some");
-        Ok((cs, cr, vs, vr))
-    }
 }
 
 fn classify_conn_state(conn: &Connection) -> ConnState {

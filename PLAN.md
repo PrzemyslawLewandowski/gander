@@ -2,11 +2,11 @@
 
 ## Goal Description
 
-Build `gander`, an ultra-lightweight 1-on-1 P2P terminal messenger and native fullscreen screen-sharing tool in Rust targeting **Linux (Intel + Wayland)**, **macOS (Apple Silicon)**, and **Windows 11**.
+Build `gander`, an ultra-lightweight P2P terminal messenger and native fullscreen screen-sharing tool in Rust targeting **Linux (Intel + Wayland)**, **macOS (Apple Silicon)**, and **Windows 11**.
 
 The workspace is split into three crates to keep idle memory and startup overhead minimal:
-- **`crates/core` (`gander-core`)**: Wire protocol, `iroh` 1.x P2P networking (N0 relay + LAN mDNS discovery), append-only `JSONL` chat log with offline outbox queue, config/key persistence, and directional hardware+software codec negotiation.
-- **`crates/tui` (`gander-tui`, binary `gander`)**: Minimalist `ratatui` + `crossterm` + `tokio` terminal UI managing the `iroh` connection, chat viewport, desktop notifications, clipboard copy, CLI setup flags (`--id`, `--add-peer`), interactive `/` command matcher, and on-demand lifecycle of `gander-video-worker` over a Unix Domain Socket (Linux/macOS) or Named Pipe (Windows). Does **not** link GStreamer.
+- **`crates/core` (`gander-core`)**: `gander/2` wire protocol (`PeerHello` auth-before-video handshake + call-style screen-share signaling), concurrent multi-peer `iroh` 1.x P2P networking (N0 relay + LAN mDNS discovery + QUIC-level blocklist), per-contact append-only `JSONL` chat logs (`chats/<endpoint_id>.jsonl`) with independent offline outbox queues, multi-contact `config.toml` / key persistence, and directional hardware+software codec negotiation.
+- **`crates/tui` (`gander-tui`, binary `gander`)**: Minimalist `ratatui` + `crossterm` + `tokio` terminal UI managing the `iroh` connection, chat viewport, desktop notifications, clipboard copy, CLI setup flags (`--id`, `--add <id> [alias]`, `--contacts`), interactive `/` command matcher, and on-demand lifecycle of `gander-video-worker` over a Unix Domain Socket (Linux/macOS) or Named Pipe (Windows). Does **not** link GStreamer.
 - **`crates/video-worker` (`gander-video-worker`, binary `gander-video-worker`)**: Ephemeral GStreamer 1.28+ helper process spawned only for `--probe` (startup), `--bench` (codec benchmarking), or active TX/RX screen-sharing sessions, handling hardware-first encoding/decoding (with CPU-friendly software H.264 fallback) and native fullscreen rendering.
 
 ---
@@ -18,19 +18,19 @@ flowchart LR
     subgraph Local["Local Machine"]
         TUI["gander (crates/tui)<br/>ratatui + tokio"]
         CORE["gander-core (crates/core)<br/>iroh 1.x + JSONL + Outbox + Codecs"]
-        DISK[("Config & Data<br/>secret.key, config.toml, history.jsonl")]
+        DISK[("Config & Data<br/>secret.key, config.toml, chats/<id>.jsonl")]
         VW["gander-video-worker (crates/video-worker)<br/>At most 1 active (TX or RX)"]
         TUI --> CORE
         CORE --> DISK
         TUI <-->|"UDS (Unix) / Named Pipe (Windows)<br/>(Frames / ForceKeyframe / Stop)"| VW
     end
 
-    subgraph Network["iroh 1.x QUIC (ALPN: gander/1)"]
-        CONN["Single iroh::Connection<br/>(N0 Relay + Local mDNS)"]
+    subgraph Network["iroh 1.x QUIC (ALPN: gander/2)"]
+        CONN["Single iroh::Endpoint<br/>(Concurrent Peer Sessions + N0 Relay + LAN mDNS)"]
     end
 
-    CORE <-->|"Bi-stream #1: Handshake, Chat, Ack, Control<br/>Bi-stream #2 + Datagrams: Video frames"| CONN
-    CONN <-->|"Authenticated 1-on-1 Peer"| REMOTE["Remote gander peer"]
+    CORE <-->|"Bi-stream #1: PeerHello, Chat, Ack, Share Offer/Accept/Decline/Control<br/>Bi-stream #2 (post-auth) + Datagrams: Video frames"| CONN
+    CONN <-->|"Authenticated P2P Contacts"| REMOTE["Remote gander peers"]
 ```
 
 ---
@@ -48,14 +48,15 @@ flowchart LR
 2. **Linux Wayland RX**: Pure `waylandsink fullscreen=true` (zero extra GUI deps; compositor handles window close/fullscreen toggle, plus TUI `/stop` or `Ctrl+S` stops viewing/sharing).
 3. **macOS RX**: Hosts `osxvideosink` inside a minimal Cocoa `NSWindow` (`gst::macos_main` + `objc2-app-kit` + `GstVideoOverlay`) to enter fullscreen immediately and capture `F` (toggle fullscreen) and `Esc` (close viewer & send `StopShare`).
 4. **Windows 11 TX & RX**: Captures via `d3d12screencapturesrc` / `d3d11screencapturesrc` with HW-first encoders (`d3d12*`, `nv*`, `qsv*`, `amf*`, `mf*`) and SW H.264 fallback; RX hosts `d3d12videosink` / `d3d11videosink` inside a native Win32 borderless fullscreen window (`windows-sys` + `GstVideoOverlay`) with `F` (toggle fullscreen) and `Esc` (close viewer & send `StopShare`). Communicates with `gander` over a local Windows Named Pipe (`\\.\pipe\gander-<pid>-<seq>`).
-4. **Two Streams + Datagrams on Single `iroh::Connection`**:
-   - Stream #1 (reliable `bi` stream): `Capabilities`, `ChatMsg`, `Ack`, `StartShare`, `StopShare`, `RequestKeyframe`, `ShareTuning` (capability-gated).
-   - Stream #2 (dedicated video stream) + QUIC Datagram fast-path for small frames (`<= max_datagram_size()`): avoids QUIC-level head-of-line blocking on chat while collecting live transport metrics.
+4. **Two Streams + Datagrams per Peer (`ALPN = b"gander/2"`)**:
+   - Stream #1 (reliable `bi` stream, opened first): `PeerHello` (`caps`, optional `display_name`, optional `invite_token`), `ChatMsg`, `Ack`, `OfferShare`, `AcceptShare`, `DeclineShare`, `StartShare`, `StopShare`, `RequestKeyframe`, `ShareTuning`.
+   - Stream #2 (dedicated video stream, opened/accepted only **after** peer authorization) + QUIC Datagram fast-path for small frames: avoids QUIC-level head-of-line blocking on chat while isolating per-peer `TransportStats`.
+   - Blocked peers are dropped immediately at the QUIC accept layer (`BlockedAttempt`); unknown non-blocked peers undergo a rate-limited bounded `PeerHello` peek without leaking local `PeerHello` or opening `STREAM_VIDEO`.
 5. **One-Way Screen Sharing with Automatic Takeover**:
    - At most **one** active screen share at a time (at most one `gander-video-worker` process per machine).
    - If Peer A is sharing and Peer B is watching, triggering share on Peer B closes B's RX viewer, starts B's TX worker, and sends `StartShare`; Peer A automatically stops its TX worker and spawns its RX viewer.
 6. **CLI & TUI Slash Commands (with live matching)**:
-   - Shell CLI: `gander --id` prints local `EndpointId` and exits; `gander --add-peer <endpoint_id>` validates & saves `peer_endpoint_id` to `~/.config/gander/config.toml` and exits cleanly.
+   - Shell CLI: `gander --id` prints local `EndpointId` and exits; `gander --add <endpoint_id> [alias]` validates & saves a contact to `~/.config/gander/config.toml`; `gander --contacts` lists saved contacts.
    - Inside the TUI, typing `/` opens a compact inline command matcher directly above the input box (live prefix/substring filtering, `Up`/`Down` to select, `Tab` to complete, `Enter` to run, `Esc` to dismiss):
      - `/share` — start / stop screen sharing (takeover if currently viewing)
      - `/view` — reopen peer's shared screen viewer window
@@ -92,16 +93,16 @@ flowchart LR
 
 ### `crates/core` (`gander-core`)
 - `src/bitrate.rs` — `TransportPath`, `QualityPreset`, `BitrateInput`, `BitratePlan`, `compute_bitrate`, `gop_size_for_fps`.
-- `src/paths.rs` — `~/.config/gander/...` & `~/.local/share/gander/...` (Unix) or `%APPDATA%\gander` & `%LOCALAPPDATA%\gander` (Windows), plus runtime UDS / Named Pipe path.
-- `src/config.rs` — `AppConfig`, `VideoConfig` (`fps = 30`, `allow_sw_fallback`, `sw_fps`, `sw_max_height`, `sw_threads`, `force_codec`; legacy static bitrate keys ignored), `secret.key` load/generate.
+- `src/paths.rs` — `~/.config/gander/...` & `~/.local/share/gander/chats/<endpoint_id>.jsonl` (Unix) or `%APPDATA%\gander` & `%LOCALAPPDATA%\gander\chats\<endpoint_id>.jsonl` (Windows), plus runtime UDS / Named Pipe path.
+- `src/config.rs` — Multi-contact `AppConfig` (`display_name`, `active_contact`, `blocked_peers`, `[[contacts]]`, drops & recreates fresh default template if missing/incompatible), `VideoConfig`, `secret.key` load/generate.
 - `src/codec.rs` — `Codec`, `CodecChoice`, `Capabilities`, directional `negotiate`, `missing_hw_warning`.
-- `src/storage.rs` — append-only JSONL `ChatStore` + UUIDv7 + `Outbox` reconstruction + deduplication + `Ack`.
-- `src/protocol.rs` — `ALPN = b"gander/1"`, `ControlMessage`, binary `VideoFrame` stream & datagram framing.
+- `src/storage.rs` — per-contact append-only JSONL `ChatStore::open_for_peer` + `delete_peer_history` + UUIDv7 + `Outbox` reconstruction + deduplication + `Ack`.
+- `src/protocol.rs` — `ALPN = b"gander/2"`, `PeerHello`, `ControlMessage` (including `OfferShare`/`AcceptShare`/`DeclineShare`), bounded unauthenticated hello reader, binary `VideoFrame` stream & datagram framing.
 - `src/ipc.rs` — binary UDS / Named Pipe `IpcMessage` framing.
-- `src/net.rs` *(M2)* — `P2pNode` over `iroh` 1.x (`presets::N0` + `MdnsAddressLookup`), 1-on-1 auth, tie-breaking, dual stream + datagrams, `TransportStats`.
+- `src/net.rs` — Multi-peer `P2pNode` over a single `iroh` 1.x `Endpoint` (`presets::N0` + `MdnsAddressLookup`), per-peer concurrent dialers/sessions/tie-breaking/stats, QUIC-level blocklist drop, bounded unknown-peer `PeerHello` peek, `InviteVerifier` hook seam.
 
-### `crates/tui` (`gander-tui`, binary `gander`) *(M3)*
-- `src/main.rs` — CLI (`--id`, `--add-peer <id>`) + TUI bootstrap.
+### `crates/tui` (`gander-tui`, binary `gander`)
+- `src/main.rs` — CLI (`--id`, `--add <id> [alias]`, `--contacts`, `--headless`) + TUI bootstrap.
 - `src/app.rs` — event loop (`crossterm` + `P2pNode` + `VideoWorkerHandle`), `/` live-matching command palette, one-way takeover logic.
 - `src/ui.rs` — minimalist 3-row `ratatui` layout + inline `/` matcher popup.
 - `src/platform.rs` — clipboard (`wl-copy`/`pbcopy`) + focus-aware notifications (`notify-send`/`osascript`).

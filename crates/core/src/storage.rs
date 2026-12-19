@@ -1,5 +1,6 @@
-use crate::paths::ensure_private_dir;
+use crate::paths::{AppPaths, ensure_private_dir};
 use anyhow::{Context, Result};
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -144,6 +145,11 @@ impl ChatStore {
         })
     }
 
+    /// Open (or create) the per-contact JSONL log at `<data_dir>/chats/<peer_id>.jsonl`.
+    pub fn open_for_peer(paths: &AppPaths, peer_id: EndpointId) -> Result<Self> {
+        Self::open(paths.chat_history_path(peer_id))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -154,6 +160,14 @@ impl ChatStore {
 
     pub fn latest_message(&self) -> Option<&ChatMessage> {
         self.messages.last()
+    }
+
+    pub fn last_message_ts(&self) -> Option<u64> {
+        self.messages.last().map(|m| m.ts)
+    }
+
+    pub fn latest_preview(&self) -> Option<&str> {
+        self.messages.last().map(|m| m.body.as_str())
     }
 
     pub fn outbox_len(&self) -> usize {
@@ -250,6 +264,15 @@ impl ChatStore {
             .flush()
             .with_context(|| format!("failed to flush {}", self.path.display()))?;
         Ok(())
+    }
+}
+
+pub fn delete_peer_history(paths: &AppPaths, peer_id: EndpointId) -> Result<bool> {
+    let path = paths.chat_history_path(peer_id);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("failed to remove {}", path.display())),
     }
 }
 

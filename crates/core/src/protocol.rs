@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 /// Application-Layer Protocol Negotiation identifier for gander over iroh QUIC.
-pub const ALPN: &[u8] = b"gander/1";
+pub const ALPN: &[u8] = b"gander/2";
 
 /// Leading byte written on each opened bi-stream to identify its purpose.
 pub const STREAM_CONTROL: u8 = 0x01;
@@ -22,20 +22,35 @@ pub const VIDEO_FRAME_TAG: u8 = 0x07;
 pub const VIDEO_FRAME_HEADER_LEN: usize = 18;
 
 pub const MAX_CONTROL_LEN: usize = 1024 * 1024; // 1 MiB
+/// Stricter bound applied when peeking `PeerHello` from an unknown peer.
+pub const MAX_UNAUTH_HELLO_LEN: usize = 8 * 1024; // 8 KiB
 pub const MAX_VIDEO_FRAME_LEN: usize = 16 * 1024 * 1024; // 16 MiB
 
-const TAG_CAPABILITIES: u8 = 0x01;
+const TAG_HELLO: u8 = 0x01;
 const TAG_CHAT_MSG: u8 = 0x02;
 const TAG_ACK: u8 = 0x03;
 const TAG_START_SHARE: u8 = 0x04;
 const TAG_STOP_SHARE: u8 = 0x05;
 const TAG_REQUEST_KEYFRAME: u8 = 0x06;
 const TAG_SHARE_TUNING: u8 = 0x07;
+const TAG_OFFER_SHARE: u8 = 0x08;
+const TAG_ACCEPT_SHARE: u8 = 0x09;
+const TAG_DECLINE_SHARE: u8 = 0x0A;
+
+/// Initial handshake payload exchanged on `STREAM_CONTROL` before opening `STREAM_VIDEO`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerHello {
+    pub caps: Capabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_token: Option<String>,
+}
 
 /// Reliable control & chat messages exchanged on `STREAM_CONTROL`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMessage {
-    Capabilities(Capabilities),
+    Hello(PeerHello),
     ChatMsg {
         id: Uuid,
         ts: u64,
@@ -45,12 +60,23 @@ pub enum ControlMessage {
         id: Uuid,
         ts: u64,
     },
+    /// Call-style screen-share ring sent by the prospective sharer before starting capture.
+    OfferShare {
+        codec: CodecChoice,
+        fps: u32,
+    },
+    /// Callee accepted the pending `OfferShare` and is ready to receive video frames.
+    AcceptShare,
+    /// Callee declined the pending `OfferShare`.
+    DeclineShare,
+    /// Sharer started capture after `AcceptShare` and is transmitting video frames.
     StartShare {
         codec: CodecChoice,
         fps: u32,
         width: u32,
         height: u32,
     },
+    /// Cancels a pending `OfferShare`, stops an active share, or ends viewing.
     StopShare,
     RequestKeyframe,
     /// Bidirectional session tuning request (`/quality` and/or `/fps`).
@@ -64,13 +90,16 @@ pub enum ControlMessage {
 impl ControlMessage {
     fn tag(&self) -> u8 {
         match self {
-            Self::Capabilities(_) => TAG_CAPABILITIES,
+            Self::Hello(_) => TAG_HELLO,
             Self::ChatMsg { .. } => TAG_CHAT_MSG,
             Self::Ack { .. } => TAG_ACK,
             Self::StartShare { .. } => TAG_START_SHARE,
             Self::StopShare => TAG_STOP_SHARE,
             Self::RequestKeyframe => TAG_REQUEST_KEYFRAME,
             Self::ShareTuning { .. } => TAG_SHARE_TUNING,
+            Self::OfferShare { .. } => TAG_OFFER_SHARE,
+            Self::AcceptShare => TAG_ACCEPT_SHARE,
+            Self::DeclineShare => TAG_DECLINE_SHARE,
         }
     }
 }
@@ -86,6 +115,12 @@ struct ChatPayload {
 struct AckPayload {
     id: Uuid,
     ts: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct OfferSharePayload {
+    codec: CodecChoice,
+    fps: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,13 +145,17 @@ pub async fn write_control_msg<W: AsyncWrite + Unpin>(
     msg: &ControlMessage,
 ) -> Result<()> {
     let payload: Vec<u8> = match msg {
-        ControlMessage::Capabilities(caps) => serde_json::to_vec(caps)?,
+        ControlMessage::Hello(hello) => serde_json::to_vec(hello)?,
         ControlMessage::ChatMsg { id, ts, body } => serde_json::to_vec(&ChatPayload {
             id: *id,
             ts: *ts,
             body: body.clone(),
         })?,
         ControlMessage::Ack { id, ts } => serde_json::to_vec(&AckPayload { id: *id, ts: *ts })?,
+        ControlMessage::OfferShare { codec, fps } => serde_json::to_vec(&OfferSharePayload {
+            codec: *codec,
+            fps: *fps,
+        })?,
         ControlMessage::StartShare {
             codec,
             fps,
@@ -128,7 +167,10 @@ pub async fn write_control_msg<W: AsyncWrite + Unpin>(
             width: *width,
             height: *height,
         })?,
-        ControlMessage::StopShare | ControlMessage::RequestKeyframe => Vec::new(),
+        ControlMessage::AcceptShare
+        | ControlMessage::DeclineShare
+        | ControlMessage::StopShare
+        | ControlMessage::RequestKeyframe => Vec::new(),
         ControlMessage::ShareTuning { quality, fps } => serde_json::to_vec(&ShareTuningPayload {
             quality: *quality,
             fps: *fps,
@@ -154,9 +196,18 @@ pub async fn write_control_msg<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read the next framed `ControlMessage`. Returns `Ok(None)` on clean EOF.
+/// Read the next framed `ControlMessage` with the standard `MAX_CONTROL_LEN` bound.
+/// Returns `Ok(None)` on clean EOF.
 pub async fn read_control_msg<R: AsyncRead + Unpin>(
     reader: &mut R,
+) -> Result<Option<ControlMessage>> {
+    read_control_msg_bounded(reader, MAX_CONTROL_LEN).await
+}
+
+/// Read the next framed `ControlMessage` enforcing an explicit maximum payload size `max_len`.
+pub async fn read_control_msg_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
 ) -> Result<Option<ControlMessage>> {
     let mut header = [0u8; 5];
     match reader.read_exact(&mut header).await {
@@ -167,8 +218,8 @@ pub async fn read_control_msg<R: AsyncRead + Unpin>(
 
     let tag = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > MAX_CONTROL_LEN {
-        bail!("incoming control message too large ({len} > {MAX_CONTROL_LEN})");
+    if len > max_len {
+        bail!("incoming control message too large ({len} > {max_len})");
     }
 
     let mut payload = vec![0u8; len];
@@ -180,7 +231,7 @@ pub async fn read_control_msg<R: AsyncRead + Unpin>(
     }
 
     let msg = match tag {
-        TAG_CAPABILITIES => ControlMessage::Capabilities(serde_json::from_slice(&payload)?),
+        TAG_HELLO => ControlMessage::Hello(serde_json::from_slice(&payload)?),
         TAG_CHAT_MSG => {
             let p: ChatPayload = serde_json::from_slice(&payload)?;
             ControlMessage::ChatMsg {
@@ -193,6 +244,15 @@ pub async fn read_control_msg<R: AsyncRead + Unpin>(
             let p: AckPayload = serde_json::from_slice(&payload)?;
             ControlMessage::Ack { id: p.id, ts: p.ts }
         }
+        TAG_OFFER_SHARE => {
+            let p: OfferSharePayload = serde_json::from_slice(&payload)?;
+            ControlMessage::OfferShare {
+                codec: p.codec,
+                fps: p.fps,
+            }
+        }
+        TAG_ACCEPT_SHARE => ControlMessage::AcceptShare,
+        TAG_DECLINE_SHARE => ControlMessage::DeclineShare,
         TAG_START_SHARE => {
             let p: StartSharePayload = serde_json::from_slice(&payload)?;
             ControlMessage::StartShare {
@@ -285,7 +345,9 @@ pub async fn write_video_frame<W: AsyncWrite + Unpin>(
             MAX_VIDEO_FRAME_LEN
         );
     }
-    writer.write_all(&(encoded.len() as u32).to_be_bytes()).await?;
+    writer
+        .write_all(&(encoded.len() as u32).to_be_bytes())
+        .await?;
     writer.write_all(&encoded).await?;
     Ok(())
 }

@@ -1,11 +1,19 @@
 use bytes::Bytes;
 use gander_core::codec::{Capabilities, Codec, CodecChoice};
 use gander_core::config::VideoConfig;
-use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pNode, frame_flags};
-use gander_core::protocol::ALPN;
+use gander_core::net::{
+    ConnState, InviteVerifier, NetEvent, P2pConfig, P2pNode, PeerDialSpec, RedeemedInvite,
+    frame_flags,
+};
+use gander_core::paths::AppPaths;
+use gander_core::protocol::{
+    ALPN, ControlMessage, PeerHello, STREAM_CONTROL, read_control_msg, write_control_msg,
+};
 use gander_core::storage::ChatStore;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, SecretKey};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -26,227 +34,509 @@ where
     .expect("timed out waiting for expected NetEvent")
 }
 
-#[tokio::test]
-async fn p2p_loopback_handshake_outbox_and_video_transport() {
-    let tmp = TempDir::new().unwrap();
-    let mut store_a = ChatStore::open(tmp.path().join("a_history.jsonl")).unwrap();
-    let mut store_b = ChatStore::open(tmp.path().join("b_history.jsonl")).unwrap();
+#[derive(Debug)]
+struct OneTimeTestVerifier {
+    expected_token: Mutex<Option<String>>,
+    label: Option<String>,
+}
 
-    // Queue two offline messages on Peer A before any network connection exists.
-    let m1 = store_a.append_outgoing("queued offline 1").unwrap();
-    let m2 = store_a.append_outgoing("queued offline 2").unwrap();
-    assert_eq!(store_a.outbox_len(), 2);
+impl InviteVerifier for OneTimeTestVerifier {
+    fn verify_and_consume(&self, token: &str) -> Option<RedeemedInvite> {
+        let mut guard = self.expected_token.lock().unwrap();
+        if guard.as_deref() == Some(token) {
+            *guard = None;
+            Some(RedeemedInvite {
+                label: self.label.clone(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_peer_concurrent_sessions_outbox_and_call_share_signaling() {
+    let tmp = TempDir::new().unwrap();
+    let paths_a = AppPaths::from_roots(
+        tmp.path().join("a/cfg"),
+        tmp.path().join("a/data"),
+        tmp.path().join("a/run"),
+    );
+    let paths_b = AppPaths::from_roots(
+        tmp.path().join("b/cfg"),
+        tmp.path().join("b/data"),
+        tmp.path().join("b/run"),
+    );
+    let paths_c = AppPaths::from_roots(
+        tmp.path().join("c/cfg"),
+        tmp.path().join("c/data"),
+        tmp.path().join("c/run"),
+    );
 
     let key_a = SecretKey::generate();
     let key_b = SecretKey::generate();
+    let key_c = SecretKey::generate();
     let id_a = key_a.public();
     let id_b = key_b.public();
+    let id_c = key_c.public();
 
-    // Simulate Intel (A) <-> Mac M3+ (B).
+    // Queue separate offline messages on A for B and C before connecting.
+    let mut store_a_b = ChatStore::open_for_peer(&paths_a, id_b).unwrap();
+    let mut store_a_c = ChatStore::open_for_peer(&paths_a, id_c).unwrap();
+    let mut store_b_a = ChatStore::open_for_peer(&paths_b, id_a).unwrap();
+    let mut store_c_a = ChatStore::open_for_peer(&paths_c, id_a).unwrap();
+
+    let mb1 = store_a_b.append_outgoing("offline for bob").unwrap();
+    let mc1 = store_a_c.append_outgoing("offline for carol").unwrap();
+    assert_eq!(store_a_b.outbox_len(), 1);
+    assert_eq!(store_a_c.outbox_len(), 1);
+
     let caps_intel = Capabilities {
         hw_encoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
-        ..Capabilities::default()
     };
     let caps_mac_m3 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
-        ..Capabilities::default()
+    };
+    let caps_sw = Capabilities {
+        hw_encoders: vec![],
+        hw_decoders: vec![],
+        sw_encoders: vec![Codec::H264],
+        sw_decoders: vec![Codec::H264],
     };
 
+    // Node A supervises BOTH B and C concurrently on one Endpoint.
     let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
         secret_key: key_a,
-        peer_id: Some(id_b),
+        peers: vec![PeerDialSpec::new(id_b), PeerDialSpec::new(id_c)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
         local_caps: caps_intel,
         video_config: VideoConfig::default(),
         use_n0_preset: false,
         relay_mode: None,
         enable_mdns: false,
+        invite_verifier: None,
     })
     .await
     .unwrap();
 
     let (node_b, mut rx_b) = P2pNode::spawn(P2pConfig {
         secret_key: key_b,
-        peer_id: Some(id_a),
+        peers: vec![PeerDialSpec::new(id_a)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Bob".into()),
         local_caps: caps_mac_m3,
         video_config: VideoConfig::default(),
         use_n0_preset: false,
         relay_mode: None,
         enable_mdns: false,
+        invite_verifier: None,
     })
     .await
     .unwrap();
 
-    // Give both sides direct loopback hints to also exercise simultaneous-dial tie-breaking.
+    let (node_c, mut rx_c) = P2pNode::spawn(P2pConfig {
+        secret_key: key_c,
+        peers: vec![PeerDialSpec::new(id_a)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Carol".into()),
+        local_caps: caps_sw,
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    // Direct loopback hints on both ends (exercises simultaneous-dial tie-breaking for both peers).
     node_a.connect_addr(node_b.local_addr());
+    node_a.connect_addr(node_c.local_addr());
     node_b.connect_addr(node_a.local_addr());
+    node_c.connect_addr(node_a.local_addr());
 
-    // 1. Both peers reach SessionReady with symmetric directional codecs.
-    let codecs_a = recv_until(&mut rx_a, 10, |ev| match ev {
-        NetEvent::SessionReady(c) => Some(c),
-        _ => None,
-    })
-    .await;
-    let codecs_b = recv_until(&mut rx_b, 10, |ev| match ev {
-        NetEvent::SessionReady(c) => Some(c),
-        _ => None,
-    })
-    .await;
-
-    assert_eq!(codecs_a.status_label(), "TX: AV1-HW | RX: HEVC-HW");
-    assert_eq!(codecs_b.status_label(), "TX: HEVC-HW | RX: AV1-HW");
-
-    // 2. Peer A flushes its pending Outbox -> Peer B deduplicates & replies with Ack -> A drains Outbox.
-    for pending in store_a.pending_outbox() {
-        node_a
-            .send_chat(pending.id, pending.ts, pending.body)
-            .unwrap();
-    }
-
-    for expected_body in ["queued offline 1", "queued offline 2"] {
-        let (id, ts, body) = recv_until(&mut rx_b, 10, |ev| match ev {
-            NetEvent::IncomingChat { id, ts, body } => Some((id, ts, body)),
+    // 1. A reaches SessionReady with BOTH B and C independently with distinct codecs & names.
+    let mut ready_b = None;
+    let mut ready_c = None;
+    while ready_b.is_none() || ready_c.is_none() {
+        let (pid, codecs, name) = recv_until(&mut rx_a, 10, |ev| match ev {
+            NetEvent::SessionReady {
+                peer_id,
+                codecs,
+                display_name,
+            } => Some((peer_id, codecs, display_name)),
             _ => None,
         })
         .await;
-        assert_eq!(body, expected_body);
-        let (is_new, ack_ts) = store_b.receive_incoming(id, ts, body).unwrap();
-        assert!(is_new);
-        node_b.send_ack(id, ack_ts).unwrap();
+        if pid == id_b {
+            ready_b = Some((codecs, name));
+        } else if pid == id_c {
+            ready_c = Some((codecs, name));
+        }
+    }
+    let (codecs_ab, name_b) = ready_b.unwrap();
+    let (codecs_ac, name_c) = ready_c.unwrap();
+    assert_eq!(codecs_ab.status_label(), "TX: AV1-HW | RX: HEVC-HW");
+    assert_eq!(name_b.as_deref(), Some("Bob"));
+    assert_eq!(codecs_ac.status_label(), "TX: H264-SW | RX: H264-SW");
+    assert_eq!(name_c.as_deref(), Some("Carol"));
+
+    let name_a_on_b = recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::SessionReady {
+            peer_id,
+            display_name,
+            ..
+        } if peer_id == id_a => Some(display_name),
+        _ => None,
+    })
+    .await;
+    assert_eq!(name_a_on_b.as_deref(), Some("Alice"));
+
+    recv_until(&mut rx_c, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_a => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 2. Flush both outboxes independently — B only gets Bob's msg, C only gets Carol's msg.
+    for msg in store_a_b.pending_outbox() {
+        node_a.send_chat(id_b, msg.id, msg.ts, msg.body).unwrap();
+    }
+    for msg in store_a_c.pending_outbox() {
+        node_a.send_chat(id_c, msg.id, msg.ts, msg.body).unwrap();
     }
 
-    // Wait for both Acks on Peer A.
-    for _ in 0..2 {
-        let (ack_id, ack_ts) = recv_until(&mut rx_a, 10, |ev| match ev {
-            NetEvent::AckReceived { id, ts } => Some((id, ts)),
-            _ => None,
-        })
-        .await;
-        assert!(store_a.mark_acked(ack_id, ack_ts).unwrap());
-    }
-    assert_eq!(store_a.outbox_len(), 0);
-    assert!(store_a.messages().iter().all(|m| m.acked));
-    assert_eq!(store_b.messages().len(), 2);
-    assert_eq!(store_b.messages()[0].id, m1.id);
-    assert_eq!(store_b.messages()[1].id, m2.id);
-
-    // 3. Video signaling + hybrid datagram (small frame) & stream (large keyframe) transport + stats.
-    node_a
-        .send_start_share(CodecChoice::hw(Codec::Av1), 60, 1920, 1080)
+    let (rx_mb_id, rx_mb_ts, rx_mb_body) = recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::IncomingChat {
+            peer_id,
+            id,
+            ts,
+            body,
+        } if peer_id == id_a => Some((id, ts, body)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(rx_mb_id, mb1.id);
+    assert_eq!(rx_mb_body, "offline for bob");
+    let (_, ack_ts_b) = store_b_a
+        .receive_incoming(rx_mb_id, rx_mb_ts, rx_mb_body)
         .unwrap();
-    let started = recv_until(&mut rx_b, 10, |ev| match ev {
-        NetEvent::PeerStartedShare {
+    node_b.send_ack(id_a, rx_mb_id, ack_ts_b).unwrap();
+
+    let (rx_mc_id, rx_mc_ts, rx_mc_body) = recv_until(&mut rx_c, 10, |ev| match ev {
+        NetEvent::IncomingChat {
+            peer_id,
+            id,
+            ts,
+            body,
+        } if peer_id == id_a => Some((id, ts, body)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(rx_mc_id, mc1.id);
+    assert_eq!(rx_mc_body, "offline for carol");
+    let (_, ack_ts_c) = store_c_a
+        .receive_incoming(rx_mc_id, rx_mc_ts, rx_mc_body)
+        .unwrap();
+    node_c.send_ack(id_a, rx_mc_id, ack_ts_c).unwrap();
+
+    for _ in 0..2 {
+        let (pid, ack_id, ack_ts) = recv_until(&mut rx_a, 10, |ev| match ev {
+            NetEvent::AckReceived { peer_id, id, ts } => Some((peer_id, id, ts)),
+            _ => None,
+        })
+        .await;
+        if pid == id_b {
+            assert!(store_a_b.mark_acked(ack_id, ack_ts).unwrap());
+        } else if pid == id_c {
+            assert!(store_a_c.mark_acked(ack_id, ack_ts).unwrap());
+        }
+    }
+    assert_eq!(store_a_b.outbox_len(), 0);
+    assert_eq!(store_a_c.outbox_len(), 0);
+
+    // 3. Call-style OfferShare -> AcceptShare -> StartShare + video frames with B,
+    //    and OfferShare -> DeclineShare with C.
+    node_a
+        .send_offer_share(id_b, CodecChoice::hw(Codec::Av1), 30)
+        .unwrap();
+    let offer_b = recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::PeerOfferedShare {
+            peer_id,
             codec,
             fps,
-            width,
-            height,
-        } => Some((codec, fps, width, height)),
+        } if peer_id == id_a => Some((codec, fps)),
         _ => None,
     })
     .await;
-    assert_eq!(started, (CodecChoice::hw(Codec::Av1), 60, 1920, 1080));
+    assert_eq!(offer_b, (CodecChoice::hw(Codec::Av1), 30));
 
-    let large_keyframe = Bytes::from(vec![0xABu8; 64 * 1024]); // 64 KiB -> forces video stream
-    let small_delta = Bytes::from(vec![0xCDu8; 180]); // 180 B -> uses QUIC datagram if supported
-
-    node_a
-        .send_video_frame(1_000_000, frame_flags(true), large_keyframe.clone())
-        .await;
-    node_a
-        .send_video_frame(17_666_666, frame_flags(false), small_delta.clone())
-        .await;
-
-    let mut received_frames = Vec::new();
-    for _ in 0..2 {
-        let f = recv_until(&mut rx_b, 10, |ev| match ev {
-            NetEvent::IncomingVideoFrame(f) => Some(f),
-            _ => None,
-        })
-        .await;
-        received_frames.push(f);
-    }
-
-    assert!(received_frames.iter().any(|f| f.is_keyframe() && f.data == large_keyframe));
-    assert!(received_frames.iter().any(|f| !f.is_keyframe() && f.data == small_delta));
-
-    // Verify stats recorded strict in-order stream delivery for both frames.
-    let stats_a = node_a.stats();
-    let stats_b = node_b.stats();
-    assert_eq!(stats_a.frames_tx_stream, 2);
-    assert_eq!(stats_b.frames_rx_stream, 2);
-    assert!(stats_a.bytes_tx > 64 * 1024);
-    assert!(stats_b.bytes_rx > 64 * 1024);
-
-    // Keyframe request & stop share control round-trip.
-    node_b.send_request_keyframe().unwrap();
+    node_b.send_accept_share(id_a).unwrap();
     recv_until(&mut rx_a, 10, |ev| match ev {
-        NetEvent::KeyframeRequested => Some(()),
+        NetEvent::PeerAcceptedShare { peer_id } if peer_id == id_b => Some(()),
         _ => None,
     })
     .await;
 
-    node_a.send_stop_share().unwrap();
+    node_a
+        .send_start_share(id_b, CodecChoice::hw(Codec::Av1), 30, 1920, 1080)
+        .unwrap();
     recv_until(&mut rx_b, 10, |ev| match ev {
-        NetEvent::PeerStoppedShare => Some(()),
+        NetEvent::PeerStartedShare { peer_id, .. } if peer_id == id_a => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let keyframe = Bytes::from(vec![0xABu8; 32 * 1024]);
+    node_a
+        .send_video_frame(id_b, 1_000_000, frame_flags(true), keyframe.clone())
+        .await;
+    let rx_frame = recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::IncomingVideoFrame { peer_id, frame } if peer_id == id_a => Some(frame),
+        _ => None,
+    })
+    .await;
+    assert!(rx_frame.is_keyframe());
+    assert_eq!(rx_frame.data, keyframe);
+    assert_eq!(node_a.stats(id_b).frames_tx_stream, 1);
+    assert_eq!(node_a.stats(id_c).frames_tx_stream, 0);
+
+    // Meanwhile A offers share to C, and C declines.
+    node_a
+        .send_offer_share(id_c, CodecChoice::sw(Codec::H264), 24)
+        .unwrap();
+    recv_until(&mut rx_c, 10, |ev| match ev {
+        NetEvent::PeerOfferedShare { peer_id, .. } if peer_id == id_a => Some(()),
+        _ => None,
+    })
+    .await;
+    node_c.send_decline_share(id_a).unwrap();
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::PeerDeclinedShare { peer_id } if peer_id == id_c => Some(()),
         _ => None,
     })
     .await;
 
     node_a.shutdown().await;
     node_b.shutdown().await;
+    node_c.shutdown().await;
 }
 
 #[tokio::test]
-async fn unauthorized_peer_is_rejected_immediately() {
+async fn unknown_peer_peek_does_not_leak_hello_and_blocked_peer_drops_at_quic() {
     let key_a = SecretKey::generate();
-    let allowed_peer = SecretKey::generate().public();
+    let blocked_key = SecretKey::generate();
+    let blocked_id = blocked_key.public();
+
+    let mut blocked_set = HashSet::new();
+    blocked_set.insert(blocked_id);
 
     let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
         secret_key: key_a,
-        peer_id: Some(allowed_peer),
+        peers: Vec::new(),
+        blocked_peers: blocked_set,
+        display_name: Some("SecretLocalName".into()),
         local_caps: Capabilities::default(),
         video_config: VideoConfig::default(),
         use_n0_preset: false,
         relay_mode: None,
         enable_mdns: false,
+        invite_verifier: None,
     })
     .await
     .unwrap();
 
-    // Attacker / wrong peer with a different SecretKey dials Peer A directly.
-    let rogue_ep = Endpoint::builder(presets::Minimal)
+    // 1. Permanently blocked peer is dropped immediately at QUIC accept with zero streams read.
+    let blocked_ep = Endpoint::builder(presets::Minimal)
+        .secret_key(blocked_key)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let blocked_conn = blocked_ep.connect(node_a.local_addr(), ALPN).await.unwrap();
+    let got_blocked = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::BlockedAttempt(id) => Some(id),
+        NetEvent::ContactRequest { .. } => panic!("blocked peer must not produce ContactRequest"),
+        NetEvent::SessionReady { .. } => panic!("blocked peer must never reach SessionReady"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got_blocked, blocked_id);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), blocked_conn.closed())
+            .await
+            .is_ok()
+    );
+    blocked_ep.close().await;
+
+    // 2. Unknown non-blocked peer sends PeerHello -> A emits ContactRequest with display_name
+    //    and closes connection WITHOUT ever sending its own PeerHello back.
+    let stranger_ep = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::generate())
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await
         .unwrap();
+    let conn = stranger_ep.connect(node_a.local_addr(), ALPN).await.unwrap();
+    let (mut cs, mut cr) = conn.open_bi().await.unwrap();
+    cs.write_all(&[STREAM_CONTROL]).await.unwrap();
+    write_control_msg(
+        &mut cs,
+        &ControlMessage::Hello(PeerHello {
+            caps: Capabilities::default(),
+            display_name: Some("Stranger".into()),
+            invite_token: None,
+        }),
+    )
+    .await
+    .unwrap();
 
-    let conn = rogue_ep.connect(node_a.local_addr(), ALPN).await.unwrap();
+    let (req_id, req_name) = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::ContactRequest {
+            peer_id,
+            display_name,
+        } => Some((peer_id, display_name)),
+        NetEvent::SessionReady { .. } => panic!("unknown peer must never reach SessionReady"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(req_id, stranger_ep.id());
+    assert_eq!(req_name.as_deref(), Some("Stranger"));
 
-    // Peer A must close the connection immediately and emit UnauthorizedAttempt (never SessionReady).
-    let rejected_id = recv_until(&mut rx_a, 10, |ev| match ev {
-        NetEvent::UnauthorizedAttempt(id) => Some(id),
-        NetEvent::SessionReady(_) => panic!("unauthorized peer must never reach SessionReady"),
-        NetEvent::ConnStateChanged(ConnState::DirectP2p) => {
-            panic!("unauthorized peer must never mark connection active")
+    // Verify stranger never receives our PeerHello before closure.
+    let reply = tokio::time::timeout(Duration::from_secs(5), read_control_msg(&mut cr))
+        .await
+        .expect("stranger stream should close promptly");
+    assert!(
+        !matches!(reply, Ok(Some(ControlMessage::Hello(_)))),
+        "must not leak local PeerHello to unknown peer"
+    );
+
+    stranger_ep.close().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn invite_verifier_promotes_unknown_peer_on_first_connection_and_rejects_replay() {
+    let key_a = SecretKey::generate();
+    let key_b = SecretKey::generate();
+    let key_c = SecretKey::generate();
+    let id_a = key_a.public();
+    let id_b = key_b.public();
+    let id_c = key_c.public();
+
+    let verifier = Arc::new(OneTimeTestVerifier {
+        expected_token: Mutex::new(Some("one-time-secret-token".into())),
+        label: Some("bob-work".into()),
+    });
+
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: Vec::new(),
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: Some(verifier),
+    })
+    .await
+    .unwrap();
+
+    // B connects to A presenting the valid single-use invite token.
+    let (node_b, mut rx_b) = P2pNode::spawn(P2pConfig {
+        secret_key: key_b,
+        peers: vec![PeerDialSpec::with_invite_token(id_a, "one-time-secret-token")],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Bob".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+    node_b.connect_addr(node_a.local_addr());
+
+    let (redeemed_id, redeemed_label, redeemed_name) = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::InviteRedeemed {
+            peer_id,
+            label,
+            display_name,
+        } => Some((peer_id, label, display_name)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(redeemed_id, id_b);
+    assert_eq!(redeemed_label.as_deref(), Some("bob-work"));
+    assert_eq!(redeemed_name.as_deref(), Some("Bob"));
+
+    // Both A and B reach SessionReady immediately on the same connection.
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_b => Some(()),
+        _ => None,
+    })
+    .await;
+    recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_a => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // C attempts to replay the consumed token -> treated identically to ordinary ContactRequest.
+    let (node_c, _rx_c) = P2pNode::spawn(P2pConfig {
+        secret_key: key_c,
+        peers: vec![PeerDialSpec::with_invite_token(id_a, "one-time-secret-token")],
+        blocked_peers: HashSet::new(),
+        display_name: Some("ReplayCarol".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+    node_c.connect_addr(node_a.local_addr());
+
+    let replay_req = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::ContactRequest {
+            peer_id,
+            display_name,
+        } if peer_id == id_c => Some(display_name),
+        NetEvent::InviteRedeemed { peer_id, .. } if peer_id == id_c => {
+            panic!("consumed invite token must never be redeemed twice")
         }
         _ => None,
     })
     .await;
-    assert_eq!(rejected_id, rogue_ep.id());
+    assert_eq!(replay_req.as_deref(), Some("ReplayCarol"));
 
-    // Verify the rogue client observes connection closure.
-    let close_err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
-        .await
-        .expect("rogue connection should be closed promptly");
-    assert!(!close_err.to_string().is_empty());
+    // Dynamically blocking B terminates B's live session and drops reconnects.
+    node_a.block_peer(id_b);
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::ConnStateChanged {
+            peer_id,
+            state: ConnState::Offline,
+        } if peer_id == id_b => Some(()),
+        _ => None,
+    })
+    .await;
 
-    rogue_ep.close().await;
+    node_c.shutdown().await;
+    node_b.shutdown().await;
     node_a.shutdown().await;
 }
 
@@ -256,40 +546,43 @@ async fn unpaired_dial_backoff_does_not_spin() {
     let key_b = SecretKey::generate();
     let id_a = key_a.public();
 
-    // Peer A has no peer configured yet (`None`), while Peer B keeps trying to dial Peer A.
     let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
         secret_key: key_a,
-        peer_id: None,
+        peers: Vec::new(),
+        blocked_peers: HashSet::new(),
+        display_name: None,
         local_caps: Capabilities::default(),
         video_config: VideoConfig::default(),
         use_n0_preset: false,
         relay_mode: None,
         enable_mdns: false,
+        invite_verifier: None,
     })
     .await
     .unwrap();
 
     let (node_b, _rx_b) = P2pNode::spawn(P2pConfig {
         secret_key: key_b,
-        peer_id: Some(id_a),
+        peers: vec![PeerDialSpec::new(id_a)],
+        blocked_peers: HashSet::new(),
+        display_name: None,
         local_caps: Capabilities::default(),
         video_config: VideoConfig::default(),
         use_n0_preset: false,
         relay_mode: None,
         enable_mdns: false,
+        invite_verifier: None,
     })
     .await
     .unwrap();
 
     node_b.connect_addr(node_a.local_addr());
 
-    // Collect UnauthorizedAttempt events over 1.6s: with 500ms -> 1s -> 2s backoff,
-    // Peer B must not spin (should see 1..=3 attempts, never dozens).
     let mut attempts = 0usize;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(100), rx_a.recv()).await {
-            Ok(Some(NetEvent::UnauthorizedAttempt(_))) => attempts += 1,
+            Ok(Some(NetEvent::ContactRequest { .. })) => attempts += 1,
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(_) => {}

@@ -37,10 +37,10 @@ ID_A=$(XDG_CONFIG_HOME=/tmp/gander-a XDG_DATA_HOME=/tmp/gander-a ./target/releas
 ID_B=$(XDG_CONFIG_HOME=/tmp/gander-b XDG_DATA_HOME=/tmp/gander-b ./target/release/gander --id)
 ```
 ```bash
-XDG_CONFIG_HOME=/tmp/gander-a XDG_DATA_HOME=/tmp/gander-a ./target/release/gander --add-peer "$ID_B"
+XDG_CONFIG_HOME=/tmp/gander-a XDG_DATA_HOME=/tmp/gander-a ./target/release/gander --add "$ID_B" bob
 ```
 ```bash
-XDG_CONFIG_HOME=/tmp/gander-b XDG_DATA_HOME=/tmp/gander-b ./target/release/gander --add-peer "$ID_A"
+XDG_CONFIG_HOME=/tmp/gander-b XDG_DATA_HOME=/tmp/gander-b ./target/release/gander --add "$ID_A" alice
 ```
 
 ### Launch in two separate terminals
@@ -138,9 +138,9 @@ $env:XDG_CONFIG_HOME = "$env:TEMP\gander-b"; $env:XDG_DATA_HOME = "$env:TEMP\gan
 $ID_B = (.\target\release\gander.exe --id).Trim()
 
 $env:XDG_CONFIG_HOME = "$env:TEMP\gander-a"; $env:XDG_DATA_HOME = "$env:TEMP\gander-a"
-.\target\release\gander.exe --add-peer $ID_B
+.\target\release\gander.exe --add $ID_B bob
 
 $env:XDG_CONFIG_HOME = "$env:TEMP\gander-b"; $env:XDG_DATA_HOME = "$env:TEMP\gander-b"
-.\target\release\gander.exe --add-peer $ID_A
+.\target\release\gander.exe --add $ID_A alice
 ```
 Then launch each profile in its own Windows Terminal window and verify chat, offline outbox, clipboard (`Ctrl+Y`), Windows Toast notifications, screen sharing (`Ctrl+S`), and fullscreen toggle (`F`) / close (`Esc`) in the Win32 viewer.

@@ -80,10 +80,6 @@ impl fmt::Display for CodecChoice {
     }
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 /// Probed hardware and software GStreamer capabilities exchanged during the handshake.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -95,10 +91,6 @@ pub struct Capabilities {
     pub sw_encoders: Vec<Codec>,
     #[serde(default)]
     pub sw_decoders: Vec<Codec>,
-    /// Advertised during the wire `Capabilities` handshake when this peer supports
-    /// `ControlMessage::ShareTuning` (`/quality` and `/fps` requests from the viewer).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub supports_share_tuning: bool,
 }
 
 impl Capabilities {

@@ -1,6 +1,6 @@
 # Multi-Contact Core, Storage & Concurrent P2P
 
-- **Status**: `Proposed`
+- **Status**: `Implemented`
 - **Related Crates**: `gander-core`, `gander-tui` (compile bridge & headless), `tests/docker`
 - **Depends On**: None (Session 1 of 4 in the multi-contact roadmap)
 

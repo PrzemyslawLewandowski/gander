@@ -137,8 +137,8 @@ class HeadlessPeer:
 def pair_peers(compose_file: str, svc_a: str, svc_b: str) -> tuple[str, str]:
     id_a = docker_exec(compose_file, svc_a, "gander --id")
     id_b = docker_exec(compose_file, svc_b, "gander --id")
-    docker_exec(compose_file, svc_a, f"gander --add-peer {id_b}")
-    docker_exec(compose_file, svc_b, f"gander --add-peer {id_a}")
+    docker_exec(compose_file, svc_a, f"gander --add {id_b} {svc_b}")
+    docker_exec(compose_file, svc_b, f"gander --add {id_a} {svc_a}")
     return id_a, id_b
 
 
@@ -381,7 +381,7 @@ def scenario_6_rogue_peer_rejection(cf: str) -> None:
         reset_net(cf, s)
         wipe_state(cf, s)
     id_a, _ = pair_peers(cf, "peer-a", "peer-b")
-    docker_exec(cf, "rogue-peer", f"gander --add-peer {id_a}")
+    docker_exec(cf, "rogue-peer", f"gander --add {id_a} target")
 
     a = HeadlessPeer(cf, "peer-a", ["--no-n0", "--no-relay"])
     b = HeadlessPeer(cf, "peer-b", ["--no-n0", "--no-relay"])
@@ -389,13 +389,14 @@ def scenario_6_rogue_peer_rejection(cf: str) -> None:
     try:
         a.wait_for(lambda e: e.get("event") == "ready")
         b.wait_for(lambda e: e.get("event") == "ready")
-        rogue.wait_for(lambda e: e.get("event") == "ready")
+        rogue_ready = rogue.wait_for(lambda e: e.get("event") == "ready")
+        rogue_id = rogue_ready["id"]
 
         a.wait_for(
-            lambda e: e.get("event") == "status_notice"
-            and "Rejected unauthorized" in e.get("message", ""),
+            lambda e: e.get("event") == "contact_request"
+            and e.get("peer_id") == rogue_id,
             timeout=20.0,
-            desc="A rejects rogue-peer",
+            desc="A rejects unknown rogue-peer into contact_request",
         )
 
         # Legitimate peer-b session still connects and chats normally.

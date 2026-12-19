@@ -40,7 +40,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         ConnState::Offline => ("○ ", "Offline", Color::DarkGray),
     };
 
-    let outbox = app.store.outbox_len();
+    let outbox = app.outbox_len();
     let outbox_style = if outbox > 0 {
         Style::default()
             .fg(Color::Yellow)
@@ -117,7 +117,7 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     for item in &app.timeline[start_idx..] {
         match item {
             TimelineItem::Chat(msg_idx) => {
-                if let Some(msg) = app.store.messages().get(*msg_idx) {
+                if let Some(msg) = app.messages().get(*msg_idx) {
                     let hhmm = format_local_hhmm(msg.ts);
                     match msg.sender {
                         Sender::Me => {

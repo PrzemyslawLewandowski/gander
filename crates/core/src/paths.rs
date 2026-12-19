@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use iroh::EndpointId;
 use std::path::{Path, PathBuf};
 
 /// Resolved filesystem locations for gander's configuration, persistent data, and runtime sockets.
@@ -123,8 +124,12 @@ impl AppPaths {
         self.config_dir.join("wayland_token")
     }
 
-    pub fn history_jsonl_path(&self) -> PathBuf {
-        self.data_dir.join("history.jsonl")
+    pub fn chats_dir(&self) -> PathBuf {
+        self.data_dir.join("chats")
+    }
+
+    pub fn chat_history_path(&self, peer_id: EndpointId) -> PathBuf {
+        self.chats_dir().join(format!("{peer_id}.jsonl"))
     }
 
     pub fn tui_log_path(&self) -> PathBuf {

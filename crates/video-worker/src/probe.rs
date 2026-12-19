@@ -163,6 +163,5 @@ pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
         hw_decoders,
         sw_encoders,
         sw_decoders,
-        supports_share_tuning: false,
     })
 }

@@ -40,11 +40,12 @@ fn print_help() {
         "gander - ultra-lightweight P2P terminal messenger & screen sharing\n\
          \n\
          USAGE:\n\
-           gander                    Launch interactive TUI\n\
-           gander --id               Print local EndpointId and exit\n\
-           gander --add-peer <id>    Save peer EndpointId to config.toml and exit\n\
-           gander --headless         Run headless JSON-line mode (for automated tests)\n\
-           gander --help             Show this help\n\
+           gander                         Launch interactive TUI\n\
+           gander --id                    Print local EndpointId and exit\n\
+           gander --add <id> [alias]      Save contact EndpointId to config.toml and exit\n\
+           gander --contacts              List saved contacts and exit\n\
+           gander --headless              Run headless JSON-line mode (for automated tests)\n\
+           gander --help                  Show this help\n\
          \n\
          HEADLESS / NETWORK FLAGS:\n\
            --relay-url <url>         Use a custom iroh-relay URL (e.g. http://relay:3340)\n\
@@ -118,20 +119,48 @@ async fn main() -> Result<()> {
             println!("{}", key.public());
             Ok(())
         }
-        [flag, peer_str] if flag == "--add-peer" => {
+        [flag] if flag == "--contacts" => {
+            let paths = AppPaths::resolve()?;
+            let cfg = AppConfig::load_or_init(&paths)?;
+            if cfg.contacts.is_empty() {
+                println!("No contacts saved.");
+            } else {
+                for c in &cfg.contacts {
+                    println!("{:<16} {}", c.alias, c.id);
+                }
+            }
+            Ok(())
+        }
+        [flag, peer_str] if flag == "--add" => {
             let peer_id = gander_core::EndpointId::from_str(peer_str.trim())
                 .with_context(|| format!("invalid EndpointId '{peer_str}'"))?;
             let paths = AppPaths::resolve()?;
+            let local_id = load_or_create_secret_key(&paths)?.public();
             let mut cfg = AppConfig::load_or_init(&paths)?;
-            cfg.set_peer_id(&paths, peer_id)?;
+            let entry = cfg.add_contact(&paths, local_id, peer_id, None, None)?;
             println!(
-                "Saved peer_endpoint_id = {peer_id} to {}",
+                "Added contact '{}' ({peer_id}) to {}",
+                entry.alias,
                 paths.config_toml_path().display()
             );
             Ok(())
         }
-        [flag] if flag == "--add-peer" => {
-            bail!("--add-peer requires an <endpoint_id> argument");
+        [flag, peer_str, alias] if flag == "--add" => {
+            let peer_id = gander_core::EndpointId::from_str(peer_str.trim())
+                .with_context(|| format!("invalid EndpointId '{peer_str}'"))?;
+            let paths = AppPaths::resolve()?;
+            let local_id = load_or_create_secret_key(&paths)?.public();
+            let mut cfg = AppConfig::load_or_init(&paths)?;
+            let entry = cfg.add_contact(&paths, local_id, peer_id, Some(alias), None)?;
+            println!(
+                "Added contact '{}' ({peer_id}) to {}",
+                entry.alias,
+                paths.config_toml_path().display()
+            );
+            Ok(())
+        }
+        [flag] if flag == "--add" => {
+            bail!("--add requires an <endpoint_id> [alias] argument");
         }
         other => {
             bail!(

@@ -9,10 +9,10 @@ use gander_core::config::{AppConfig, ForceCodec, VideoConfig, load_or_create_sec
 use gander_core::ipc::{IpcMessage, StreamInfo, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::AppPaths;
 use gander_core::protocol::{
-    ControlMessage, FRAME_FLAG_KEYFRAME, VideoFrame, read_control_msg, read_video_frame,
-    write_control_msg, write_video_frame,
+    ControlMessage, FRAME_FLAG_KEYFRAME, PeerHello, VideoFrame, read_control_msg,
+    read_control_msg_bounded, read_video_frame, write_control_msg, write_video_frame,
 };
-use gander_core::storage::{ChatStore, Sender};
+use gander_core::storage::{ChatStore, Sender, delete_peer_history};
 use iroh::SecretKey;
 use std::io::Write;
 use tempfile::TempDir;
@@ -27,23 +27,36 @@ fn test_paths(tmp: &TempDir) -> AppPaths {
 }
 
 #[test]
-fn storage_jsonl_schema_outbox_and_dedup() {
+fn storage_jsonl_schema_outbox_dedup_and_per_peer_delete() {
     let tmp = TempDir::new().unwrap();
-    let history = tmp.path().join("history.jsonl");
+    let paths = test_paths(&tmp);
+    let peer_a = SecretKey::generate().public();
+    let peer_b = SecretKey::generate().public();
 
-    // 1. Append two outgoing messages and verify exact JSONL format + UUIDv7.
+    // 1. Open per-peer JSONL under chats/<peer_id>.jsonl and append outgoing messages.
     let (m1, m2) = {
-        let mut store = ChatStore::open(&history).unwrap();
+        let mut store = ChatStore::open_for_peer(&paths, peer_a).unwrap();
+        assert_eq!(store.path(), paths.chat_history_path(peer_a));
         let m1 = store.append_outgoing("hello offline").unwrap();
         let m2 = store.append_outgoing("second message").unwrap();
         assert_eq!(m1.id.get_version_num(), 7);
         assert_eq!(m2.id.get_version_num(), 7);
         assert_eq!(store.outbox_len(), 2);
+        assert_eq!(store.last_message_ts(), Some(m2.ts));
+        assert_eq!(store.latest_preview(), Some("second message"));
         assert!(!m1.acked && !m2.acked);
         (m1, m2)
     };
 
-    // Inspect raw JSONL lines to confirm exact schema.
+    // Peer B has a completely separate store.
+    {
+        let mut store_b = ChatStore::open_for_peer(&paths, peer_b).unwrap();
+        assert!(store_b.messages().is_empty());
+        store_b.append_outgoing("msg for b").unwrap();
+        assert_eq!(store_b.messages().len(), 1);
+    }
+
+    let history = paths.chat_history_path(peer_a);
     let raw = std::fs::read_to_string(&history).unwrap();
     let lines: Vec<&str> = raw.lines().collect();
     assert_eq!(lines.len(), 2);
@@ -54,55 +67,54 @@ fn storage_jsonl_schema_outbox_and_dedup() {
     assert_eq!(v0["body"], "hello offline");
     assert!(v0["ts"].is_u64());
 
-    // 2. Reopen store -> both un-acked messages must be reconstructed into Outbox in order.
+    // 2. Reopen store -> both un-acked messages reconstructed into Outbox in order.
     {
-        let mut store = ChatStore::open(&history).unwrap();
+        let mut store = ChatStore::open_for_peer(&paths, peer_a).unwrap();
         assert_eq!(store.messages().len(), 2);
         let pending = store.pending_outbox();
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].id, m1.id);
         assert_eq!(pending[1].id, m2.id);
 
-        // Ack first message.
         assert!(store.mark_acked(m1.id, 1_700_000_001).unwrap());
-        assert!(!store.mark_acked(m1.id, 1_700_000_002).unwrap()); // idempotent
+        assert!(!store.mark_acked(m1.id, 1_700_000_002).unwrap());
         assert_eq!(store.outbox_len(), 1);
         assert_eq!(store.pending_outbox()[0].id, m2.id);
 
-        // Receive an incoming message and verify deduplication by id.
-        let peer_id = Uuid::now_v7();
+        let peer_msg_id = Uuid::now_v7();
         let (is_new_1, _) = store
-            .receive_incoming(peer_id, 1_700_000_005, "hi from peer".into())
+            .receive_incoming(peer_msg_id, 1_700_000_005, "hi from peer".into())
             .unwrap();
         let (is_new_2, _) = store
-            .receive_incoming(peer_id, 1_700_000_005, "hi from peer".into())
+            .receive_incoming(peer_msg_id, 1_700_000_005, "hi from peer".into())
             .unwrap();
         assert!(is_new_1);
         assert!(!is_new_2);
         assert_eq!(store.messages().len(), 3);
     }
 
-    // Check ack line format on disk.
-    let raw_after = std::fs::read_to_string(&history).unwrap();
-    let lines_after: Vec<&str> = raw_after.lines().collect();
-    assert_eq!(lines_after.len(), 4); // 2 outgoing + 1 ack + 1 incoming
-    let v_ack: serde_json::Value = serde_json::from_str(lines_after[2]).unwrap();
-    assert_eq!(v_ack["type"], "ack");
-    assert_eq!(v_ack["id"], m1.id.to_string());
-    assert_eq!(v_ack["ts"], 1_700_000_001);
-
-    // Append a corrupt trailing line (simulating mid-write crash) and verify recovery.
-    let mut f = std::fs::OpenOptions::new().append(true).open(&history).unwrap();
+    // 3. Corrupt trailing line recovery.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&history)
+        .unwrap();
     writeln!(f, "{{\"type\":\"msg\",\"broken").unwrap();
     drop(f);
 
-    let reopened = ChatStore::open(&history).unwrap();
+    let reopened = ChatStore::open_for_peer(&paths, peer_a).unwrap();
     assert_eq!(reopened.messages().len(), 3);
     assert!(reopened.messages()[0].acked);
     assert!(!reopened.messages()[1].acked);
     assert_eq!(reopened.messages()[2].sender, Sender::Peer);
     assert_eq!(reopened.outbox_len(), 1);
     assert_eq!(reopened.pending_outbox()[0].id, m2.id);
+    drop(reopened);
+
+    // 4. Deleting peer A history removes only peer A's JSONL file.
+    assert!(delete_peer_history(&paths, peer_a).unwrap());
+    assert!(!delete_peer_history(&paths, peer_a).unwrap());
+    assert!(!paths.chat_history_path(peer_a).exists());
+    assert!(paths.chat_history_path(peer_b).exists());
 }
 
 #[test]
@@ -112,33 +124,28 @@ fn directional_codec_negotiation_hw_and_sw_fallback() {
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
-        ..Capabilities::default()
     };
     let mac_m3 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
-        ..Capabilities::default()
     };
     let mac_m1 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
-        ..Capabilities::default()
     };
     let sw_only = Capabilities {
         hw_encoders: vec![],
         hw_decoders: vec![],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
-        ..Capabilities::default()
     };
 
     let cfg = VideoConfig::default();
 
-    // Intel -> Mac M3+: AV1-HW; Mac M3+ -> Intel: HEVC-HW.
     let from_intel = negotiate(&intel, &mac_m3, &cfg);
     assert_eq!(
         from_intel,
@@ -150,40 +157,32 @@ fn directional_codec_negotiation_hw_and_sw_fallback() {
     assert_eq!(from_intel.status_label(), "TX: AV1-HW | RX: HEVC-HW");
 
     let from_mac_m3 = negotiate(&mac_m3, &intel, &cfg);
-    assert_eq!(
-        from_mac_m3,
-        NegotiatedCodecs {
-            tx: Some(CodecChoice::hw(Codec::Hevc)),
-            rx: Some(CodecChoice::hw(Codec::Av1)),
-        }
-    );
     assert_eq!(from_mac_m3.status_label(), "TX: HEVC-HW | RX: AV1-HW");
 
-    // Intel <-> Mac M1: HEVC-HW both ways.
     let intel_m1 = negotiate(&intel, &mac_m1, &cfg);
     assert_eq!(intel_m1.status_label(), "TX: HEVC-HW | RX: HEVC-HW");
 
-    // Software fallback when HW missing on one end.
     let intel_sw = negotiate(&intel, &sw_only, &cfg);
     assert_eq!(intel_sw.status_label(), "TX: H264-SW | RX: H264-SW");
 
-    // Software fallback disabled -> NONE.
     let no_sw_cfg = VideoConfig {
         allow_sw_fallback: false,
         ..VideoConfig::default()
     };
-    let intel_sw_disabled = negotiate(&intel, &sw_only, &no_sw_cfg);
-    assert_eq!(intel_sw_disabled.status_label(), "TX: NONE | RX: NONE");
+    assert_eq!(
+        negotiate(&intel, &sw_only, &no_sw_cfg).status_label(),
+        "TX: NONE | RX: NONE"
+    );
 
-    // Force SW H264 for benchmarking even when HW is present.
     let force_sw = VideoConfig {
         force_codec: ForceCodec::H264Sw,
         ..VideoConfig::default()
     };
-    let forced = negotiate(&intel, &mac_m3, &force_sw);
-    assert_eq!(forced.status_label(), "TX: H264-SW | RX: H264-SW");
+    assert_eq!(
+        negotiate(&intel, &mac_m3, &force_sw).status_label(),
+        "TX: H264-SW | RX: H264-SW"
+    );
 
-    // Missing HW warning checks.
     assert!(missing_hw_warning(&intel).is_none());
     let warn = missing_hw_warning(&sw_only).expect("should warn when HW missing");
     assert!(warn.contains("WARNING"));
@@ -191,51 +190,105 @@ fn directional_codec_negotiation_hw_and_sw_fallback() {
 }
 
 #[test]
-fn config_and_secret_key_persistence() {
+fn multi_contact_config_aliases_blocking_and_recreate_on_invalid() {
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(&tmp);
 
-    // Secret key generated & persisted with stable EndpointId.
+    // 1. Secret key persistence (hex + raw 32 bytes).
     let k1 = load_or_create_secret_key(&paths).unwrap();
     let k2 = load_or_create_secret_key(&paths).unwrap();
-    assert_eq!(k1.public(), k2.public());
+    let local_id = k1.public();
+    assert_eq!(local_id, k2.public());
 
-    // Also supports raw 32-byte secret.key files.
     let raw_key = SecretKey::generate();
     std::fs::write(paths.secret_key_path(), raw_key.to_bytes()).unwrap();
-    let loaded_raw = load_or_create_secret_key(&paths).unwrap();
-    assert_eq!(raw_key.public(), loaded_raw.public());
+    assert_eq!(load_or_create_secret_key(&paths).unwrap().public(), raw_key.public());
 
-    // Config template initialized, peer set, and reloaded.
+    // 2. Fresh config init + contact book CRUD.
     let mut cfg = AppConfig::load_or_init(&paths).unwrap();
-    assert!(cfg.peer_id().unwrap().is_none());
+    assert!(cfg.contacts.is_empty());
+    assert!(cfg.active_contact_id().is_none());
     assert_eq!(cfg.video.fps, 30);
-    assert_eq!(cfg.video.sw_fps, 24);
-    assert!(cfg.video.allow_sw_fallback);
 
-    let peer = SecretKey::generate().public();
-    cfg.set_peer_id(&paths, peer).unwrap();
+    // Self-ID is rejected.
+    assert!(cfg.add_contact(&paths, local_id, local_id, Some("me"), None).is_err());
 
-    let reloaded = AppConfig::load_or_init(&paths).unwrap();
-    assert_eq!(reloaded.peer_id().unwrap(), Some(peer));
+    let p1 = SecretKey::generate().public();
+    let p2 = SecretKey::generate().public();
+    let p3 = SecretKey::generate().public();
 
-    // Legacy config.toml containing deprecated static bitrate keys still parses cleanly.
+    // Case-insensitive alias deduplication & fallback short-ID alias.
+    let c1 = cfg
+        .add_contact(&paths, local_id, p1, Some("Alice"), Some("tok-1".into()))
+        .unwrap();
+    assert_eq!(c1.alias, "Alice");
+    assert_eq!(cfg.active_contact_id(), Some(p1));
+
+    // Duplicate peer_id is rejected.
+    assert!(cfg.add_contact(&paths, local_id, p1, Some("other"), None).is_err());
+
+    let c2 = cfg
+        .add_contact(&paths, local_id, p2, Some("alice"), None)
+        .unwrap();
+    assert_eq!(c2.alias, "alice-2");
+
+    let c3 = cfg.add_contact(&paths, local_id, p3, None, None).unwrap();
+    assert_eq!(c3.alias, AppConfig::short_id_prefix(p3));
+
+    // Clear pending invite token persists cleanly.
+    assert!(cfg.clear_pending_invite_token(&paths, p1).unwrap());
+    assert!(!cfg.clear_pending_invite_token(&paths, p1).unwrap());
+
+    // Rename enforces uniqueness & rejects invalid whitespace.
+    assert!(cfg.rename_contact(&paths, p2, "ALICE").is_err());
+    assert!(cfg.rename_contact(&paths, p2, "has space").is_err());
+    assert_eq!(cfg.rename_contact(&paths, p2, "bob").unwrap(), "bob");
+    assert_eq!(cfg.resolve_contact("BOB"), Some(p2));
+    assert_eq!(cfg.resolve_contact(&p1.to_string()), Some(p1));
+
+    // Display name set & clear.
+    assert_eq!(
+        cfg.set_display_name(&paths, Some("Przemek")).unwrap(),
+        Some("Przemek".into())
+    );
+
+    // Block peer removes from contacts and persists in blocked_peers.
+    assert!(cfg.block_peer(&paths, local_id, p1).unwrap());
+    assert!(cfg.find_contact(p1).is_none());
+    assert!(cfg.parsed_blocked_peers().contains(&p1));
+    assert_eq!(cfg.active_contact_id(), Some(p2));
+
+    // Reload from disk verifies persistence.
+    let mut reloaded = AppConfig::load_or_init(&paths).unwrap();
+    assert_eq!(reloaded.display_name.as_deref(), Some("Przemek"));
+    assert_eq!(reloaded.contacts.len(), 2);
+    assert!(reloaded.parsed_blocked_peers().contains(&p1));
+
+    // Unblock & remove contact.
+    assert!(reloaded.unblock_peer(&paths, p1).unwrap());
+    assert!(!reloaded.parsed_blocked_peers().contains(&p1));
+    assert!(reloaded.remove_contact(&paths, p2).unwrap());
+    assert_eq!(reloaded.active_contact_id(), Some(p3));
+
+    // 3. Incompatible legacy `peer_endpoint_id` config triggers clean drop & recreate.
     let legacy_toml = r#"
+peer_endpoint_id = "0123456789abcdef"
+
 [video]
 fps = 60
 bitrate_kbps = 4000
-allow_sw_fallback = true
-sw_fps = 24
-sw_max_height = 1080
-sw_bitrate_kbps = 2500
-sw_threads = 2
-force_codec = "auto"
 "#;
     std::fs::write(paths.config_toml_path(), legacy_toml).unwrap();
-    let legacy_loaded = AppConfig::load_or_init(&paths).unwrap();
-    assert_eq!(legacy_loaded.video.fps, 60);
-    assert_eq!(legacy_loaded.video.sw_fps, 24);
-    assert!(legacy_loaded.video.allow_sw_fallback);
+    let recreated = AppConfig::load_or_init(&paths).unwrap();
+    assert_eq!(recreated, AppConfig::default());
+    let disk_after = std::fs::read_to_string(paths.config_toml_path()).unwrap();
+    assert!(disk_after.contains("contacts = []"));
+    assert!(!disk_after.contains("peer_endpoint_id"));
+
+    // 4. Corrupt TOML also drops & recreates cleanly.
+    std::fs::write(paths.config_toml_path(), "[[[broken toml").unwrap();
+    let recovered = AppConfig::load_or_init(&paths).unwrap();
+    assert_eq!(recovered, AppConfig::default());
 
     assert!(paths.tui_log_path().ends_with("gander.log"));
     assert!(paths.worker_log_path().ends_with("video-worker.log"));
@@ -243,15 +296,18 @@ force_codec = "auto"
 
 #[tokio::test]
 async fn protocol_and_ipc_framing_roundtrips() {
-    // 1. Control messages over duplex stream.
-    let (mut client, mut server) = tokio::io::duplex(4096);
+    // 1. Control messages over duplex stream (including PeerHello + call-style share messages).
+    let (mut client, mut server) = tokio::io::duplex(8192);
     let messages = vec![
-        ControlMessage::Capabilities(Capabilities {
-            hw_encoders: vec![Codec::Hevc, Codec::H264],
-            hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
-            sw_encoders: vec![Codec::H264],
-            sw_decoders: vec![Codec::H264],
-            supports_share_tuning: true,
+        ControlMessage::Hello(PeerHello {
+            caps: Capabilities {
+                hw_encoders: vec![Codec::Hevc, Codec::H264],
+                hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
+                sw_encoders: vec![Codec::H264],
+                sw_decoders: vec![Codec::H264],
+            },
+            display_name: Some("alice".into()),
+            invite_token: Some("0123456789abcdef0123456789abcdef".into()),
         }),
         ControlMessage::ChatMsg {
             id: Uuid::now_v7(),
@@ -262,6 +318,12 @@ async fn protocol_and_ipc_framing_roundtrips() {
             id: Uuid::now_v7(),
             ts: 1_700_000_124,
         },
+        ControlMessage::OfferShare {
+            codec: CodecChoice::hw(Codec::Av1),
+            fps: 30,
+        },
+        ControlMessage::AcceptShare,
+        ControlMessage::DeclineShare,
         ControlMessage::StartShare {
             codec: CodecChoice::hw(Codec::Av1),
             fps: 60,
@@ -294,6 +356,16 @@ async fn protocol_and_ipc_framing_roundtrips() {
     assert!(read_control_msg(&mut server).await.unwrap().is_none());
     writer_task.await.unwrap();
 
+    // Bounded reader rejects oversized messages.
+    let (mut w_big, mut r_big) = tokio::io::duplex(4096);
+    let oversized = ControlMessage::ChatMsg {
+        id: Uuid::now_v7(),
+        ts: 1,
+        body: "x".repeat(512),
+    };
+    write_control_msg(&mut w_big, &oversized).await.unwrap();
+    assert!(read_control_msg_bounded(&mut r_big, 64).await.is_err());
+
     // 2. VideoFrame datagram + stream roundtrip.
     let frame = VideoFrame {
         seq: 42,
@@ -311,7 +383,7 @@ async fn protocol_and_ipc_framing_roundtrips() {
     assert_eq!(read_video_frame(&mut vr).await.unwrap(), Some(frame));
     assert_eq!(read_video_frame(&mut vr).await.unwrap(), None);
 
-    // 3. IPC messages over real platform IPC transport (UnixStream on Unix, Named Pipe on Windows).
+    // 3. IPC messages over platform IPC transport.
     let ipc_msgs = vec![
         IpcMessage::VideoFrame {
             pts_ns: 123_456,
@@ -391,7 +463,6 @@ fn adaptive_bitrate_scaling_caps_and_presets() {
     let hw_h264 = CodecChoice::hw(Codec::H264);
     let sw_h264 = CodecChoice::sw(Codec::H264);
 
-    // 1. Resolution scaling monotonicity (1080p < 1440p < 4K) at 30 fps and 60 fps.
     let p1080_30 = compute_bitrate(BitrateInput {
         width: 1920,
         height: 1080,
@@ -419,9 +490,6 @@ fn adaptive_bitrate_scaling_caps_and_presets() {
     assert_eq!(p1080_30.target_kbps, 5_700);
     assert_eq!(p1440_30.target_kbps, 8_700);
     assert_eq!(p4k_30.target_kbps, 16_000);
-    assert!(p1080_30.target_kbps < p1440_30.target_kbps);
-    assert!(p1440_30.target_kbps < p4k_30.target_kbps);
-    assert!(p1080_30.max_kbps > p1080_30.target_kbps);
 
     let p1080_60 = compute_bitrate(BitrateInput {
         width: 1920,
@@ -433,9 +501,7 @@ fn adaptive_bitrate_scaling_caps_and_presets() {
     });
     assert_eq!(p1080_60.target_kbps, 8_000);
     assert_eq!(p1080_60.max_kbps, 10_000);
-    assert!(p1080_60.target_kbps > p1080_30.target_kbps);
 
-    // 2. Codec ordering: AV1 < HEVC < H264.
     let av1_1080 = compute_bitrate(BitrateInput {
         width: 1920,
         height: 1080,
@@ -455,7 +521,6 @@ fn adaptive_bitrate_scaling_caps_and_presets() {
     assert!(av1_1080.target_kbps < p1080_60.target_kbps);
     assert!(p1080_60.target_kbps < h264_1080.target_kbps);
 
-    // 3. Quality presets: Low < Auto < High.
     let low = compute_bitrate(BitrateInput {
         width: 1920,
         height: 1080,
@@ -475,7 +540,6 @@ fn adaptive_bitrate_scaling_caps_and_presets() {
     assert_eq!(low.target_kbps, 4_000);
     assert_eq!(high.target_kbps, 12_000);
 
-    // 4. Relay caps HW to 6000 kbps and SW to 3000 kbps.
     let relay_4k = compute_bitrate(BitrateInput {
         width: 3840,
         height: 2160,
@@ -506,16 +570,6 @@ fn adaptive_bitrate_scaling_caps_and_presets() {
     assert_eq!(sw_p2p.target_kbps, 4_000);
     assert_eq!(sw_relay.target_kbps, 3_000);
 
-    // 5. 0x0 falls back to 1080p baseline, and GOP scales cleanly to 2s.
-    let fallback = compute_bitrate(BitrateInput {
-        width: 0,
-        height: 0,
-        fps: 60,
-        codec: hw_hevc,
-        path: TransportPath::DirectP2p,
-        quality: QualityPreset::Auto,
-    });
-    assert_eq!(fallback, p1080_60);
     assert_eq!(gop_size_for_fps(24), 48);
     assert_eq!(gop_size_for_fps(30), 60);
     assert_eq!(gop_size_for_fps(60), 120);

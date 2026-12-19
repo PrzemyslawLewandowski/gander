@@ -16,9 +16,9 @@ use gander_core::bitrate::{MAX_USER_FPS, MIN_USER_FPS, QualityPreset, TransportP
 use gander_core::codec::{Capabilities, CodecChoice, NegotiatedCodecs, missing_hw_warning};
 use gander_core::config::{AppConfig, load_or_create_secret_key};
 use gander_core::ipc::StreamInfo;
-use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode};
+use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode, PeerDialSpec};
 use gander_core::paths::AppPaths;
-use gander_core::storage::ChatStore;
+use gander_core::storage::{ChatMessage, ChatStore};
 use n0_future::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -61,13 +61,13 @@ pub struct ActivePeerShare {
 pub struct App {
     pub paths: AppPaths,
     pub config: AppConfig,
-    pub store: ChatStore,
+    pub active_peer: Option<EndpointId>,
+    pub store: Option<ChatStore>,
     pub p2p: P2pHandle,
     pub worker: VideoWorkerManager,
     pub local_caps: Capabilities,
     pub conn_state: ConnState,
     pub codecs: NegotiatedCodecs,
-    pub peer_supports_share_tuning: bool,
     pub peer_share: Option<ActivePeerShare>,
     pub session_quality: QualityPreset,
     pub session_fps: Option<u32>,
@@ -86,6 +86,14 @@ pub struct App {
 }
 
 impl App {
+    pub fn outbox_len(&self) -> usize {
+        self.store.as_ref().map_or(0, ChatStore::outbox_len)
+    }
+
+    pub fn messages(&self) -> &[ChatMessage] {
+        self.store.as_ref().map_or(&[], ChatStore::messages)
+    }
+
     pub fn active_command_matches(&self) -> Vec<&'static SlashCommand> {
         if self.cmd_popup_dismissed {
             return Vec::new();
@@ -137,16 +145,36 @@ impl App {
     }
 
     fn pair_peer(&mut self, peer_id: EndpointId) {
-        if let Err(e) = self.config.set_peer_id(&self.paths, peer_id) {
+        let local_id = self.p2p.local_id();
+        if self.config.find_contact(peer_id).is_none()
+            && let Err(e) = self
+                .config
+                .add_contact(&self.paths, local_id, peer_id, None, None)
+        {
             self.push_notice(
                 NoticeLevel::Error,
                 format!("Failed to save config.toml: {e}"),
             );
             return;
         }
+        let _ = self.config.set_active_contact(&self.paths, Some(peer_id));
+        match ChatStore::open_for_peer(&self.paths, peer_id) {
+            Ok(store) => {
+                self.timeline = (0..store.messages().len()).map(TimelineItem::Chat).collect();
+                self.store = Some(store);
+            }
+            Err(e) => {
+                self.push_notice(
+                    NoticeLevel::Error,
+                    format!("Failed opening chat store: {e}"),
+                );
+                return;
+            }
+        }
+        self.active_peer = Some(peer_id);
         self.rejected_peers.retain(|id| *id != peer_id);
         self.clear_unauthorized_notice();
-        self.p2p.set_peer(Some(peer_id));
+        self.p2p.add_peer(peer_id, None);
         self.push_notice(
             NoticeLevel::Info,
             format!("Saved peer {peer_id} and connecting..."),
@@ -155,12 +183,18 @@ impl App {
     }
 
     fn flush_outbox(&mut self) {
-        let pending = self.store.pending_outbox();
+        let Some(peer_id) = self.active_peer else {
+            return;
+        };
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let pending = store.pending_outbox();
         if pending.is_empty() {
             return;
         }
         for msg in pending {
-            let _ = self.p2p.send_chat(msg.id, msg.ts, msg.body);
+            let _ = self.p2p.send_chat(peer_id, msg.id, msg.ts, msg.body);
         }
     }
 
@@ -401,7 +435,10 @@ impl App {
                 }
                 ParsedCommand::Copy => self.copy_latest().await,
                 ParsedCommand::Stats => {
-                    let s = self.p2p.stats();
+                    let s = self
+                        .active_peer
+                        .map(|pid| self.p2p.stats(pid))
+                        .unwrap_or_default();
                     let dgram_mtu = s
                         .max_datagram_size
                         .map(|m| format!("{m} B"))
@@ -468,13 +505,23 @@ impl App {
         }
 
         // Regular chat message: always persist to JSONL & Outbox first, then transmit if online.
-        match self.store.append_outgoing(trimmed.to_string()) {
+        let Some(peer_id) = self.active_peer else {
+            self.push_notice(
+                NoticeLevel::Warning,
+                "No contact configured yet. Add one with `/add-peer <id>` or `gander --add <id> [alias]`.",
+            );
+            return;
+        };
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        match store.append_outgoing(trimmed.to_string()) {
             Ok(msg) => {
-                let idx = self.store.messages().len() - 1;
+                let idx = store.messages().len() - 1;
                 self.timeline.push(TimelineItem::Chat(idx));
                 self.scroll_from_bottom = 0;
                 if self.conn_state != ConnState::Offline {
-                    let _ = self.p2p.send_chat(msg.id, msg.ts, msg.body);
+                    let _ = self.p2p.send_chat(peer_id, msg.id, msg.ts, msg.body);
                 }
             }
             Err(e) => {
@@ -484,7 +531,7 @@ impl App {
     }
 
     async fn copy_latest(&mut self) {
-        let Some(latest) = self.store.latest_message() else {
+        let Some(latest) = self.store.as_ref().and_then(ChatStore::latest_message) else {
             self.set_toast("No messages to copy");
             return;
         };
@@ -518,6 +565,9 @@ impl App {
             self.push_notice(NoticeLevel::Warning, "Cannot share screen while offline.");
             return;
         }
+        let Some(peer_id) = self.active_peer else {
+            return;
+        };
 
         let Some(tx_codec) = self.codecs.tx else {
             self.push_notice(
@@ -532,7 +582,7 @@ impl App {
         let had_peer_share = self.peer_share.take().is_some();
         if self.worker.mode() == ShareMode::Viewing || had_peer_share {
             self.worker.stop().await;
-            let _ = self.p2p.send_stop_share();
+            let _ = self.p2p.send_stop_share(peer_id);
         }
 
         let fps = self.effective_tx_fps(tx_codec);
@@ -552,7 +602,7 @@ impl App {
             .await
         {
             Ok(()) => {
-                let _ = self.p2p.send_start_share(tx_codec, fps, 0, 0);
+                let _ = self.p2p.send_start_share(peer_id, tx_codec, fps, 0, 0);
                 let hint = if cfg!(target_os = "linux") {
                     " (check Wayland screen picker if prompted)"
                 } else {
@@ -612,13 +662,8 @@ impl App {
         if self.worker.mode() == ShareMode::Viewing || self.peer_share.is_some() {
             if self.conn_state == ConnState::Offline {
                 self.push_notice(NoticeLevel::Warning, "Cannot adjust peer quality while offline.");
-            } else if !self.peer_supports_share_tuning {
-                self.push_notice(
-                    NoticeLevel::Warning,
-                    "Peer is running an older version without remote tuning; ask them to run /quality.",
-                );
-            } else {
-                let _ = self.p2p.send_share_tuning(Some(preset), None);
+            } else if let Some(peer_id) = self.active_peer {
+                let _ = self.p2p.send_share_tuning(peer_id, Some(preset), None);
                 self.push_notice(
                     NoticeLevel::Info,
                     format!("Requested peer share quality: {preset}."),
@@ -687,18 +732,13 @@ impl App {
             }
         };
 
-        // If viewing peer's share, forward the request over STREAM_CONTROL when supported.
+        // If viewing peer's share, forward the request over STREAM_CONTROL.
         if self.worker.mode() == ShareMode::Viewing || self.peer_share.is_some() {
             if self.conn_state == ConnState::Offline {
                 self.push_notice(NoticeLevel::Warning, "Cannot adjust peer framerate while offline.");
-            } else if !self.peer_supports_share_tuning {
-                self.push_notice(
-                    NoticeLevel::Warning,
-                    "Peer is running an older version without remote tuning; ask them to run /fps.",
-                );
-            } else {
+            } else if let Some(peer_id) = self.active_peer {
                 let wire_fps = parsed.unwrap_or(0);
-                let _ = self.p2p.send_share_tuning(None, Some(wire_fps));
+                let _ = self.p2p.send_share_tuning(peer_id, None, Some(wire_fps));
                 let label = parsed
                     .map(|n| format!("{n} fps"))
                     .unwrap_or_else(|| "auto".to_string());
@@ -850,7 +890,9 @@ impl App {
             .await
         {
             Ok(()) => {
-                let _ = self.p2p.send_request_keyframe();
+                if let Some(peer_id) = self.active_peer {
+                    let _ = self.p2p.send_request_keyframe(peer_id);
+                }
                 self.push_notice(
                     NoticeLevel::Info,
                     format!(
@@ -881,8 +923,10 @@ impl App {
         if prev != ShareMode::Idle {
             self.worker.stop().await;
         }
-        if notify_peer {
-            let _ = self.p2p.send_stop_share();
+        if notify_peer
+            && let Some(peer_id) = self.active_peer
+        {
+            let _ = self.p2p.send_stop_share(peer_id);
         }
         let label = match prev {
             ShareMode::Sharing => "Stopped screen sharing.",
@@ -894,11 +938,13 @@ impl App {
 
     async fn handle_net_event(&mut self, ev: NetEvent) {
         match ev {
-            NetEvent::ConnStateChanged(state) => {
+            NetEvent::ConnStateChanged { peer_id, state } => {
+                if self.active_peer != Some(peer_id) {
+                    return;
+                }
                 self.conn_state = state;
                 if state == ConnState::Offline {
                     self.codecs = NegotiatedCodecs::default();
-                    self.peer_supports_share_tuning = false;
                     self.tx_stream_info = None;
                     let had_peer_share = self.peer_share.take().is_some();
                     if self.worker.mode() != ShareMode::Idle {
@@ -917,22 +963,44 @@ impl App {
                     self.worker.set_transport_path(TransportPath::from(state));
                 }
             }
-            NetEvent::PeerCapabilities {
-                supports_share_tuning,
+            NetEvent::SessionReady {
+                peer_id,
+                codecs,
+                ..
             } => {
-                self.peer_supports_share_tuning = supports_share_tuning;
-            }
-            NetEvent::SessionReady(codecs) => {
+                let _ = self.config.clear_pending_invite_token(&self.paths, peer_id);
+                if self.active_peer != Some(peer_id) {
+                    return;
+                }
                 self.codecs = codecs;
                 self.clear_unauthorized_notice();
                 self.flush_outbox();
             }
-            NetEvent::IncomingChat { id, ts, body } => {
-                match self.store.receive_incoming(id, ts, body.clone()) {
+            NetEvent::IncomingChat {
+                peer_id,
+                id,
+                ts,
+                body,
+            } => {
+                if self.active_peer != Some(peer_id) {
+                    if let Ok(mut bg_store) = ChatStore::open_for_peer(&self.paths, peer_id)
+                        && let Ok((is_new, ack_ts)) = bg_store.receive_incoming(id, ts, body.clone())
+                    {
+                        let _ = self.p2p.send_ack(peer_id, id, ack_ts);
+                        if is_new && !self.terminal_focused {
+                            send_notification_async(&body);
+                        }
+                    }
+                    return;
+                }
+                let Some(store) = self.store.as_mut() else {
+                    return;
+                };
+                match store.receive_incoming(id, ts, body.clone()) {
                     Ok((is_new, ack_ts)) => {
-                        let _ = self.p2p.send_ack(id, ack_ts);
+                        let _ = self.p2p.send_ack(peer_id, id, ack_ts);
                         if is_new {
-                            let idx = self.store.messages().len() - 1;
+                            let idx = store.messages().len() - 1;
                             self.timeline.push(TimelineItem::Chat(idx));
                             if !self.terminal_focused {
                                 send_notification_async(&body);
@@ -947,13 +1015,50 @@ impl App {
                     }
                 }
             }
-            NetEvent::AckReceived { id, ts } => {
-                if let Err(e) = self.store.mark_acked(id, ts) {
+            NetEvent::AckReceived { peer_id, id, ts } => {
+                if self.active_peer != Some(peer_id) {
+                    if let Ok(mut bg_store) = ChatStore::open_for_peer(&self.paths, peer_id) {
+                        let _ = bg_store.mark_acked(id, ts);
+                    }
+                    return;
+                }
+                if let Some(store) = self.store.as_mut()
+                    && let Err(e) = store.mark_acked(id, ts)
+                {
                     self.push_notice(NoticeLevel::Error, format!("Failed recording Ack: {e}"));
                 }
             }
-            NetEvent::PeerStartedShare { codec, fps, .. } => {
-                // One-way takeover: if we were sharing, stop TX and switch to RX viewer.
+            NetEvent::PeerOfferedShare {
+                peer_id,
+                codec,
+                fps,
+            } => {
+                if self.active_peer == Some(peer_id) {
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        format!("Peer offered screen share ({codec} @ {fps} fps)."),
+                    );
+                }
+            }
+            NetEvent::PeerAcceptedShare { peer_id } => {
+                if self.active_peer == Some(peer_id) {
+                    self.push_notice(NoticeLevel::Info, "Peer accepted screen share.");
+                }
+            }
+            NetEvent::PeerDeclinedShare { peer_id } => {
+                if self.active_peer == Some(peer_id) {
+                    self.push_notice(NoticeLevel::Info, "Peer declined screen share.");
+                }
+            }
+            NetEvent::PeerStartedShare {
+                peer_id,
+                codec,
+                fps,
+                ..
+            } => {
+                if self.active_peer != Some(peer_id) {
+                    return;
+                }
                 if self.worker.mode() == ShareMode::Sharing {
                     self.push_notice(
                         NoticeLevel::Info,
@@ -961,7 +1066,7 @@ impl App {
                     );
                 }
                 self.tx_stream_info = None;
-                self.p2p.reset_stats();
+                self.p2p.reset_stats(peer_id);
                 match self
                     .worker
                     .start(
@@ -976,7 +1081,7 @@ impl App {
                 {
                     Ok(()) => {
                         self.peer_share = Some(ActivePeerShare { codec, fps });
-                        let _ = self.p2p.send_request_keyframe();
+                        let _ = self.p2p.send_request_keyframe(peer_id);
                         self.push_notice(
                             NoticeLevel::Info,
                             format!("Viewing peer screen ({codec} @ {fps} fps)."),
@@ -984,7 +1089,7 @@ impl App {
                     }
                     Err(e) => {
                         self.peer_share = None;
-                        let _ = self.p2p.send_stop_share();
+                        let _ = self.p2p.send_stop_share(peer_id);
                         self.push_notice(
                             NoticeLevel::Error,
                             format!("Failed starting viewer worker: {e}"),
@@ -992,7 +1097,10 @@ impl App {
                     }
                 }
             }
-            NetEvent::PeerStoppedShare => {
+            NetEvent::PeerStoppedShare { peer_id } => {
+                if self.active_peer != Some(peer_id) {
+                    return;
+                }
                 let had_peer_share = self.peer_share.take().is_some();
                 let was_active = self.worker.mode() != ShareMode::Idle || had_peer_share;
                 if self.worker.mode() != ShareMode::Idle {
@@ -1002,11 +1110,17 @@ impl App {
                     self.push_notice(NoticeLevel::Info, "Peer stopped screen sharing.");
                 }
             }
-            NetEvent::KeyframeRequested => {
-                self.worker.request_keyframe().await;
+            NetEvent::KeyframeRequested { peer_id } => {
+                if self.active_peer == Some(peer_id) {
+                    self.worker.request_keyframe().await;
+                }
             }
-            NetEvent::PeerRequestedTuning { quality, fps } => {
-                if self.worker.mode() == ShareMode::Sharing {
+            NetEvent::PeerRequestedTuning {
+                peer_id,
+                quality,
+                fps,
+            } => {
+                if self.active_peer == Some(peer_id) && self.worker.mode() == ShareMode::Sharing {
                     if let Some(preset) = quality {
                         self.apply_local_quality(preset, true);
                     }
@@ -1024,12 +1138,17 @@ impl App {
                     }
                 }
             }
-            NetEvent::IncomingVideoFrame(frame) => {
-                self.worker
-                    .send_frame_to_viewer(frame.pts_ns, frame.flags, frame.data)
-                    .await;
+            NetEvent::IncomingVideoFrame { peer_id, frame } => {
+                if self.active_peer == Some(peer_id) {
+                    self.worker
+                        .send_frame_to_viewer(frame.pts_ns, frame.flags, frame.data)
+                        .await;
+                }
             }
-            NetEvent::UnauthorizedAttempt(remote) => {
+            NetEvent::ContactRequest {
+                peer_id: remote,
+                display_name,
+            } => {
                 if self.rejected_peers.contains(&remote)
                     || self.pending_unauthorized_peer == Some(remote)
                 {
@@ -1037,16 +1156,38 @@ impl App {
                 }
                 self.clear_unauthorized_notice();
                 self.pending_unauthorized_peer = Some(remote);
+                let who = match display_name {
+                    Some(name) => format!("'{name}' ({remote})"),
+                    None => remote.to_string(),
+                };
                 self.push_tagged_notice(
                     NoticeLevel::Warning,
                     NoticeTag::UnauthorizedPeer,
                     format!(
-                        "Unauthorized connection from {remote}. Run /accept-peer to pair or /reject-peer to ignore."
+                        "Incoming contact request from {who}. Run /accept-peer to pair or /reject-peer to ignore."
                     ),
                 );
             }
-            NetEvent::StatusNotice(msg) => {
-                self.push_notice(NoticeLevel::Warning, msg);
+            NetEvent::InviteRedeemed {
+                peer_id,
+                label,
+                display_name,
+            } => {
+                let preferred = label.as_deref().or(display_name.as_deref());
+                let local_id = self.p2p.local_id();
+                if self.config.find_contact(peer_id).is_none() {
+                    let _ = self
+                        .config
+                        .add_contact(&self.paths, local_id, peer_id, preferred, None);
+                }
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!("Peer {peer_id} joined via invite."),
+                );
+            }
+            NetEvent::BlockedAttempt(_) => {}
+            NetEvent::StatusNotice { message, .. } => {
+                self.push_notice(NoticeLevel::Warning, message);
             }
         }
     }
@@ -1059,8 +1200,10 @@ impl App {
                 flags,
                 data,
             } => {
-                if self.worker.is_current_gen(worker_gen) {
-                    self.p2p.send_video_frame(pts_ns, flags, data).await;
+                if self.worker.is_current_gen(worker_gen)
+                    && let Some(peer_id) = self.active_peer
+                {
+                    self.p2p.send_video_frame(peer_id, pts_ns, flags, data).await;
                 }
             }
             WorkerEvent::StreamInfo { worker_gen, info } => {
@@ -1099,8 +1242,10 @@ impl App {
                     let was_sharing = self.worker.mode() == ShareMode::Sharing;
                     self.tx_stream_info = None;
                     self.worker.stop().await;
-                    if was_sharing {
-                        let _ = self.p2p.send_stop_share();
+                    if was_sharing
+                        && let Some(peer_id) = self.active_peer
+                    {
+                        let _ = self.p2p.send_stop_share(peer_id);
                     }
                 }
             }
@@ -1112,28 +1257,47 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
     paths.ensure_dirs()?;
     let secret_key = load_or_create_secret_key(&paths)?;
     let config = AppConfig::load_or_init(&paths)?;
-    let peer_id = config.peer_id()?;
-    let store = ChatStore::open(paths.history_jsonl_path())?;
+
+    let peers: Vec<PeerDialSpec> = config
+        .parsed_contacts()
+        .into_iter()
+        .map(|(peer_id, entry)| PeerDialSpec {
+            peer_id,
+            invite_token: entry.pending_invite_token.clone(),
+        })
+        .collect();
+    let active_peer = config
+        .active_contact_id()
+        .or_else(|| peers.first().map(|p| p.peer_id));
+    let blocked_peers = config.parsed_blocked_peers();
+    let store = match active_peer {
+        Some(pid) => Some(ChatStore::open_for_peer(&paths, pid)?),
+        None => None,
+    };
 
     // Probe hardware/software GStreamer codecs via ephemeral `gander-video-worker --probe`.
     let local_caps = probe_capabilities().await;
 
     let (p2p, mut net_rx) = P2pNode::spawn(P2pConfig {
         secret_key,
-        peer_id,
+        peers,
+        blocked_peers,
+        display_name: config.display_name.clone(),
         local_caps: local_caps.clone(),
         video_config: config.video.clone(),
         use_n0_preset: true,
         relay_mode: None,
         enable_mdns: true,
+        invite_verifier: None,
     })
     .await?;
 
     let (worker, mut worker_rx) = VideoWorkerManager::new(paths.clone());
 
-    let mut timeline: Vec<TimelineItem> = (0..store.messages().len())
-        .map(TimelineItem::Chat)
-        .collect();
+    let mut timeline: Vec<TimelineItem> = store
+        .as_ref()
+        .map(|s| (0..s.messages().len()).map(TimelineItem::Chat).collect())
+        .unwrap_or_default();
 
     if let Some(warning) = missing_hw_warning(&local_caps) {
         timeline.push(TimelineItem::Notice {
@@ -1143,12 +1307,12 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
         });
     }
 
-    if peer_id.is_none() {
+    if active_peer.is_none() {
         timeline.push(TimelineItem::Notice {
             level: NoticeLevel::Info,
             tag: NoticeTag::General,
             text: format!(
-                "No peer configured yet. Your EndpointId: {}\nPair using `/add-peer <peer_id>` or `gander --add-peer <peer_id>`.",
+                "No contacts configured yet. Your EndpointId: {}\nAdd a contact using `/add-peer <peer_id>` or `gander --add <peer_id> [alias]`.",
                 p2p.local_id()
             ),
         });
@@ -1157,13 +1321,13 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
     let mut app = App {
         paths,
         config,
+        active_peer,
         store,
         p2p,
         worker,
         local_caps,
         conn_state: ConnState::Offline,
         codecs: NegotiatedCodecs::default(),
-        peer_supports_share_tuning: false,
         peer_share: None,
         session_quality: QualityPreset::Auto,
         session_fps: None,
@@ -1286,6 +1450,7 @@ mod tests {
     use super::*;
     use gander_core::SecretKey;
     use gander_core::config::VideoConfig;
+    use std::collections::HashSet;
     use tempfile::TempDir;
 
     async fn test_app(tmp: &TempDir) -> App {
@@ -1297,16 +1462,18 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let secret_key = SecretKey::generate();
         let config = AppConfig::load_or_init(&paths).unwrap();
-        let store = ChatStore::open(paths.history_jsonl_path()).unwrap();
         let local_caps = Capabilities::default();
         let (p2p, _rx) = P2pNode::spawn(P2pConfig {
             secret_key,
-            peer_id: None,
+            peers: Vec::new(),
+            blocked_peers: HashSet::new(),
+            display_name: None,
             local_caps: local_caps.clone(),
             video_config: VideoConfig::default(),
             use_n0_preset: false,
             relay_mode: None,
             enable_mdns: false,
+            invite_verifier: None,
         })
         .await
         .unwrap();
@@ -1315,13 +1482,13 @@ mod tests {
         App {
             paths,
             config,
-            store,
+            active_peer: None,
+            store: None,
             p2p,
             worker,
             local_caps,
             conn_state: ConnState::Offline,
             codecs: NegotiatedCodecs::default(),
-            peer_supports_share_tuning: false,
             peer_share: None,
             session_quality: QualityPreset::Auto,
             session_fps: None,
@@ -1362,11 +1529,17 @@ mod tests {
         let rogue_id = SecretKey::generate().public();
         let friend_id = SecretKey::generate().public();
 
-        // Repeated unauthorized attempts from the same peer produce only ONE warning.
-        app.handle_net_event(NetEvent::UnauthorizedAttempt(rogue_id))
-            .await;
-        app.handle_net_event(NetEvent::UnauthorizedAttempt(rogue_id))
-            .await;
+        // Repeated contact requests from the same peer produce only ONE warning.
+        app.handle_net_event(NetEvent::ContactRequest {
+            peer_id: rogue_id,
+            display_name: None,
+        })
+        .await;
+        app.handle_net_event(NetEvent::ContactRequest {
+            peer_id: rogue_id,
+            display_name: None,
+        })
+        .await;
         assert_eq!(unauthorized_notice_count(&app), 1);
         assert_eq!(app.pending_unauthorized_peer, Some(rogue_id));
 
@@ -1377,8 +1550,11 @@ mod tests {
         assert_eq!(app.rejected_peers, vec![rogue_id]);
 
         // Further attempts from the rejected peer stay muted.
-        app.handle_net_event(NetEvent::UnauthorizedAttempt(rogue_id))
-            .await;
+        app.handle_net_event(NetEvent::ContactRequest {
+            peer_id: rogue_id,
+            display_name: None,
+        })
+        .await;
         assert_eq!(unauthorized_notice_count(&app), 0);
 
         app.execute_input("/rejected-peers").await;
@@ -1387,15 +1563,19 @@ mod tests {
             TimelineItem::Notice { text, .. } if text.contains(&rogue_id.to_string())
         )));
 
-        // New peer attempt shows warning once, and `/accept-peer` pairs it & clears the warning.
-        app.handle_net_event(NetEvent::UnauthorizedAttempt(friend_id))
-            .await;
+        // New peer request shows warning once, and `/accept-peer` pairs it & clears the warning.
+        app.handle_net_event(NetEvent::ContactRequest {
+            peer_id: friend_id,
+            display_name: Some("friend".into()),
+        })
+        .await;
         assert_eq!(unauthorized_notice_count(&app), 1);
 
         app.execute_input("/accept-peer").await;
         assert_eq!(unauthorized_notice_count(&app), 0);
         assert_eq!(app.pending_unauthorized_peer, None);
-        assert_eq!(app.config.peer_id().unwrap(), Some(friend_id));
+        assert_eq!(app.active_peer, Some(friend_id));
+        assert!(app.config.find_contact(friend_id).is_some());
 
         // `/pick-screen` removes any saved wayland_token cleanly.
         let tok_path = app.paths.wayland_token_path();
@@ -1413,6 +1593,8 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let mut app = test_app(&tmp).await;
+        let peer_id = SecretKey::generate().public();
+        app.active_peer = Some(peer_id);
         app.conn_state = ConnState::DirectP2p;
 
         // `/view` before peer shares reports cleanly.
@@ -1448,9 +1630,13 @@ mod tests {
             "closing viewer window must keep peer_share active so /view can reopen it"
         );
         assert!(
-            !app.timeline
-                .iter()
-                .any(|item| matches!(item, TimelineItem::Notice { level: NoticeLevel::Error, .. })),
+            !app.timeline.iter().any(|item| matches!(
+                item,
+                TimelineItem::Notice {
+                    level: NoticeLevel::Error,
+                    ..
+                }
+            )),
             "closing viewer window must not emit an Error notice"
         );
         assert!(app.timeline.iter().any(|item| matches!(
@@ -1468,7 +1654,8 @@ mod tests {
 
         // `PeerStoppedShare` while viewer is closed also clears `peer_share` and notifies user.
         app.peer_share = Some(share);
-        app.handle_net_event(NetEvent::PeerStoppedShare).await;
+        app.handle_net_event(NetEvent::PeerStoppedShare { peer_id })
+            .await;
         assert_eq!(app.peer_share, None);
         assert!(app.timeline.iter().any(|item| matches!(
             item,
@@ -1481,8 +1668,11 @@ mod tests {
 
         // Disconnect (`ConnState::Offline`) also clears `peer_share`.
         app.peer_share = Some(share);
-        app.handle_net_event(NetEvent::ConnStateChanged(ConnState::Offline))
-            .await;
+        app.handle_net_event(NetEvent::ConnStateChanged {
+            peer_id,
+            state: ConnState::Offline,
+        })
+        .await;
         assert_eq!(app.peer_share, None);
 
         app.p2p.shutdown().await;
@@ -1494,6 +1684,8 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let mut app = test_app(&tmp).await;
+        let peer_id = SecretKey::generate().public();
+        app.active_peer = Some(peer_id);
         app.conn_state = ConnState::DirectP2p;
 
         // Defaults: 30 fps config, auto quality, no fps override.
@@ -1517,28 +1709,11 @@ mod tests {
         app.execute_input("/fps auto").await;
         assert_eq!(app.session_fps, None);
 
-        // Viewer side without `peer_supports_share_tuning` warns politely instead of failing.
+        // Viewer side forwards tuning requests natively in gander/2.
         app.peer_share = Some(ActivePeerShare {
             codec: CodecChoice::hw(Codec::Hevc),
             fps: 30,
         });
-        app.peer_supports_share_tuning = false;
-        app.execute_input("/quality high").await;
-        assert!(app.timeline.iter().any(|item| matches!(
-            item,
-            TimelineItem::Notice {
-                level: NoticeLevel::Warning,
-                text,
-                ..
-            } if text.contains("older version")
-        )));
-
-        // Once peer advertises tuning capability, viewer requests forward cleanly.
-        app.handle_net_event(NetEvent::PeerCapabilities {
-            supports_share_tuning: true,
-        })
-        .await;
-        assert!(app.peer_supports_share_tuning);
         app.execute_input("/fps 60").await;
         assert!(app.timeline.iter().any(|item| matches!(
             item,
@@ -1590,11 +1765,13 @@ mod tests {
                 if text.contains("TX encode: 2560x1440 @ 30 fps | auto 8700 kbps (peak 10900, qvbr, p2p)")
         )));
 
-        // Disconnect clears `tx_stream_info` and `peer_supports_share_tuning`.
-        app.handle_net_event(NetEvent::ConnStateChanged(ConnState::Offline))
-            .await;
+        // Disconnect clears `tx_stream_info`.
+        app.handle_net_event(NetEvent::ConnStateChanged {
+            peer_id,
+            state: ConnState::Offline,
+        })
+        .await;
         assert!(app.tx_stream_info.is_none());
-        assert!(!app.peer_supports_share_tuning);
 
         app.p2p.shutdown().await;
     }
