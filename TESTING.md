@@ -56,11 +56,12 @@ XDG_CONFIG_HOME=/tmp/gander-b XDG_DATA_HOME=/tmp/gander-b ./target/release/gande
 ```
 
 ### What to verify
-- **Offline Outbox Queue**: Start only Terminal 1, send messages while Terminal 2 is closed (shows `○ Offline │ Outbox: N` and `…`), then start Terminal 2 and watch them auto-deliver (`● Connected P2P │ Outbox: 0` and `✓`).
-- **Slash-Command Matcher**: Type `/` to filter (`/share`, `/stop`, `/id`, `/add-peer <id>`, `/copy`, `/stats`, `/help`, `/quit`), navigate with `Up`/`Down`, `Tab` to complete, `Enter` to run, `Esc` to dismiss.
-- **Screen Sharing & One-Way Takeover**: Press `Ctrl+S` (or `/share`) on Peer A to share (Wayland portal picker saves `wayland_token` on first run), verify Peer B opens fullscreen `waylandsink`, press `Ctrl+S` on Peer B to take over, and check `/stats`.
+- **Offline Outbox Queue**: Start only Terminal 1, send messages while Terminal 2 is closed (shows `○ bob (Offline) │ Outbox: N` and `…`), then start Terminal 2 and watch them auto-deliver (`● bob (P2P) │ Outbox: 0` and `✓`).
+- **Multi-Contact Switching (`/to`, `/to -`, `/unread`)**: Add a third profile (`/tmp/gander-c`) to Terminal 1 (`gander --add "$ID_C" carol` or `/add <id> carol`), message from both Terminal 2 and Terminal 3, verify `[+N: alias]` top-bar badge + transient toast, test `/to` fuzzy modal, `/to <query>`, `/to -`, and `/unread`.
+- **Slash-Command Matcher**: Type `/` to filter (`/to`, `/unread`, `/share`, `/view`, `/decline`, `/stop`, `/id`, `/add`, `/copy`, `/stats`, `/help`, `/quit`), navigate with `Up`/`Down`, `Tab` to complete, `Enter` to run, `Esc` to dismiss.
+- **Call-Style Screen Sharing**: Press `Ctrl+S` (or `/share`) on Peer A to ring Peer B (`[RINGING bob]`), verify Peer B sees `[CALL: alice]` + bottom `[Accept & View]`/`[Decline]` prompt (without hijacking fullscreen or background chats), accept or decline, test closing viewer + `/view` reopen without re-ringing, and check `/stats`.
 - **Clipboard (`Ctrl+Y` / `/copy`)**: Copies the first URL in the latest message (or the full message if no URL) via `wl-copy` (Linux), `pbcopy` (macOS), or the Win32 clipboard API (Windows).
-- **Desktop Notifications**: Unfocus Terminal 1 and send a message from Terminal 2 (`notify-send` on Linux, `osascript` on macOS, Windows Toast notifications on Windows 11).
+- **Desktop Notifications**: Unfocus Terminal 1 and send a message or share offer from Terminal 2 (`gander · bob` via `notify-send` on Linux, `osascript` on macOS, Windows Toast notifications on Windows 11).
 
 ### Clean up local test profiles
 

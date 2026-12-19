@@ -8,3 +8,4 @@ pub mod protocol;
 pub mod storage;
 
 pub use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
+pub use uuid::Uuid;

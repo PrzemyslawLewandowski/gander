@@ -130,7 +130,12 @@ async fn pipe_to_command(program: &str, args: &[&str], input: &str) -> Result<()
 }
 
 /// Fire-and-forget native desktop notification when the terminal is unfocused.
-pub fn send_notification_async(body: &str) {
+pub fn send_notification_async(title: &str, body: &str) {
+    let clean_title: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(80)
+        .collect();
     let preview: String = body
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -141,7 +146,7 @@ pub fn send_notification_async(body: &str) {
         #[cfg(target_os = "linux")]
         {
             let _ = Command::new("notify-send")
-                .args(["--app-name=gander", "gander", &preview])
+                .args(["--app-name=gander", &clean_title, &preview])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -151,8 +156,10 @@ pub fn send_notification_async(body: &str) {
 
         #[cfg(target_os = "macos")]
         {
-            let escaped = preview.replace('\\', "\\\\").replace('"', "\\\"");
-            let script = format!("display notification \"{escaped}\" with title \"gander\"");
+            let esc_body = preview.replace('\\', "\\\\").replace('"', "\\\"");
+            let esc_title = clean_title.replace('\\', "\\\\").replace('"', "\\\"");
+            let script =
+                format!("display notification \"{esc_body}\" with title \"{esc_title}\"");
             let _ = Command::new("osascript")
                 .args(["-e", &script])
                 .stdin(Stdio::null())
@@ -165,19 +172,22 @@ pub fn send_notification_async(body: &str) {
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let xml_escaped = preview
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;");
+            let escape_xml = |s: &str| {
+                s.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&apos;")
+            };
+            let title_escaped = escape_xml(&clean_title);
+            let xml_escaped = escape_xml(&preview);
             // PowerShell single-quoted string literal: only single quotes need doubling,
             // and `&apos;` contains none, keeping the payload safe from shell interpolation.
             let ps_script = format!(
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
                  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
                  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-                 $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">gander</text><text id=\"2\">{xml_escaped}</text></binding></visual></toast>'); \
+                 $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{title_escaped}</text><text id=\"2\">{xml_escaped}</text></binding></visual></toast>'); \
                  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
                  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
             );

@@ -52,25 +52,30 @@ flowchart LR
    - Stream #1 (reliable `bi` stream, opened first): `PeerHello` (`caps`, optional `display_name`, optional `invite_token`), `ChatMsg`, `Ack`, `OfferShare`, `AcceptShare`, `DeclineShare`, `StartShare`, `StopShare`, `RequestKeyframe`, `ShareTuning`.
    - Stream #2 (dedicated video stream, opened/accepted only **after** peer authorization) + QUIC Datagram fast-path for small frames: avoids QUIC-level head-of-line blocking on chat while isolating per-peer `TransportStats`.
    - Blocked peers are dropped immediately at the QUIC accept layer (`BlockedAttempt`); unknown non-blocked peers undergo a rate-limited bounded `PeerHello` peek without leaking local `PeerHello` or opening `STREAM_VIDEO`.
-5. **One-Way Screen Sharing with Automatic Takeover**:
-   - At most **one** active screen share at a time (at most one `gander-video-worker` process per machine).
-   - If Peer A is sharing and Peer B is watching, triggering share on Peer B closes B's RX viewer, starts B's TX worker, and sends `StartShare`; Peer A automatically stops its TX worker and spawns its RX viewer.
-6. **CLI & TUI Slash Commands (with live matching)**:
+5. **Call-Style Screen Sharing with Multi-Contact Isolation**:
+   - At most **one** active screen share at a time (at most one `gander-video-worker` process per machine, strictly bound to `active_video_peer`).
+   - Screen sharing requires explicit recipient consent (`OfferShare` → `AcceptShare`/`DeclineShare` → `StartShare`) with a 60-second ring timeout — no video capture or fullscreen viewer starts until accepted.
+   - Incoming share offers show `[CALL: <alias>]` in the status bar, fire unfocused desktop notifications, and pop an `agy`-style bottom call prompt (`[Accept & View]` / `[Decline]`) when focused with an empty input box without interrupting typing or hijacking background chats.
+   - Once accepted, closing the viewer window keeps the share alive so `/view` reopens it immediately without re-ringing; `/stop` ends the share cleanly.
+6. **CLI & TUI Slash Commands (with live matching & bottom modals)**:
    - Shell CLI: `gander --id` prints local `EndpointId` and exits; `gander --add <endpoint_id> [alias]` validates & saves a contact to `~/.config/gander/config.toml`; `gander --contacts` lists saved contacts.
    - Inside the TUI, typing `/` opens a compact inline command matcher directly above the input box (live prefix/substring filtering, `Up`/`Down` to select, `Tab` to complete, `Enter` to run, `Esc` to dismiss):
-     - `/share` — start / stop screen sharing (takeover if currently viewing)
-     - `/view` — reopen peer's shared screen viewer window
-     - `/stop` — stop sharing or close active viewer
+     - `/to [name|-]` — open `agy`-style bottom fuzzy contact modal (urgency-sorted: calls → requests → active shares → unreads → previous → online → offline), jump directly on exact/unambiguous match, or bounce back to previous contact with `/to -`
+     - `/unread` — jump straight to next contact with an incoming share offer or unread messages
+     - `/share` — offer screen share to active contact, or cancel/stop active share
+     - `/view [alias]` — accept an incoming screen-share offer or reopen peer's active screen viewer
+     - `/decline [alias]` — decline an incoming screen-share offer
+     - `/stop` — cancel outgoing share ring, stop sharing, or end peer's screen share
      - `/pick-screen` — clear saved Wayland screen selection and re-prompt picker
      - `/quality <low|auto|high>` — adjust share bitrate quality multiplier (`0.5×` / `1.0×` / `1.5×`, bidirectional)
      - `/fps <15|30|60|auto>` — adjust share framerate for the session (bidirectional; seamless TX worker restart)
-     - `/id` — display local `EndpointId`
-     - `/add-peer <id>` — save peer `EndpointId` to `config.toml` and connect live
+     - `/id` — display and copy local `EndpointId`
+     - `/add <id> [alias]` — add a contact by `EndpointId` and connect live
      - `/copy` — copy latest message (or URL in it) to clipboard
      - `/stats` — show live video transport & TX encode metrics (datagram vs stream, FPS, bitrate, drops, caps)
      - `/help` — show commands & shortcuts
      - `/quit` — exit cleanly
-   - Keyboard shortcuts (`Ctrl+S`, `Ctrl+Y`, `Ctrl+Q`/`Ctrl+C`) remain active as fast aliases.
+   - Existing keyboard shortcuts (`Ctrl+S`, `Ctrl+Y`, `Ctrl+U`, `Ctrl+Q`/`Ctrl+C`) remain active without adding extra keybinding clutter.
 
 ---
 
@@ -103,10 +108,11 @@ flowchart LR
 
 ### `crates/tui` (`gander-tui`, binary `gander`)
 - `src/main.rs` — CLI (`--id`, `--add <id> [alias]`, `--contacts`, `--headless`) + TUI bootstrap.
-- `src/app.rs` — event loop (`crossterm` + `P2pNode` + `VideoWorkerHandle`), `/` live-matching command palette, one-way takeover logic.
-- `src/ui.rs` — minimalist 3-row `ratatui` layout + inline `/` matcher popup.
-- `src/platform.rs` — clipboard (`wl-copy`/`pbcopy`) + focus-aware notifications (`notify-send`/`osascript`).
-- `src/worker.rs` *(M4)* — `--probe` runner + single active `gander-video-worker` UDS lifecycle manager.
+- `src/app.rs` — event loop (`crossterm` + `P2pNode` + `VideoWorkerManager`), per-contact `ContactViewState` & drafts, `/to` & `/unread` switching, call-style screen-share state machine & `active_video_peer` isolation.
+- `src/modal.rs` — shared `agy`-style bottom-anchored modal primitives (`ContactPickerState` with fuzzy subsequence scoring & urgency sort, `ConfirmModalState`).
+- `src/ui.rs` — minimalist 4-row `ratatui` layout with zero-extra-row background badges, `● alias > ` prompt, padded alias columns, inline `/` matcher, and bottom modals.
+- `src/platform.rs` — clipboard (`wl-copy`/`pbcopy`/Win32) + titled focus-aware notifications (`gander · <alias>`).
+- `src/worker.rs` — `--probe` runner + single active `gander-video-worker` UDS/Named Pipe lifecycle manager.
 
 ### `crates/video-worker` (`gander-video-worker`, binary `gander-video-worker`) *(M4)*
 - `src/main.rs` — CLI (`--probe`, `--bench`, `--mode tx|rx`).

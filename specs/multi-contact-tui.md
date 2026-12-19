@@ -1,6 +1,6 @@
 # Multi-Contact TUI: `/to` Fuzzy Modal, `/unread` & Call-Style Screen Sharing
 
-- **Status**: `Proposed`
+- **Status**: `Implemented`
 - **Related Crates**: `gander-tui`
 - **Depends On**: `specs/multi-contact-core.md` (Session 2 of 4 in the multi-contact roadmap)
 

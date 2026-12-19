@@ -1,6 +1,7 @@
 mod app;
 mod commands;
 mod headless;
+mod modal;
 mod platform;
 mod ui;
 mod worker;
@@ -180,7 +181,25 @@ mod tests {
     fn slash_command_matching_and_parsing() {
         // Bare `/` returns all commands.
         let all = matching_commands("/");
-        assert_eq!(all.len(), 15);
+        assert_eq!(all.len(), 18);
+
+        let t_matches: Vec<&str> = matching_commands("/t").into_iter().map(|c| c.name).collect();
+        assert_eq!(
+            t_matches,
+            vec![
+                "/to",
+                "/stop",
+                "/quality",
+                "/accept-peer",
+                "/reject-peer",
+                "/rejected-peers",
+                "/stats",
+                "/quit"
+            ]
+        );
+
+        let u_matches: Vec<&str> = matching_commands("/u").into_iter().map(|c| c.name).collect();
+        assert_eq!(u_matches, vec!["/unread", "/quality", "/quit"]);
 
         let v_matches: Vec<&str> = matching_commands("/v").into_iter().map(|c| c.name).collect();
         assert_eq!(v_matches, vec!["/view"]);
@@ -199,23 +218,20 @@ mod tests {
             ]
         );
 
-        // Substring match works too (e.g. `/peer` matches all peer commands).
-        let peer_matches: Vec<&str> = matching_commands("/peer")
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
-        assert_eq!(
-            peer_matches,
-            vec!["/add-peer", "/accept-peer", "/reject-peer", "/rejected-peers"]
-        );
-
         // Once arguments start (whitespace present), popup closes.
-        assert!(matching_commands("/add-peer abc").is_empty());
+        assert!(matching_commands("/add abc").is_empty());
         assert!(matching_commands("hello").is_empty());
 
         // Parsing checks.
+        assert_eq!(parse_command("/to"), Some(ParsedCommand::To("")));
+        assert_eq!(parse_command("/to bob"), Some(ParsedCommand::To("bob")));
+        assert_eq!(parse_command("/to -"), Some(ParsedCommand::To("-")));
+        assert_eq!(parse_command("/unread"), Some(ParsedCommand::Unread));
         assert_eq!(parse_command("/share"), Some(ParsedCommand::Share));
-        assert_eq!(parse_command("/view"), Some(ParsedCommand::View));
+        assert_eq!(parse_command("/view"), Some(ParsedCommand::View("")));
+        assert_eq!(parse_command("/view bob"), Some(ParsedCommand::View("bob")));
+        assert_eq!(parse_command("/decline"), Some(ParsedCommand::Decline("")));
+        assert_eq!(parse_command("/decline bob"), Some(ParsedCommand::Decline("bob")));
         assert_eq!(parse_command("/stop"), Some(ParsedCommand::Stop));
         assert_eq!(parse_command("/pick-screen"), Some(ParsedCommand::PickScreen));
         assert_eq!(parse_command("/quality low"), Some(ParsedCommand::Quality("low")));
@@ -224,8 +240,8 @@ mod tests {
         assert_eq!(parse_command("/fps auto"), Some(ParsedCommand::Fps("auto")));
         assert_eq!(parse_command("/id"), Some(ParsedCommand::Id));
         assert_eq!(
-            parse_command("/add-peer  xyz123 "),
-            Some(ParsedCommand::AddPeer("xyz123"))
+            parse_command("/add  xyz123 alice "),
+            Some(ParsedCommand::Add("xyz123 alice"))
         );
         assert_eq!(parse_command("/accept-peer"), Some(ParsedCommand::AcceptPeer("")));
         assert_eq!(parse_command("/reject-peer"), Some(ParsedCommand::RejectPeer));

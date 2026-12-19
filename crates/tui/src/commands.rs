@@ -3,7 +3,7 @@
 pub struct SlashCommand {
     /// Command token including leading `/`, e.g. `"/share"`.
     pub name: &'static str,
-    /// Display usage string, e.g. `"/add-peer <id>"`.
+    /// Display usage string, e.g. `"/add <id> [alias]"`.
     pub usage: &'static str,
     /// Short one-line description shown in the matcher popup.
     pub description: &'static str,
@@ -13,21 +13,39 @@ pub struct SlashCommand {
 
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
+        name: "/to",
+        usage: "/to [name|-]",
+        description: "Open fuzzy contact switcher (or jump to name / previous '-')",
+        needs_arg: false,
+    },
+    SlashCommand {
+        name: "/unread",
+        usage: "/unread",
+        description: "Jump to next contact with incoming share or unread messages",
+        needs_arg: false,
+    },
+    SlashCommand {
         name: "/share",
         usage: "/share",
-        description: "Start or stop screen sharing (takes over if viewing)",
+        description: "Offer screen share to active contact, or stop/cancel share",
         needs_arg: false,
     },
     SlashCommand {
         name: "/view",
-        usage: "/view",
-        description: "Reopen peer's shared screen viewer window",
+        usage: "/view [alias]",
+        description: "Accept incoming screen share or reopen peer's screen viewer",
+        needs_arg: false,
+    },
+    SlashCommand {
+        name: "/decline",
+        usage: "/decline [alias]",
+        description: "Decline an incoming screen-share offer",
         needs_arg: false,
     },
     SlashCommand {
         name: "/stop",
         usage: "/stop",
-        description: "Stop sharing or end peer's screen share",
+        description: "Cancel outgoing share ring, stop sharing, or end peer's share",
         needs_arg: false,
     },
     SlashCommand {
@@ -51,31 +69,31 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/id",
         usage: "/id",
-        description: "Show your local EndpointId",
+        description: "Show and copy your local EndpointId",
         needs_arg: false,
     },
     SlashCommand {
-        name: "/add-peer",
-        usage: "/add-peer <id>",
-        description: "Save peer EndpointId to config.toml and connect",
+        name: "/add",
+        usage: "/add <id> [alias]",
+        description: "Add a contact by EndpointId and connect",
         needs_arg: true,
     },
     SlashCommand {
         name: "/accept-peer",
         usage: "/accept-peer [id]",
-        description: "Pair with incoming unauthorized peer and clear warning",
+        description: "Pair with incoming contact request and clear warning",
         needs_arg: false,
     },
     SlashCommand {
         name: "/reject-peer",
         usage: "/reject-peer",
-        description: "Dismiss & ignore incoming unauthorized peer for this session",
+        description: "Dismiss & ignore incoming contact request for this session",
         needs_arg: false,
     },
     SlashCommand {
         name: "/rejected-peers",
         usage: "/rejected-peers",
-        description: "List rejected unauthorized peer IDs from this session",
+        description: "List rejected peer IDs from this session",
         needs_arg: false,
     },
     SlashCommand {
@@ -139,14 +157,17 @@ pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
 /// Parsed command execution target when the user presses Enter on a `/` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand<'a> {
+    To(&'a str),
+    Unread,
     Share,
-    View,
+    View(&'a str),
+    Decline(&'a str),
     Stop,
     PickScreen,
     Quality(&'a str),
     Fps(&'a str),
     Id,
-    AddPeer(&'a str),
+    Add(&'a str),
     AcceptPeer(&'a str),
     RejectPeer,
     RejectedPeers,
@@ -168,14 +189,17 @@ pub fn parse_command(input: &str) -> Option<ParsedCommand<'_>> {
     let arg = parts.next().map(str::trim).unwrap_or("");
 
     let parsed = match cmd.to_ascii_lowercase().as_str() {
+        "/to" => ParsedCommand::To(arg),
+        "/unread" => ParsedCommand::Unread,
         "/share" => ParsedCommand::Share,
-        "/view" => ParsedCommand::View,
+        "/view" => ParsedCommand::View(arg),
+        "/decline" => ParsedCommand::Decline(arg),
         "/stop" => ParsedCommand::Stop,
         "/pick-screen" => ParsedCommand::PickScreen,
         "/quality" => ParsedCommand::Quality(arg),
         "/fps" => ParsedCommand::Fps(arg),
         "/id" => ParsedCommand::Id,
-        "/add-peer" => ParsedCommand::AddPeer(arg),
+        "/add" => ParsedCommand::Add(arg),
         "/accept-peer" => ParsedCommand::AcceptPeer(arg),
         "/reject-peer" => ParsedCommand::RejectPeer,
         "/rejected-peers" => ParsedCommand::RejectedPeers,

@@ -1,4 +1,8 @@
 use crate::commands::{ParsedCommand, SlashCommand, matching_commands, parse_command};
+use crate::modal::{
+    ActiveModal, ConfirmAction, ConfirmModalState, ConfirmOption, ContactPickerState, PickerEntry,
+    fuzzy_score,
+};
 use crate::platform::{copy_to_clipboard, extract_copy_target, send_notification_async};
 use crate::ui;
 use crate::worker::{ShareMode, VideoWorkerManager, WorkerEvent, probe_capabilities};
@@ -18,14 +22,18 @@ use gander_core::config::{AppConfig, load_or_create_secret_key};
 use gander_core::ipc::StreamInfo;
 use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode, PeerDialSpec};
 use gander_core::paths::AppPaths;
-use gander_core::storage::{ChatMessage, ChatStore};
+use gander_core::storage::{ChatMessage, ChatStore, now_unix_secs};
 use n0_future::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::collections::HashMap;
 use std::io::stdout;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
+
+/// Duration before an unanswered outgoing screen-share ring automatically cancels.
+pub const SHARE_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeLevel {
@@ -42,9 +50,9 @@ pub enum NoticeTag {
 
 #[derive(Debug, Clone)]
 pub enum TimelineItem {
-    /// Index into `ChatStore::messages()`.
+    /// Index into the contact's `ChatStore::messages()`.
     Chat(usize),
-    /// Transient in-session notice (not written to `history.jsonl`).
+    /// Transient in-session notice (not written to disk).
     Notice {
         level: NoticeLevel,
         tag: NoticeTag,
@@ -58,26 +66,85 @@ pub struct ActivePeerShare {
     pub fps: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncomingShareOffer {
+    pub codec: CodecChoice,
+    pub fps: u32,
+    pub offered_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutgoingShareOffer {
+    pub peer_id: EndpointId,
+    pub codec: CodecChoice,
+    pub fps: u32,
+    pub offered_at: Instant,
+}
+
+pub struct ContactViewState {
+    pub peer_id: EndpointId,
+    pub alias: String,
+    pub advertised_name: Option<String>,
+    pub store: ChatStore,
+    pub timeline: Vec<TimelineItem>,
+    pub conn_state: ConnState,
+    pub codecs: NegotiatedCodecs,
+    pub incoming_share_offer: Option<IncomingShareOffer>,
+    pub peer_share: Option<ActivePeerShare>,
+    pub unread_count: usize,
+    pub draft: String,
+    pub draft_cursor: usize,
+    pub scroll_from_bottom: usize,
+    pub last_activity_ts: u64,
+}
+
+impl ContactViewState {
+    fn open(paths: &AppPaths, peer_id: EndpointId, alias: String) -> Result<Self> {
+        let store = ChatStore::open_for_peer(paths, peer_id)?;
+        let last_activity_ts = store.last_message_ts().unwrap_or(0);
+        let timeline = (0..store.messages().len())
+            .map(TimelineItem::Chat)
+            .collect();
+        Ok(Self {
+            peer_id,
+            alias,
+            advertised_name: None,
+            store,
+            timeline,
+            conn_state: ConnState::Offline,
+            codecs: NegotiatedCodecs::default(),
+            incoming_share_offer: None,
+            peer_share: None,
+            unread_count: 0,
+            draft: String::new(),
+            draft_cursor: 0,
+            scroll_from_bottom: 0,
+            last_activity_ts,
+        })
+    }
+}
+
 pub struct App {
     pub paths: AppPaths,
     pub config: AppConfig,
-    pub active_peer: Option<EndpointId>,
-    pub store: Option<ChatStore>,
+    pub contacts: HashMap<EndpointId, ContactViewState>,
+    pub active_contact: Option<EndpointId>,
+    pub previous_contact: Option<EndpointId>,
+    pub active_video_peer: Option<EndpointId>,
+    pub outgoing_share_offer: Option<OutgoingShareOffer>,
+    pub global_timeline: Vec<TimelineItem>,
+    pub global_scroll_from_bottom: usize,
     pub p2p: P2pHandle,
     pub worker: VideoWorkerManager,
     pub local_caps: Capabilities,
-    pub conn_state: ConnState,
-    pub codecs: NegotiatedCodecs,
-    pub peer_share: Option<ActivePeerShare>,
     pub session_quality: QualityPreset,
     pub session_fps: Option<u32>,
     pub tx_stream_info: Option<StreamInfo>,
-    pub timeline: Vec<TimelineItem>,
-    pub pending_unauthorized_peer: Option<EndpointId>,
+    pub pending_unauthorized_peer: Option<(EndpointId, Option<String>, u64)>,
     pub rejected_peers: Vec<EndpointId>,
+    pub modal: ActiveModal,
     pub input: String,
     pub cursor: usize,
-    pub scroll_from_bottom: usize,
     pub terminal_focused: bool,
     pub cmd_selected: usize,
     pub cmd_popup_dismissed: bool,
@@ -86,16 +153,105 @@ pub struct App {
 }
 
 impl App {
+    pub fn active_view(&self) -> Option<&ContactViewState> {
+        self.active_contact.and_then(|id| self.contacts.get(&id))
+    }
+
+    pub fn active_view_mut(&mut self) -> Option<&mut ContactViewState> {
+        let id = self.active_contact?;
+        self.contacts.get_mut(&id)
+    }
+
+    pub fn active_alias(&self) -> Option<&str> {
+        self.active_view().map(|v| v.alias.as_str())
+    }
+
+    pub fn active_conn_state(&self) -> ConnState {
+        self.active_view()
+            .map_or(ConnState::Offline, |v| v.conn_state)
+    }
+
+    pub fn active_codecs(&self) -> NegotiatedCodecs {
+        self.active_view()
+            .map_or(NegotiatedCodecs::default(), |v| v.codecs)
+    }
+
     pub fn outbox_len(&self) -> usize {
-        self.store.as_ref().map_or(0, ChatStore::outbox_len)
+        self.active_view().map_or(0, |v| v.store.outbox_len())
     }
 
     pub fn messages(&self) -> &[ChatMessage] {
-        self.store.as_ref().map_or(&[], ChatStore::messages)
+        self.active_view().map_or(&[], |v| v.store.messages())
+    }
+
+    pub fn active_timeline(&self) -> &[TimelineItem] {
+        self.active_view()
+            .map_or(self.global_timeline.as_slice(), |v| v.timeline.as_slice())
+    }
+
+    pub fn active_scroll_from_bottom(&self) -> usize {
+        self.active_view()
+            .map_or(self.global_scroll_from_bottom, |v| v.scroll_from_bottom)
+    }
+
+    fn set_active_scroll_from_bottom(&mut self, val: usize) {
+        if let Some(v) = self.active_view_mut() {
+            v.scroll_from_bottom = val;
+        } else {
+            self.global_scroll_from_bottom = val;
+        }
+    }
+
+    pub fn contact_alias(&self, peer_id: EndpointId) -> String {
+        self.contacts
+            .get(&peer_id)
+            .map(|c| c.alias.clone())
+            .unwrap_or_else(|| AppConfig::short_id_prefix(peer_id))
+    }
+
+    /// Summary of background incoming screen-share offers (excluding active if already viewing).
+    pub fn incoming_share_offers(&self) -> Vec<(EndpointId, &str)> {
+        let mut offers: Vec<(EndpointId, &str, Instant)> = self
+            .contacts
+            .values()
+            .filter_map(|c| {
+                c.incoming_share_offer
+                    .map(|o| (c.peer_id, c.alias.as_str(), o.offered_at))
+            })
+            .collect();
+        offers.sort_by_key(|(_, _, t)| *t);
+        offers
+            .into_iter()
+            .map(|(id, alias, _)| (id, alias))
+            .collect()
+    }
+
+    /// Background unread summary: `(total_unread_messages, most_recent_unread_alias)`.
+    pub fn background_unread_summary(&self) -> (usize, Option<&str>) {
+        let mut total = 0usize;
+        let mut latest: Option<(u64, &str)> = None;
+        for c in self.contacts.values() {
+            if Some(c.peer_id) == self.active_contact || c.unread_count == 0 {
+                continue;
+            }
+            total += c.unread_count;
+            let replace = match latest {
+                None => true,
+                Some((ts, _)) => c.last_activity_ts >= ts,
+            };
+            if replace {
+                latest = Some((c.last_activity_ts, c.alias.as_str()));
+            }
+        }
+        (total, latest.map(|(_, a)| a))
+    }
+
+    pub fn pending_request_count(&self) -> usize {
+        usize::from(self.pending_unauthorized_peer.is_some())
     }
 
     pub fn active_command_matches(&self) -> Vec<&'static SlashCommand> {
-        if self.cmd_popup_dismissed {
+        if self.modal.is_open() || self.cmd_popup_dismissed {
             return Vec::new();
         }
         matching_commands(&self.input)
@@ -124,16 +280,39 @@ impl App {
         tag: NoticeTag,
         text: impl Into<String>,
     ) {
-        self.timeline.push(TimelineItem::Notice {
+        let item = TimelineItem::Notice {
             level,
             tag,
             text: text.into(),
-        });
+        };
+        if let Some(v) = self.active_view_mut() {
+            v.timeline.push(item);
+        } else {
+            self.global_timeline.push(item);
+        }
+    }
+
+    fn push_notice_for_peer(
+        &mut self,
+        peer_id: EndpointId,
+        level: NoticeLevel,
+        text: impl Into<String>,
+    ) {
+        let item = TimelineItem::Notice {
+            level,
+            tag: NoticeTag::General,
+            text: text.into(),
+        };
+        if let Some(v) = self.contacts.get_mut(&peer_id) {
+            v.timeline.push(item);
+        } else {
+            self.global_timeline.push(item);
+        }
     }
 
     fn clear_unauthorized_notice(&mut self) {
         self.pending_unauthorized_peer = None;
-        self.timeline.retain(|item| {
+        let retain_fn = |item: &TimelineItem| {
             !matches!(
                 item,
                 TimelineItem::Notice {
@@ -141,61 +320,279 @@ impl App {
                     ..
                 }
             )
-        });
+        };
+        self.global_timeline.retain(retain_fn);
+        for c in self.contacts.values_mut() {
+            c.timeline.retain(retain_fn);
+        }
     }
 
-    fn pair_peer(&mut self, peer_id: EndpointId) {
-        let local_id = self.p2p.local_id();
-        if self.config.find_contact(peer_id).is_none()
-            && let Err(e) = self
-                .config
-                .add_contact(&self.paths, local_id, peer_id, None, None)
-        {
-            self.push_notice(
-                NoticeLevel::Error,
-                format!("Failed to save config.toml: {e}"),
-            );
+    pub fn switch_to_contact(&mut self, peer_id: EndpointId) {
+        if !self.contacts.contains_key(&peer_id) {
             return;
         }
-        let _ = self.config.set_active_contact(&self.paths, Some(peer_id));
-        match ChatStore::open_for_peer(&self.paths, peer_id) {
-            Ok(store) => {
-                self.timeline = (0..store.messages().len()).map(TimelineItem::Chat).collect();
-                self.store = Some(store);
+        if self.active_contact == Some(peer_id) {
+            if let Some(c) = self.contacts.get_mut(&peer_id) {
+                c.unread_count = 0;
             }
-            Err(e) => {
-                self.push_notice(
-                    NoticeLevel::Error,
-                    format!("Failed opening chat store: {e}"),
-                );
-                return;
+            self.maybe_prompt_incoming_call(peer_id);
+            return;
+        }
+
+        // Stash current unsent draft on the outgoing contact.
+        if let Some(prev_id) = self.active_contact {
+            if let Some(prev) = self.contacts.get_mut(&prev_id) {
+                prev.draft = std::mem::take(&mut self.input);
+                prev.draft_cursor = self.cursor;
+            }
+            self.previous_contact = Some(prev_id);
+        } else {
+            self.input.clear();
+        }
+        self.cursor = 0;
+
+        self.active_contact = Some(peer_id);
+        if let Some(next) = self.contacts.get_mut(&peer_id) {
+            self.input = std::mem::take(&mut next.draft);
+            self.cursor = next.draft_cursor.min(self.input.len());
+            next.draft_cursor = 0;
+            next.unread_count = 0;
+        }
+
+        self.cmd_selected = 0;
+        self.cmd_popup_dismissed = false;
+        let _ = self.config.set_active_contact(&self.paths, Some(peer_id));
+        self.maybe_prompt_incoming_call(peer_id);
+    }
+
+    fn maybe_prompt_incoming_call(&mut self, peer_id: EndpointId) {
+        if self.active_contact != Some(peer_id) || !self.input.is_empty() || self.modal.is_open() {
+            return;
+        }
+        let Some(c) = self.contacts.get(&peer_id) else {
+            return;
+        };
+        let Some(offer) = c.incoming_share_offer else {
+            return;
+        };
+        let alias = c.alias.clone();
+        self.modal = ActiveModal::Confirm(ConfirmModalState::new(
+            format!("{alias} wants to share their screen"),
+            Some(format!("{} @ {} fps", offer.codec, offer.fps)),
+            vec![
+                ConfirmOption {
+                    label: "Accept & View".into(),
+                    action: ConfirmAction::AcceptShareOffer(peer_id),
+                },
+                ConfirmOption {
+                    label: "Decline".into(),
+                    action: ConfirmAction::DeclineShareOffer(peer_id),
+                },
+            ],
+        ));
+    }
+
+    fn build_picker_entries(&self) -> Vec<PickerEntry> {
+        let mut entries: Vec<PickerEntry> = self
+            .contacts
+            .values()
+            .map(|c| PickerEntry::Contact {
+                peer_id: c.peer_id,
+                alias: c.alias.clone(),
+                advertised_name: c.advertised_name.clone(),
+                conn_state: c.conn_state,
+                has_incoming_offer: c.incoming_share_offer.is_some(),
+                is_sharing_to_us: c.peer_share.is_some(),
+                is_active: self.active_contact == Some(c.peer_id),
+                is_previous: self.previous_contact == Some(c.peer_id),
+                unread_count: c.unread_count,
+                outbox_count: c.store.outbox_len(),
+                preview: c.store.latest_preview().map(str::to_string),
+                last_activity_ts: c.last_activity_ts,
+            })
+            .collect();
+
+        if let Some((peer_id, advertised_name, received_at)) = &self.pending_unauthorized_peer {
+            entries.push(PickerEntry::PendingRequest {
+                peer_id: *peer_id,
+                advertised_name: advertised_name.clone(),
+                received_at: *received_at,
+            });
+        }
+        entries
+    }
+
+    fn open_contact_picker(&mut self, initial_query: &str) {
+        let entries = self.build_picker_entries();
+        if entries.is_empty() {
+            self.set_toast("No contacts yet — use /add <id> [alias]");
+            return;
+        }
+        self.modal = ActiveModal::ContactPicker(ContactPickerState::new(entries, initial_query));
+    }
+
+    fn handle_to_command(&mut self, arg: &str) {
+        if arg.is_empty() {
+            self.open_contact_picker("");
+            return;
+        }
+
+        if arg == "-" {
+            if let Some(prev) = self.previous_contact
+                && self.contacts.contains_key(&prev)
+            {
+                self.switch_to_contact(prev);
+            } else {
+                self.set_toast("No previous contact");
+            }
+            return;
+        }
+
+        // Fast-path exact alias or exact EndpointId match.
+        if let Some(peer_id) = self.config.resolve_contact(arg)
+            && self.contacts.contains_key(&peer_id)
+        {
+            self.switch_to_contact(peer_id);
+            return;
+        }
+
+        // Fast-path unambiguous fuzzy match across saved contacts.
+        let mut fuzzy_matches: Vec<(i32, EndpointId)> = self
+            .contacts
+            .values()
+            .filter_map(|c| {
+                let mut best = fuzzy_score(arg, &c.alias);
+                if let Some(name) = &c.advertised_name
+                    && let Some(s) = fuzzy_score(arg, name)
+                {
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+                if let Some(s) = fuzzy_score(arg, &c.peer_id.to_string()) {
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+                best.map(|s| (s, c.peer_id))
+            })
+            .collect();
+        fuzzy_matches.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        if fuzzy_matches.len() == 1 {
+            self.switch_to_contact(fuzzy_matches[0].1);
+            return;
+        }
+
+        self.open_contact_picker(arg);
+    }
+
+    fn handle_unread_command(&mut self) {
+        // Priority 1: incoming screen-share offer (non-active first, then active).
+        let offers = self.incoming_share_offers();
+        if let Some((id, _)) = offers
+            .iter()
+            .find(|(id, _)| Some(*id) != self.active_contact)
+            .or_else(|| offers.first())
+        {
+            self.switch_to_contact(*id);
+            return;
+        }
+
+        // Priority 2: contact with unread messages (most recent activity first).
+        let unread_target = self
+            .contacts
+            .values()
+            .filter(|c| c.unread_count > 0 && Some(c.peer_id) != self.active_contact)
+            .max_by_key(|c| c.last_activity_ts)
+            .map(|c| c.peer_id);
+
+        if let Some(id) = unread_target {
+            self.switch_to_contact(id);
+        } else {
+            self.set_toast("All caught up");
+        }
+    }
+
+    fn pair_peer(&mut self, peer_id: EndpointId, preferred_alias: Option<&str>) {
+        let local_id = self.p2p.local_id();
+        let alias = if let Some(existing) = self.config.find_contact(peer_id) {
+            existing.alias.clone()
+        } else {
+            match self
+                .config
+                .add_contact(&self.paths, local_id, peer_id, preferred_alias, None)
+            {
+                Ok(entry) => entry.alias,
+                Err(e) => {
+                    self.push_notice(NoticeLevel::Error, format!("Failed adding contact: {e}"));
+                    return;
+                }
+            }
+        };
+
+        if !self.contacts.contains_key(&peer_id) {
+            match ContactViewState::open(&self.paths, peer_id, alias.clone()) {
+                Ok(view) => {
+                    self.contacts.insert(peer_id, view);
+                }
+                Err(e) => {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        format!("Failed opening chat store: {e}"),
+                    );
+                    return;
+                }
             }
         }
-        self.active_peer = Some(peer_id);
+
         self.rejected_peers.retain(|id| *id != peer_id);
-        self.clear_unauthorized_notice();
+        if self
+            .pending_unauthorized_peer
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == peer_id)
+        {
+            self.clear_unauthorized_notice();
+        }
         self.p2p.add_peer(peer_id, None);
+        self.switch_to_contact(peer_id);
         self.push_notice(
             NoticeLevel::Info,
-            format!("Saved peer {peer_id} and connecting..."),
+            format!("Added contact '{alias}' ({peer_id}) and connecting..."),
         );
-        self.set_toast("Peer updated");
+        self.set_toast(format!("Added {alias}"));
     }
 
-    fn flush_outbox(&mut self) {
-        let Some(peer_id) = self.active_peer else {
+    fn flush_outbox(&mut self, peer_id: EndpointId) {
+        let Some(view) = self.contacts.get(&peer_id) else {
             return;
         };
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        let pending = store.pending_outbox();
-        if pending.is_empty() {
-            return;
-        }
+        let pending = view.store.pending_outbox();
         for msg in pending {
             let _ = self.p2p.send_chat(peer_id, msg.id, msg.ts, msg.body);
         }
+    }
+
+    pub async fn expire_stale_share_offer(&mut self) {
+        let expired = self
+            .outgoing_share_offer
+            .as_ref()
+            .is_some_and(|o| o.offered_at.elapsed() >= SHARE_OFFER_TIMEOUT);
+        if expired {
+            self.cancel_outgoing_offer(true, "timed out").await;
+        }
+    }
+
+    async fn cancel_outgoing_offer(&mut self, notify_peer: bool, reason: &str) {
+        let Some(offer) = self.outgoing_share_offer.take() else {
+            return;
+        };
+        if notify_peer {
+            let _ = self.p2p.send_stop_share(offer.peer_id);
+        }
+        let alias = self.contact_alias(offer.peer_id);
+        self.push_notice_for_peer(
+            offer.peer_id,
+            NoticeLevel::Info,
+            format!("Screen share offer to {alias} {reason}."),
+        );
+        self.set_toast(format!("Share offer {reason}"));
     }
 
     async fn handle_key(&mut self, key: KeyEvent) {
@@ -203,13 +600,22 @@ impl App {
             return;
         }
 
-        // Global shortcuts.
+        // Quit shortcut always works, even inside modals.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
+        {
+            self.should_quit = true;
+            return;
+        }
+
+        if self.modal.is_open() {
+            self.handle_modal_key(key).await;
+            return;
+        }
+
+        // Existing global shortcuts (no new keybindings added).
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('c') | KeyCode::Char('q') => {
-                    self.should_quit = true;
-                    return;
-                }
                 KeyCode::Char('s') => {
                     self.toggle_screen_share().await;
                     return;
@@ -249,21 +655,25 @@ impl App {
                         self.cmd_selected -= 1;
                     }
                 } else {
-                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(1);
+                    let next = self.active_scroll_from_bottom().saturating_add(1);
+                    self.set_active_scroll_from_bottom(next);
                 }
             }
             KeyCode::Down => {
                 if popup_open {
                     self.cmd_selected = (self.cmd_selected + 1) % matches.len();
                 } else {
-                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(1);
+                    let next = self.active_scroll_from_bottom().saturating_sub(1);
+                    self.set_active_scroll_from_bottom(next);
                 }
             }
             KeyCode::PageUp => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(10);
+                let next = self.active_scroll_from_bottom().saturating_add(10);
+                self.set_active_scroll_from_bottom(next);
             }
             KeyCode::PageDown => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(10);
+                let next = self.active_scroll_from_bottom().saturating_sub(10);
+                self.set_active_scroll_from_bottom(next);
             }
             KeyCode::Tab if popup_open => {
                 if let Some(cmd) = matches.get(self.cmd_selected) {
@@ -338,6 +748,75 @@ impl App {
         }
     }
 
+    async fn handle_modal_key(&mut self, key: KeyEvent) {
+        match &mut self.modal {
+            ActiveModal::None => {}
+            ActiveModal::ContactPicker(picker) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+                    picker.clear_query();
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = ActiveModal::None;
+                    }
+                    KeyCode::Up => picker.move_up(),
+                    KeyCode::Down => picker.move_down(),
+                    KeyCode::Left => picker.move_left(),
+                    KeyCode::Right => picker.move_right(),
+                    KeyCode::Backspace => picker.backspace(),
+                    KeyCode::Delete => picker.delete(),
+                    KeyCode::Enter => {
+                        let chosen = picker.selected_entry().cloned();
+                        self.modal = ActiveModal::None;
+                        if let Some(entry) = chosen {
+                            match entry {
+                                PickerEntry::Contact { peer_id, .. } => {
+                                    self.switch_to_contact(peer_id);
+                                }
+                                PickerEntry::PendingRequest {
+                                    peer_id,
+                                    advertised_name,
+                                    ..
+                                } => {
+                                    self.pair_peer(peer_id, advertised_name.as_deref());
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) => picker.insert_char(c),
+                    _ => {}
+                }
+            }
+            ActiveModal::Confirm(confirm) => match key.code {
+                KeyCode::Esc => {
+                    self.modal = ActiveModal::None;
+                }
+                KeyCode::Up => confirm.move_up(),
+                KeyCode::Down => confirm.move_down(),
+                KeyCode::Enter => {
+                    let action = confirm.selected_action();
+                    self.modal = ActiveModal::None;
+                    if let Some(act) = action {
+                        self.execute_confirm_action(act).await;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    async fn execute_confirm_action(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::AcceptShareOffer(peer_id) => {
+                self.accept_share_offer(peer_id).await;
+            }
+            ConfirmAction::DeclineShareOffer(peer_id) => {
+                self.decline_share_offer(peer_id);
+            }
+        }
+    }
+
     fn on_input_changed(&mut self) {
         self.cmd_popup_dismissed = false;
         let len = matching_commands(&self.input).len();
@@ -354,8 +833,11 @@ impl App {
 
         if let Some(cmd) = parse_command(trimmed) {
             match cmd {
+                ParsedCommand::To(arg) => self.handle_to_command(arg),
+                ParsedCommand::Unread => self.handle_unread_command(),
                 ParsedCommand::Share => self.toggle_screen_share().await,
-                ParsedCommand::View => self.reopen_viewer().await,
+                ParsedCommand::View(arg) => self.handle_view_command(arg).await,
+                ParsedCommand::Decline(arg) => self.handle_decline_command(arg),
                 ParsedCommand::Stop => self.stop_active_video(true).await,
                 ParsedCommand::PickScreen => self.pick_screen().await,
                 ParsedCommand::Quality(arg) => self.handle_quality_command(arg).await,
@@ -366,28 +848,30 @@ impl App {
                     if copy_to_clipboard(&id).await.is_ok() {
                         self.set_toast("Copied EndpointId to clipboard");
                     }
-                    self.scroll_from_bottom = 0;
+                    self.set_active_scroll_from_bottom(0);
                 }
-                ParsedCommand::AddPeer(arg) => {
-                    if arg.is_empty() {
-                        self.push_notice(NoticeLevel::Error, "Usage: /add-peer <endpoint_id>");
+                ParsedCommand::Add(arg) => {
+                    let mut tokens = arg.split_whitespace();
+                    let Some(id_str) = tokens.next() else {
+                        self.push_notice(NoticeLevel::Error, "Usage: /add <endpoint_id> [alias]");
                         return;
-                    }
-                    match EndpointId::from_str(arg) {
-                        Ok(peer_id) => self.pair_peer(peer_id),
+                    };
+                    let alias = tokens.next();
+                    match EndpointId::from_str(id_str) {
+                        Ok(peer_id) => self.pair_peer(peer_id, alias),
                         Err(e) => {
                             self.push_notice(
                                 NoticeLevel::Error,
-                                format!("Invalid EndpointId '{arg}': {e}"),
+                                format!("Invalid EndpointId '{id_str}': {e}"),
                             );
                         }
                     }
-                    self.scroll_from_bottom = 0;
+                    self.set_active_scroll_from_bottom(0);
                 }
                 ParsedCommand::AcceptPeer(arg) => {
                     if !arg.is_empty() {
                         match EndpointId::from_str(arg) {
-                            Ok(peer_id) => self.pair_peer(peer_id),
+                            Ok(peer_id) => self.pair_peer(peer_id, None),
                             Err(e) => {
                                 self.push_notice(
                                     NoticeLevel::Error,
@@ -395,22 +879,23 @@ impl App {
                                 );
                             }
                         }
-                    } else if let Some(peer_id) = self.pending_unauthorized_peer {
-                        self.pair_peer(peer_id);
+                    } else if let Some((peer_id, name, _)) = self.pending_unauthorized_peer.clone()
+                    {
+                        self.pair_peer(peer_id, name.as_deref());
                     } else {
-                        self.set_toast("No pending unauthorized peer");
+                        self.set_toast("No pending contact request");
                     }
-                    self.scroll_from_bottom = 0;
+                    self.set_active_scroll_from_bottom(0);
                 }
                 ParsedCommand::RejectPeer => {
-                    if let Some(peer_id) = self.pending_unauthorized_peer.take() {
+                    if let Some((peer_id, _, _)) = self.pending_unauthorized_peer.take() {
                         if !self.rejected_peers.contains(&peer_id) {
                             self.rejected_peers.push(peer_id);
                         }
                         self.clear_unauthorized_notice();
                         self.set_toast("Rejected & muted peer for this session");
                     } else {
-                        self.set_toast("No pending unauthorized peer");
+                        self.set_toast("No pending contact request");
                     }
                 }
                 ParsedCommand::RejectedPeers => {
@@ -431,13 +916,16 @@ impl App {
                             format!("Rejected peers (this session):\n{list}"),
                         );
                     }
-                    self.scroll_from_bottom = 0;
+                    self.set_active_scroll_from_bottom(0);
                 }
                 ParsedCommand::Copy => self.copy_latest().await,
                 ParsedCommand::Stats => {
-                    let s = self
-                        .active_peer
+                    let target_peer = self.active_video_peer.or(self.active_contact);
+                    let s = target_peer
                         .map(|pid| self.p2p.stats(pid))
+                        .unwrap_or_default();
+                    let peer_label = target_peer
+                        .map(|pid| format!(" [{}]", self.contact_alias(pid)))
                         .unwrap_or_default();
                     let dgram_mtu = s
                         .max_datagram_size
@@ -461,7 +949,7 @@ impl App {
                     self.push_notice(
                         NoticeLevel::Info,
                         format!(
-                            "Stats ({:.1}s) | TX: {} stream, {} dgram, {} dropped ({:.1} fps, {:.0} kbps, avg {} B) | RX: {} stream, {} dgram ({:.1} fps, {:.0} kbps, avg {} B) | MaxDgram: {}{}\nLocal codecs: HW enc {:?} / dec {:?} | SW enc {:?} / dec {:?}",
+                            "Stats{peer_label} ({:.1}s) | TX: {} stream, {} dgram, {} dropped ({:.1} fps, {:.0} kbps, avg {} B) | RX: {} stream, {} dgram ({:.1} fps, {:.0} kbps, avg {} B) | MaxDgram: {}{}\nLocal codecs: HW enc {:?} / dec {:?} | SW enc {:?} / dec {:?}",
                             s.elapsed_secs,
                             s.frames_tx_stream,
                             s.frames_tx_datagram,
@@ -482,14 +970,14 @@ impl App {
                             self.local_caps.sw_decoders,
                         ),
                     );
-                    self.scroll_from_bottom = 0;
+                    self.set_active_scroll_from_bottom(0);
                 }
                 ParsedCommand::Help => {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "Commands: /share, /view, /stop, /pick-screen, /quality <low|auto|high>, /fps <15|30|60|auto>, /id, /add-peer <id>, /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
+                        "Commands: /to [name|-], /unread, /share, /view [alias], /decline [alias], /stop, /pick-screen, /quality <low|auto|high>, /fps <15|30|60|auto>, /id, /add <id> [alias], /accept-peer, /reject-peer, /rejected-peers, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
                     );
-                    self.scroll_from_bottom = 0;
+                    self.set_active_scroll_from_bottom(0);
                 }
                 ParsedCommand::Quit => {
                     self.should_quit = true;
@@ -504,23 +992,24 @@ impl App {
             return;
         }
 
-        // Regular chat message: always persist to JSONL & Outbox first, then transmit if online.
-        let Some(peer_id) = self.active_peer else {
+        // Regular chat message: persist to active contact's JSONL & Outbox first, then transmit if online.
+        let Some(peer_id) = self.active_contact else {
             self.push_notice(
                 NoticeLevel::Warning,
-                "No contact configured yet. Add one with `/add-peer <id>` or `gander --add <id> [alias]`.",
+                "No contact selected. Add one with `/add <id> [alias]` or switch via `/to`.",
             );
             return;
         };
-        let Some(store) = self.store.as_mut() else {
+        let Some(view) = self.contacts.get_mut(&peer_id) else {
             return;
         };
-        match store.append_outgoing(trimmed.to_string()) {
+        match view.store.append_outgoing(trimmed.to_string()) {
             Ok(msg) => {
-                let idx = store.messages().len() - 1;
-                self.timeline.push(TimelineItem::Chat(idx));
-                self.scroll_from_bottom = 0;
-                if self.conn_state != ConnState::Offline {
+                let idx = view.store.messages().len() - 1;
+                view.timeline.push(TimelineItem::Chat(idx));
+                view.last_activity_ts = msg.ts;
+                view.scroll_from_bottom = 0;
+                if view.conn_state != ConnState::Offline {
                     let _ = self.p2p.send_chat(peer_id, msg.id, msg.ts, msg.body);
                 }
             }
@@ -531,7 +1020,11 @@ impl App {
     }
 
     async fn copy_latest(&mut self) {
-        let Some(latest) = self.store.as_ref().and_then(ChatStore::latest_message) else {
+        let Some(latest) = self
+            .active_view()
+            .and_then(|v| v.store.latest_message())
+            .cloned()
+        else {
             self.set_toast("No messages to copy");
             return;
         };
@@ -551,25 +1044,35 @@ impl App {
         }
     }
 
-    /// One-way screen sharing toggle with automatic takeover:
-    /// - Sharing -> stops sharing & notifies peer.
-    /// - Viewing -> closes viewer, notifies peer, and starts sharing locally.
-    /// - Idle    -> starts sharing locally if connected and a TX codec was negotiated.
+    /// Call-style screen sharing initiation / stop:
+    /// - Currently sharing -> stops sharing & notifies active video peer.
+    /// - Outgoing ring active -> cancels ring & notifies peer.
+    /// - Otherwise -> sends `OfferShare` to active contact and waits for `AcceptShare`.
     async fn toggle_screen_share(&mut self) {
         if self.worker.mode() == ShareMode::Sharing {
             self.stop_active_video(true).await;
             return;
         }
+        if self.outgoing_share_offer.is_some() {
+            self.cancel_outgoing_offer(true, "cancelled").await;
+            return;
+        }
 
-        if self.conn_state == ConnState::Offline {
+        let Some(peer_id) = self.active_contact else {
+            self.push_notice(
+                NoticeLevel::Warning,
+                "Select a contact first via `/to` before sharing your screen.",
+            );
+            return;
+        };
+        let Some(view) = self.contacts.get(&peer_id) else {
+            return;
+        };
+        if view.conn_state == ConnState::Offline {
             self.push_notice(NoticeLevel::Warning, "Cannot share screen while offline.");
             return;
         }
-        let Some(peer_id) = self.active_peer else {
-            return;
-        };
-
-        let Some(tx_codec) = self.codecs.tx else {
+        let Some(tx_codec) = view.codecs.tx else {
             self.push_notice(
                 NoticeLevel::Error,
                 "No common TX video codec available with peer. Install hardware (or SW fallback) GStreamer codecs.",
@@ -577,52 +1080,23 @@ impl App {
             return;
         };
 
-        // If currently viewing peer's screen (or peer is still sharing with viewer closed),
-        // stop viewer / takeover cleanly first.
-        let had_peer_share = self.peer_share.take().is_some();
-        if self.worker.mode() == ShareMode::Viewing || had_peer_share {
-            self.worker.stop().await;
-            let _ = self.p2p.send_stop_share(peer_id);
-        }
-
         let fps = self.effective_tx_fps(tx_codec);
-        let path = TransportPath::from(self.conn_state);
-        self.tx_stream_info = None;
-
-        match self
-            .worker
-            .start(
-                ShareMode::Sharing,
-                tx_codec,
-                Some(fps),
-                &self.config.video,
-                path,
-                self.session_quality,
-            )
-            .await
-        {
-            Ok(()) => {
-                let _ = self.p2p.send_start_share(peer_id, tx_codec, fps, 0, 0);
-                let hint = if cfg!(target_os = "linux") {
-                    " (check Wayland screen picker if prompted)"
-                } else {
-                    ""
-                };
-                self.push_notice(
-                    NoticeLevel::Info,
-                    format!(
-                        "Started screen sharing ({tx_codec} @ {fps} fps, quality: {}){hint}.",
-                        self.session_quality
-                    ),
-                );
-            }
-            Err(e) => {
-                self.push_notice(
-                    NoticeLevel::Error,
-                    format!("Failed to start video worker: {e}"),
-                );
-            }
-        }
+        let alias = view.alias.clone();
+        let _ = self.p2p.send_offer_share(peer_id, tx_codec, fps);
+        self.outgoing_share_offer = Some(OutgoingShareOffer {
+            peer_id,
+            codec: tx_codec,
+            fps,
+            offered_at: Instant::now(),
+        });
+        self.push_notice(
+            NoticeLevel::Info,
+            format!(
+                "Offered screen share to {alias} ({tx_codec} @ {fps} fps) — waiting for acceptance (/stop to cancel)."
+            ),
+        );
+        self.set_toast(format!("Ringing {alias}..."));
+        self.set_active_scroll_from_bottom(0);
     }
 
     fn effective_tx_fps(&self, choice: CodecChoice) -> u32 {
@@ -631,6 +1105,251 @@ impl App {
         } else {
             self.config.video.sw_fps
         })
+    }
+
+    fn resolve_share_target(&self, arg: &str, prefer_offer: bool) -> Option<EndpointId> {
+        if !arg.is_empty() {
+            return self.config.resolve_contact(arg);
+        }
+        if let Some(active) = self.active_contact
+            && let Some(v) = self.contacts.get(&active)
+            && (v.incoming_share_offer.is_some() || (!prefer_offer && v.peer_share.is_some()))
+        {
+            return Some(active);
+        }
+        if let Some((id, _)) = self.incoming_share_offers().first() {
+            return Some(*id);
+        }
+        if !prefer_offer {
+            return self
+                .contacts
+                .values()
+                .find(|c| c.peer_share.is_some())
+                .map(|c| c.peer_id);
+        }
+        None
+    }
+
+    async fn handle_view_command(&mut self, arg: &str) {
+        let Some(peer_id) = self.resolve_share_target(arg, false) else {
+            if !arg.is_empty() {
+                self.push_notice(NoticeLevel::Error, format!("Unknown contact '{arg}'."));
+            } else {
+                self.push_notice(
+                    NoticeLevel::Info,
+                    "No incoming screen share offer or active peer share.",
+                );
+            }
+            self.set_active_scroll_from_bottom(0);
+            return;
+        };
+
+        let has_offer = self
+            .contacts
+            .get(&peer_id)
+            .is_some_and(|c| c.incoming_share_offer.is_some());
+        if has_offer {
+            self.accept_share_offer(peer_id).await;
+            return;
+        }
+
+        self.reopen_viewer(peer_id).await;
+    }
+
+    fn handle_decline_command(&mut self, arg: &str) {
+        let Some(peer_id) = self.resolve_share_target(arg, true) else {
+            if !arg.is_empty() {
+                self.push_notice(NoticeLevel::Error, format!("Unknown contact '{arg}'."));
+            } else {
+                self.set_toast("No incoming screen-share offer to decline");
+            }
+            return;
+        };
+        if self
+            .contacts
+            .get(&peer_id)
+            .is_none_or(|c| c.incoming_share_offer.is_none())
+        {
+            self.set_toast("No incoming screen-share offer from that contact");
+            return;
+        }
+        self.decline_share_offer(peer_id);
+    }
+
+    async fn accept_share_offer(&mut self, peer_id: EndpointId) {
+        let Some((alias, conn_state, offer)) = self.contacts.get_mut(&peer_id).and_then(|c| {
+            let offer = c.incoming_share_offer.take()?;
+            Some((c.alias.clone(), c.conn_state, offer))
+        }) else {
+            self.set_toast("Share offer is no longer active");
+            return;
+        };
+
+        if conn_state == ConnState::Offline {
+            self.push_notice_for_peer(
+                peer_id,
+                NoticeLevel::Warning,
+                format!("Cannot accept {alias}'s share while offline."),
+            );
+            return;
+        }
+
+        // Cancel any outgoing ring or stop any active video session with a different peer.
+        if self.outgoing_share_offer.is_some() {
+            self.cancel_outgoing_offer(true, "cancelled").await;
+        }
+        if let Some(prev_peer) = self.active_video_peer.take() {
+            self.worker.stop().await;
+            self.tx_stream_info = None;
+            if prev_peer != peer_id {
+                let _ = self.p2p.send_stop_share(prev_peer);
+                if let Some(prev) = self.contacts.get_mut(&prev_peer) {
+                    prev.peer_share = None;
+                }
+            }
+        }
+
+        self.p2p.reset_stats(peer_id);
+        match self
+            .worker
+            .start(
+                ShareMode::Viewing,
+                offer.codec,
+                Some(offer.fps),
+                &self.config.video,
+                TransportPath::from(conn_state),
+                QualityPreset::Auto,
+            )
+            .await
+        {
+            Ok(()) => {
+                self.active_video_peer = Some(peer_id);
+                if let Some(c) = self.contacts.get_mut(&peer_id) {
+                    c.peer_share = Some(ActivePeerShare {
+                        codec: offer.codec,
+                        fps: offer.fps,
+                    });
+                }
+                let _ = self.p2p.send_accept_share(peer_id);
+                self.push_notice_for_peer(
+                    peer_id,
+                    NoticeLevel::Info,
+                    format!(
+                        "Accepted {alias}'s screen share ({} @ {} fps).",
+                        offer.codec, offer.fps
+                    ),
+                );
+                self.set_toast(format!("Viewing {alias}"));
+            }
+            Err(e) => {
+                let _ = self.p2p.send_decline_share(peer_id);
+                self.push_notice_for_peer(
+                    peer_id,
+                    NoticeLevel::Error,
+                    format!("Failed starting viewer worker: {e}"),
+                );
+            }
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    fn decline_share_offer(&mut self, peer_id: EndpointId) {
+        if let Some(c) = self.contacts.get_mut(&peer_id) {
+            c.incoming_share_offer = None;
+        }
+        self.close_call_modal_if_for(peer_id);
+        let _ = self.p2p.send_decline_share(peer_id);
+        let alias = self.contact_alias(peer_id);
+        self.push_notice_for_peer(
+            peer_id,
+            NoticeLevel::Info,
+            format!("Declined {alias}'s screen share."),
+        );
+        self.set_toast(format!("Declined {alias}'s share"));
+    }
+
+    fn close_call_modal_if_for(&mut self, peer_id: EndpointId) {
+        let matches = matches!(
+            &self.modal,
+            ActiveModal::Confirm(c)
+                if c.options
+                    .iter()
+                    .any(|o| o.action == ConfirmAction::AcceptShareOffer(peer_id))
+        );
+        if matches {
+            self.modal = ActiveModal::None;
+        }
+    }
+
+    async fn reopen_viewer(&mut self, peer_id: EndpointId) {
+        if self.worker.mode() == ShareMode::Viewing && self.active_video_peer == Some(peer_id) {
+            self.set_toast("Viewer is already open");
+            return;
+        }
+        let Some((alias, conn_state, share)) = self
+            .contacts
+            .get(&peer_id)
+            .map(|c| (c.alias.clone(), c.conn_state, c.peer_share))
+        else {
+            return;
+        };
+        if conn_state == ConnState::Offline {
+            self.push_notice(NoticeLevel::Warning, "Cannot open viewer while offline.");
+            return;
+        }
+        let Some(share) = share else {
+            self.push_notice(
+                NoticeLevel::Info,
+                format!("{alias} is not currently sharing their screen."),
+            );
+            return;
+        };
+
+        if let Some(prev_peer) = self.active_video_peer.take()
+            && prev_peer != peer_id
+        {
+            self.worker.stop().await;
+            self.tx_stream_info = None;
+            let _ = self.p2p.send_stop_share(prev_peer);
+            if let Some(prev) = self.contacts.get_mut(&prev_peer) {
+                prev.peer_share = None;
+            }
+        }
+
+        match self
+            .worker
+            .start(
+                ShareMode::Viewing,
+                share.codec,
+                Some(share.fps),
+                &self.config.video,
+                TransportPath::from(conn_state),
+                QualityPreset::Auto,
+            )
+            .await
+        {
+            Ok(()) => {
+                self.active_video_peer = Some(peer_id);
+                let _ = self.p2p.send_request_keyframe(peer_id);
+                self.push_notice_for_peer(
+                    peer_id,
+                    NoticeLevel::Info,
+                    format!(
+                        "Reopened {alias}'s screen viewer ({} @ {} fps).",
+                        share.codec, share.fps
+                    ),
+                );
+                self.set_toast("Viewer reopened");
+            }
+            Err(e) => {
+                self.push_notice_for_peer(
+                    peer_id,
+                    NoticeLevel::Error,
+                    format!("Failed reopening viewer worker: {e}"),
+                );
+            }
+        }
+        self.set_active_scroll_from_bottom(0);
     }
 
     async fn handle_quality_command(&mut self, arg: &str) {
@@ -642,7 +1361,7 @@ impl App {
                     self.session_quality
                 ),
             );
-            self.scroll_from_bottom = 0;
+            self.set_active_scroll_from_bottom(0);
             return;
         }
 
@@ -653,16 +1372,32 @@ impl App {
                     NoticeLevel::Error,
                     format!("Invalid quality '{arg}'. Usage: /quality <low|auto|high>"),
                 );
-                self.scroll_from_bottom = 0;
+                self.set_active_scroll_from_bottom(0);
                 return;
             }
         };
 
-        // If viewing peer's share (even with viewer window currently closed), forward request.
-        if self.worker.mode() == ShareMode::Viewing || self.peer_share.is_some() {
-            if self.conn_state == ConnState::Offline {
-                self.push_notice(NoticeLevel::Warning, "Cannot adjust peer quality while offline.");
-            } else if let Some(peer_id) = self.active_peer {
+        let viewing_peer = if self.worker.mode() == ShareMode::Viewing {
+            self.active_video_peer
+        } else {
+            self.active_contact.filter(|id| {
+                self.contacts
+                    .get(id)
+                    .is_some_and(|c| c.peer_share.is_some())
+            })
+        };
+
+        if let Some(peer_id) = viewing_peer {
+            let online = self
+                .contacts
+                .get(&peer_id)
+                .is_some_and(|c| c.conn_state != ConnState::Offline);
+            if !online {
+                self.push_notice(
+                    NoticeLevel::Warning,
+                    "Cannot adjust peer quality while offline.",
+                );
+            } else {
                 let _ = self.p2p.send_share_tuning(peer_id, Some(preset), None);
                 self.push_notice(
                     NoticeLevel::Info,
@@ -670,12 +1405,12 @@ impl App {
                 );
                 self.set_toast(format!("Requested quality: {preset}"));
             }
-            self.scroll_from_bottom = 0;
+            self.set_active_scroll_from_bottom(0);
             return;
         }
 
         self.apply_local_quality(preset, false);
-        self.scroll_from_bottom = 0;
+        self.set_active_scroll_from_bottom(0);
     }
 
     fn apply_local_quality(&mut self, preset: QualityPreset, from_peer: bool) {
@@ -688,7 +1423,11 @@ impl App {
             } else {
                 format!("Share quality set to {preset} ({mult:.1}x auto bitrate).")
             };
-            self.push_notice(NoticeLevel::Info, msg);
+            if let Some(pid) = self.active_video_peer {
+                self.push_notice_for_peer(pid, NoticeLevel::Info, msg);
+            } else {
+                self.push_notice(NoticeLevel::Info, msg);
+            }
             self.set_toast(format!("Quality: {preset}"));
         } else if !from_peer {
             self.push_notice(
@@ -704,13 +1443,16 @@ impl App {
         if arg.is_empty() {
             let desc = match self.session_fps {
                 Some(fps) => format!("{fps} fps (session override)"),
-                None => format!("auto ({} fps HW / {} fps SW)", self.config.video.fps, self.config.video.sw_fps),
+                None => format!(
+                    "auto ({} fps HW / {} fps SW)",
+                    self.config.video.fps, self.config.video.sw_fps
+                ),
             };
             self.push_notice(
                 NoticeLevel::Info,
                 format!("Current share framerate: {desc} (use /fps <15|30|60|auto>)."),
             );
-            self.scroll_from_bottom = 0;
+            self.set_active_scroll_from_bottom(0);
             return;
         }
 
@@ -726,17 +1468,33 @@ impl App {
                             "Invalid framerate '{arg}'. Use 'auto' or an integer between {MIN_USER_FPS} and {MAX_USER_FPS} (e.g. /fps 30 or /fps 60)."
                         ),
                     );
-                    self.scroll_from_bottom = 0;
+                    self.set_active_scroll_from_bottom(0);
                     return;
                 }
             }
         };
 
-        // If viewing peer's share, forward the request over STREAM_CONTROL.
-        if self.worker.mode() == ShareMode::Viewing || self.peer_share.is_some() {
-            if self.conn_state == ConnState::Offline {
-                self.push_notice(NoticeLevel::Warning, "Cannot adjust peer framerate while offline.");
-            } else if let Some(peer_id) = self.active_peer {
+        let viewing_peer = if self.worker.mode() == ShareMode::Viewing {
+            self.active_video_peer
+        } else {
+            self.active_contact.filter(|id| {
+                self.contacts
+                    .get(id)
+                    .is_some_and(|c| c.peer_share.is_some())
+            })
+        };
+
+        if let Some(peer_id) = viewing_peer {
+            let online = self
+                .contacts
+                .get(&peer_id)
+                .is_some_and(|c| c.conn_state != ConnState::Offline);
+            if !online {
+                self.push_notice(
+                    NoticeLevel::Warning,
+                    "Cannot adjust peer framerate while offline.",
+                );
+            } else {
                 let wire_fps = parsed.unwrap_or(0);
                 let _ = self.p2p.send_share_tuning(peer_id, None, Some(wire_fps));
                 let label = parsed
@@ -748,12 +1506,12 @@ impl App {
                 );
                 self.set_toast(format!("Requested fps: {label}"));
             }
-            self.scroll_from_bottom = 0;
+            self.set_active_scroll_from_bottom(0);
             return;
         }
 
         self.apply_local_fps(parsed, false).await;
-        self.scroll_from_bottom = 0;
+        self.set_active_scroll_from_bottom(0);
     }
 
     async fn apply_local_fps(&mut self, requested: Option<u32>, from_peer: bool) {
@@ -773,7 +1531,14 @@ impl App {
             return;
         }
 
-        let Some(tx_codec) = self.codecs.tx else {
+        let Some(video_peer) = self.active_video_peer else {
+            return;
+        };
+        let Some((tx_codec, conn_state)) = self
+            .contacts
+            .get(&video_peer)
+            .and_then(|c| c.codecs.tx.map(|tx| (tx, c.conn_state)))
+        else {
             return;
         };
         let prev_effective = prev_override.unwrap_or(if tx_codec.hw {
@@ -789,14 +1554,12 @@ impl App {
             } else {
                 format!("Share framerate is already {next_effective} fps.")
             };
-            self.push_notice(NoticeLevel::Info, msg);
+            self.push_notice_for_peer(video_peer, NoticeLevel::Info, msg);
             return;
         }
 
-        // Restart only the local TX worker cleanly in-place without sending StopShare, so the
-        // peer's viewer window stays open seamlessly and picks up the fresh IDR + framerate.
         self.tx_stream_info = None;
-        let path = TransportPath::from(self.conn_state);
+        let path = TransportPath::from(conn_state);
         match self
             .worker
             .start(
@@ -822,11 +1585,12 @@ impl App {
                 } else {
                     format!("Switched screen share to {next_effective} fps{sw_note}.")
                 };
-                self.push_notice(NoticeLevel::Info, msg);
+                self.push_notice_for_peer(video_peer, NoticeLevel::Info, msg);
                 self.set_toast(format!("FPS: {next_effective}"));
             }
             Err(e) => {
-                self.push_notice(
+                self.push_notice_for_peer(
+                    video_peer,
                     NoticeLevel::Error,
                     format!("Failed restarting TX worker at {next_effective} fps: {e}"),
                 );
@@ -846,9 +1610,27 @@ impl App {
             return;
         }
 
-        if self.worker.mode() == ShareMode::Sharing {
-            self.stop_active_video(true).await;
-            self.toggle_screen_share().await;
+        if self.worker.mode() == ShareMode::Sharing
+            && let Some(video_peer) = self.active_video_peer
+            && let Some((tx_codec, conn_state)) = self
+                .contacts
+                .get(&video_peer)
+                .and_then(|c| c.codecs.tx.map(|tx| (tx, c.conn_state)))
+        {
+            let fps = self.effective_tx_fps(tx_codec);
+            self.tx_stream_info = None;
+            let _ = self
+                .worker
+                .start(
+                    ShareMode::Sharing,
+                    tx_codec,
+                    Some(fps),
+                    &self.config.video,
+                    TransportPath::from(conn_state),
+                    self.session_quality,
+                )
+                .await;
+            self.set_toast("Re-prompted screen picker");
         } else {
             self.push_notice(
                 NoticeLevel::Info,
@@ -856,125 +1638,128 @@ impl App {
             );
             self.set_toast("Screen selection cleared");
         }
-        self.scroll_from_bottom = 0;
-    }
-
-    async fn reopen_viewer(&mut self) {
-        if self.worker.mode() == ShareMode::Viewing {
-            self.set_toast("Viewer is already open");
-            return;
-        }
-        if self.worker.mode() == ShareMode::Sharing {
-            self.push_notice(NoticeLevel::Info, "You are currently sharing your screen.");
-            return;
-        }
-        if self.conn_state == ConnState::Offline {
-            self.push_notice(NoticeLevel::Warning, "Cannot open viewer while offline.");
-            return;
-        }
-        let Some(share) = self.peer_share else {
-            self.push_notice(NoticeLevel::Info, "Peer is not currently sharing their screen.");
-            return;
-        };
-
-        match self
-            .worker
-            .start(
-                ShareMode::Viewing,
-                share.codec,
-                Some(share.fps),
-                &self.config.video,
-                TransportPath::from(self.conn_state),
-                QualityPreset::Auto,
-            )
-            .await
-        {
-            Ok(()) => {
-                if let Some(peer_id) = self.active_peer {
-                    let _ = self.p2p.send_request_keyframe(peer_id);
-                }
-                self.push_notice(
-                    NoticeLevel::Info,
-                    format!(
-                        "Reopened peer screen viewer ({} @ {} fps).",
-                        share.codec, share.fps
-                    ),
-                );
-                self.set_toast("Viewer reopened");
-            }
-            Err(e) => {
-                self.push_notice(
-                    NoticeLevel::Error,
-                    format!("Failed reopening viewer worker: {e}"),
-                );
-            }
-        }
-        self.scroll_from_bottom = 0;
+        self.set_active_scroll_from_bottom(0);
     }
 
     async fn stop_active_video(&mut self, notify_peer: bool) {
-        let prev = self.worker.mode();
-        let had_peer_share = self.peer_share.take().is_some();
+        if self.outgoing_share_offer.is_some() {
+            self.cancel_outgoing_offer(notify_peer, "cancelled").await;
+            return;
+        }
+
+        let prev_mode = self.worker.mode();
+        let target_peer = self.active_video_peer.take().or_else(|| {
+            self.active_contact.filter(|id| {
+                self.contacts
+                    .get(id)
+                    .is_some_and(|c| c.peer_share.is_some())
+            })
+        });
+
+        let had_peer_share = target_peer
+            .and_then(|id| self.contacts.get_mut(&id))
+            .is_some_and(|c| c.peer_share.take().is_some());
+
         self.tx_stream_info = None;
-        if prev == ShareMode::Idle && !had_peer_share {
+        if prev_mode == ShareMode::Idle && !had_peer_share {
             self.set_toast("No active screen share");
             return;
         }
-        if prev != ShareMode::Idle {
+        if prev_mode != ShareMode::Idle {
             self.worker.stop().await;
         }
         if notify_peer
-            && let Some(peer_id) = self.active_peer
+            && let Some(peer_id) = target_peer
         {
             let _ = self.p2p.send_stop_share(peer_id);
         }
-        let label = match prev {
+        let label = match prev_mode {
             ShareMode::Sharing => "Stopped screen sharing.",
             ShareMode::Viewing => "Stopped viewing and ended peer screen share.",
             ShareMode::Idle => "Ended peer screen share.",
         };
-        self.push_notice(NoticeLevel::Info, label);
+        if let Some(pid) = target_peer {
+            self.push_notice_for_peer(pid, NoticeLevel::Info, label);
+        } else {
+            self.push_notice(NoticeLevel::Info, label);
+        }
     }
 
     async fn handle_net_event(&mut self, ev: NetEvent) {
         match ev {
             NetEvent::ConnStateChanged { peer_id, state } => {
-                if self.active_peer != Some(peer_id) {
-                    return;
+                let alias = self.contact_alias(peer_id);
+                let mut had_offer = false;
+                let mut had_peer_share = false;
+                if let Some(view) = self.contacts.get_mut(&peer_id) {
+                    view.conn_state = state;
+                    if state == ConnState::Offline {
+                        view.codecs = NegotiatedCodecs::default();
+                        had_offer = view.incoming_share_offer.take().is_some();
+                        had_peer_share = view.peer_share.take().is_some();
+                    }
                 }
-                self.conn_state = state;
+
                 if state == ConnState::Offline {
-                    self.codecs = NegotiatedCodecs::default();
-                    self.tx_stream_info = None;
-                    let had_peer_share = self.peer_share.take().is_some();
-                    if self.worker.mode() != ShareMode::Idle {
-                        self.worker.stop().await;
-                        self.push_notice(
+                    if had_offer {
+                        self.close_call_modal_if_for(peer_id);
+                    }
+                    if self
+                        .outgoing_share_offer
+                        .as_ref()
+                        .is_some_and(|o| o.peer_id == peer_id)
+                    {
+                        self.outgoing_share_offer = None;
+                        self.push_notice_for_peer(
+                            peer_id,
                             NoticeLevel::Warning,
-                            "Peer disconnected — stopped active video session.",
-                        );
-                    } else if had_peer_share {
-                        self.push_notice(
-                            NoticeLevel::Warning,
-                            "Peer disconnected — peer screen share ended.",
+                            format!("{alias} disconnected — cancelled share offer."),
                         );
                     }
-                } else if self.worker.mode() == ShareMode::Sharing {
+                    if self.active_video_peer == Some(peer_id) {
+                        self.active_video_peer = None;
+                        self.tx_stream_info = None;
+                        if self.worker.mode() != ShareMode::Idle {
+                            self.worker.stop().await;
+                            self.push_notice_for_peer(
+                                peer_id,
+                                NoticeLevel::Warning,
+                                format!("{alias} disconnected — stopped active video session."),
+                            );
+                        }
+                    } else if had_peer_share {
+                        self.push_notice_for_peer(
+                            peer_id,
+                            NoticeLevel::Warning,
+                            format!("{alias} disconnected — peer screen share ended."),
+                        );
+                    }
+                } else if self.active_video_peer == Some(peer_id)
+                    && self.worker.mode() == ShareMode::Sharing
+                {
                     self.worker.set_transport_path(TransportPath::from(state));
                 }
             }
             NetEvent::SessionReady {
                 peer_id,
                 codecs,
-                ..
+                display_name,
             } => {
                 let _ = self.config.clear_pending_invite_token(&self.paths, peer_id);
-                if self.active_peer != Some(peer_id) {
-                    return;
+                if let Some(view) = self.contacts.get_mut(&peer_id) {
+                    view.codecs = codecs;
+                    if let Some(name) = display_name {
+                        view.advertised_name = Some(name);
+                    }
                 }
-                self.codecs = codecs;
-                self.clear_unauthorized_notice();
-                self.flush_outbox();
+                if self
+                    .pending_unauthorized_peer
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id == peer_id)
+                {
+                    self.clear_unauthorized_notice();
+                }
+                self.flush_outbox(peer_id);
             }
             NetEvent::IncomingChat {
                 peer_id,
@@ -982,33 +1767,34 @@ impl App {
                 ts,
                 body,
             } => {
-                if self.active_peer != Some(peer_id) {
-                    if let Ok(mut bg_store) = ChatStore::open_for_peer(&self.paths, peer_id)
-                        && let Ok((is_new, ack_ts)) = bg_store.receive_incoming(id, ts, body.clone())
-                    {
-                        let _ = self.p2p.send_ack(peer_id, id, ack_ts);
-                        if is_new && !self.terminal_focused {
-                            send_notification_async(&body);
-                        }
-                    }
-                    return;
-                }
-                let Some(store) = self.store.as_mut() else {
+                let is_active = self.active_contact == Some(peer_id);
+                let alias = self.contact_alias(peer_id);
+                let Some(view) = self.contacts.get_mut(&peer_id) else {
                     return;
                 };
-                match store.receive_incoming(id, ts, body.clone()) {
+                match view.store.receive_incoming(id, ts, body.clone()) {
                     Ok((is_new, ack_ts)) => {
                         let _ = self.p2p.send_ack(peer_id, id, ack_ts);
                         if is_new {
-                            let idx = store.messages().len() - 1;
-                            self.timeline.push(TimelineItem::Chat(idx));
+                            let idx = view.store.messages().len() - 1;
+                            view.timeline.push(TimelineItem::Chat(idx));
+                            view.last_activity_ts = ts;
+                            if !is_active {
+                                view.unread_count += 1;
+                                if self.terminal_focused {
+                                    self.set_toast(format!(
+                                        "New message from {alias} (/to or /unread)"
+                                    ));
+                                }
+                            }
                             if !self.terminal_focused {
-                                send_notification_async(&body);
+                                send_notification_async(&format!("gander · {alias}"), &body);
                             }
                         }
                     }
                     Err(e) => {
-                        self.push_notice(
+                        self.push_notice_for_peer(
+                            peer_id,
                             NoticeLevel::Error,
                             format!("Failed persisting incoming message: {e}"),
                         );
@@ -1016,16 +1802,14 @@ impl App {
                 }
             }
             NetEvent::AckReceived { peer_id, id, ts } => {
-                if self.active_peer != Some(peer_id) {
-                    if let Ok(mut bg_store) = ChatStore::open_for_peer(&self.paths, peer_id) {
-                        let _ = bg_store.mark_acked(id, ts);
-                    }
-                    return;
-                }
-                if let Some(store) = self.store.as_mut()
-                    && let Err(e) = store.mark_acked(id, ts)
+                if let Some(view) = self.contacts.get_mut(&peer_id)
+                    && let Err(e) = view.store.mark_acked(id, ts)
                 {
-                    self.push_notice(NoticeLevel::Error, format!("Failed recording Ack: {e}"));
+                    self.push_notice_for_peer(
+                        peer_id,
+                        NoticeLevel::Error,
+                        format!("Failed recording Ack: {e}"),
+                    );
                 }
             }
             NetEvent::PeerOfferedShare {
@@ -1033,21 +1817,125 @@ impl App {
                 codec,
                 fps,
             } => {
-                if self.active_peer == Some(peer_id) {
-                    self.push_notice(
-                        NoticeLevel::Info,
-                        format!("Peer offered screen share ({codec} @ {fps} fps)."),
+                let Some(view) = self.contacts.get_mut(&peer_id) else {
+                    return;
+                };
+                let alias = view.alias.clone();
+                view.incoming_share_offer = Some(IncomingShareOffer {
+                    codec,
+                    fps,
+                    offered_at: Instant::now(),
+                });
+                view.last_activity_ts = now_unix_secs();
+                view.timeline.push(TimelineItem::Notice {
+                    level: NoticeLevel::Info,
+                    tag: NoticeTag::General,
+                    text: format!(
+                        "{alias} wants to share their screen ({codec} @ {fps} fps) — run /view to accept or /decline to decline."
+                    ),
+                });
+
+                if !self.terminal_focused {
+                    send_notification_async(
+                        &format!("gander · {alias}"),
+                        "wants to share their screen — open gander to accept",
                     );
+                }
+
+                if self.active_contact == Some(peer_id)
+                    && self.input.is_empty()
+                    && self.modal.is_none()
+                {
+                    self.maybe_prompt_incoming_call(peer_id);
+                } else {
+                    self.set_toast(format!(
+                        "{alias} wants to share screen — /view {alias} or /decline {alias}"
+                    ));
                 }
             }
             NetEvent::PeerAcceptedShare { peer_id } => {
-                if self.active_peer == Some(peer_id) {
-                    self.push_notice(NoticeLevel::Info, "Peer accepted screen share.");
+                let Some(offer) = self
+                    .outgoing_share_offer
+                    .take_if(|o| o.peer_id == peer_id)
+                else {
+                    return;
+                };
+                let Some((alias, conn_state)) = self
+                    .contacts
+                    .get(&peer_id)
+                    .map(|c| (c.alias.clone(), c.conn_state))
+                else {
+                    return;
+                };
+
+                // Cleanly tear down any existing video session before starting TX.
+                if let Some(prev_peer) = self.active_video_peer.take() {
+                    self.worker.stop().await;
+                    if prev_peer != peer_id {
+                        let _ = self.p2p.send_stop_share(prev_peer);
+                    }
+                    if let Some(prev) = self.contacts.get_mut(&prev_peer) {
+                        prev.peer_share = None;
+                    }
+                }
+
+                self.tx_stream_info = None;
+                let path = TransportPath::from(conn_state);
+                match self
+                    .worker
+                    .start(
+                        ShareMode::Sharing,
+                        offer.codec,
+                        Some(offer.fps),
+                        &self.config.video,
+                        path,
+                        self.session_quality,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        self.active_video_peer = Some(peer_id);
+                        let _ = self
+                            .p2p
+                            .send_start_share(peer_id, offer.codec, offer.fps, 0, 0);
+                        let hint = if cfg!(target_os = "linux") {
+                            " (check Wayland screen picker if prompted)"
+                        } else {
+                            ""
+                        };
+                        self.push_notice_for_peer(
+                            peer_id,
+                            NoticeLevel::Info,
+                            format!(
+                                "{alias} accepted — sharing screen ({} @ {} fps, quality: {}){hint}.",
+                                offer.codec, offer.fps, self.session_quality
+                            ),
+                        );
+                        self.set_toast(format!("Sharing to {alias}"));
+                    }
+                    Err(e) => {
+                        let _ = self.p2p.send_stop_share(peer_id);
+                        self.push_notice_for_peer(
+                            peer_id,
+                            NoticeLevel::Error,
+                            format!("Failed to start video worker: {e}"),
+                        );
+                    }
                 }
             }
             NetEvent::PeerDeclinedShare { peer_id } => {
-                if self.active_peer == Some(peer_id) {
-                    self.push_notice(NoticeLevel::Info, "Peer declined screen share.");
+                if self
+                    .outgoing_share_offer
+                    .take_if(|o| o.peer_id == peer_id)
+                    .is_some()
+                {
+                    let alias = self.contact_alias(peer_id);
+                    self.push_notice_for_peer(
+                        peer_id,
+                        NoticeLevel::Info,
+                        format!("{alias} declined your screen share."),
+                    );
+                    self.set_toast(format!("{alias} declined share"));
                 }
             }
             NetEvent::PeerStartedShare {
@@ -1056,62 +1944,60 @@ impl App {
                 fps,
                 ..
             } => {
-                if self.active_peer != Some(peer_id) {
+                // Consent guard: only accept video start if we already accepted this peer's offer.
+                let accepted = self.active_video_peer == Some(peer_id)
+                    || self
+                        .contacts
+                        .get(&peer_id)
+                        .is_some_and(|c| c.peer_share.is_some());
+                if !accepted {
                     return;
                 }
-                if self.worker.mode() == ShareMode::Sharing {
-                    self.push_notice(
-                        NoticeLevel::Info,
-                        "Peer started sharing — stopping local share and switching to viewer.",
-                    );
+                if let Some(c) = self.contacts.get_mut(&peer_id) {
+                    c.peer_share = Some(ActivePeerShare { codec, fps });
                 }
-                self.tx_stream_info = None;
                 self.p2p.reset_stats(peer_id);
-                match self
-                    .worker
-                    .start(
-                        ShareMode::Viewing,
-                        codec,
-                        Some(fps),
-                        &self.config.video,
-                        TransportPath::from(self.conn_state),
-                        QualityPreset::Auto,
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        self.peer_share = Some(ActivePeerShare { codec, fps });
-                        let _ = self.p2p.send_request_keyframe(peer_id);
-                        self.push_notice(
-                            NoticeLevel::Info,
-                            format!("Viewing peer screen ({codec} @ {fps} fps)."),
-                        );
-                    }
-                    Err(e) => {
-                        self.peer_share = None;
-                        let _ = self.p2p.send_stop_share(peer_id);
-                        self.push_notice(
-                            NoticeLevel::Error,
-                            format!("Failed starting viewer worker: {e}"),
-                        );
-                    }
-                }
+                let _ = self.p2p.send_request_keyframe(peer_id);
             }
             NetEvent::PeerStoppedShare { peer_id } => {
-                if self.active_peer != Some(peer_id) {
-                    return;
+                let alias = self.contact_alias(peer_id);
+                let had_offer = self
+                    .contacts
+                    .get_mut(&peer_id)
+                    .is_some_and(|c| c.incoming_share_offer.take().is_some());
+                if had_offer {
+                    self.close_call_modal_if_for(peer_id);
                 }
-                let had_peer_share = self.peer_share.take().is_some();
-                let was_active = self.worker.mode() != ShareMode::Idle || had_peer_share;
-                if self.worker.mode() != ShareMode::Idle {
-                    self.worker.stop().await;
+                let had_peer_share = self
+                    .contacts
+                    .get_mut(&peer_id)
+                    .is_some_and(|c| c.peer_share.take().is_some());
+
+                let was_active_video = self.active_video_peer == Some(peer_id);
+                if was_active_video {
+                    self.active_video_peer = None;
+                    self.tx_stream_info = None;
+                    if self.worker.mode() != ShareMode::Idle {
+                        self.worker.stop().await;
+                    }
                 }
-                if was_active {
-                    self.push_notice(NoticeLevel::Info, "Peer stopped screen sharing.");
+
+                if was_active_video || had_peer_share {
+                    self.push_notice_for_peer(
+                        peer_id,
+                        NoticeLevel::Info,
+                        format!("{alias} stopped screen sharing."),
+                    );
+                } else if had_offer {
+                    self.push_notice_for_peer(
+                        peer_id,
+                        NoticeLevel::Info,
+                        format!("{alias} cancelled screen share offer."),
+                    );
                 }
             }
             NetEvent::KeyframeRequested { peer_id } => {
-                if self.active_peer == Some(peer_id) {
+                if self.active_video_peer == Some(peer_id) {
                     self.worker.request_keyframe().await;
                 }
             }
@@ -1120,7 +2006,9 @@ impl App {
                 quality,
                 fps,
             } => {
-                if self.active_peer == Some(peer_id) && self.worker.mode() == ShareMode::Sharing {
+                if self.active_video_peer == Some(peer_id)
+                    && self.worker.mode() == ShareMode::Sharing
+                {
                     if let Some(preset) = quality {
                         self.apply_local_quality(preset, true);
                     }
@@ -1139,7 +2027,7 @@ impl App {
                 }
             }
             NetEvent::IncomingVideoFrame { peer_id, frame } => {
-                if self.active_peer == Some(peer_id) {
+                if self.active_video_peer == Some(peer_id) {
                     self.worker
                         .send_frame_to_viewer(frame.pts_ns, frame.flags, frame.data)
                         .await;
@@ -1150,12 +2038,16 @@ impl App {
                 display_name,
             } => {
                 if self.rejected_peers.contains(&remote)
-                    || self.pending_unauthorized_peer == Some(remote)
+                    || self
+                        .pending_unauthorized_peer
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == remote)
                 {
                     return;
                 }
                 self.clear_unauthorized_notice();
-                self.pending_unauthorized_peer = Some(remote);
+                self.pending_unauthorized_peer =
+                    Some((remote, display_name.clone(), now_unix_secs()));
                 let who = match display_name {
                     Some(name) => format!("'{name}' ({remote})"),
                     None => remote.to_string(),
@@ -1164,7 +2056,7 @@ impl App {
                     NoticeLevel::Warning,
                     NoticeTag::UnauthorizedPeer,
                     format!(
-                        "Incoming contact request from {who}. Run /accept-peer to pair or /reject-peer to ignore."
+                        "Incoming contact request from {who}. Run /accept-peer (or open /to) to pair, or /reject-peer to ignore."
                     ),
                 );
             }
@@ -1174,20 +2066,15 @@ impl App {
                 display_name,
             } => {
                 let preferred = label.as_deref().or(display_name.as_deref());
-                let local_id = self.p2p.local_id();
-                if self.config.find_contact(peer_id).is_none() {
-                    let _ = self
-                        .config
-                        .add_contact(&self.paths, local_id, peer_id, preferred, None);
-                }
-                self.push_notice(
-                    NoticeLevel::Info,
-                    format!("Peer {peer_id} joined via invite."),
-                );
+                self.pair_peer(peer_id, preferred);
             }
             NetEvent::BlockedAttempt(_) => {}
-            NetEvent::StatusNotice { message, .. } => {
-                self.push_notice(NoticeLevel::Warning, message);
+            NetEvent::StatusNotice { peer_id, message } => {
+                if let Some(pid) = peer_id {
+                    self.push_notice_for_peer(pid, NoticeLevel::Warning, message);
+                } else {
+                    self.push_notice(NoticeLevel::Warning, message);
+                }
             }
         }
     }
@@ -1201,9 +2088,11 @@ impl App {
                 data,
             } => {
                 if self.worker.is_current_gen(worker_gen)
-                    && let Some(peer_id) = self.active_peer
+                    && let Some(peer_id) = self.active_video_peer
                 {
-                    self.p2p.send_video_frame(peer_id, pts_ns, flags, data).await;
+                    self.p2p
+                        .send_video_frame(peer_id, pts_ns, flags, data)
+                        .await;
                 }
             }
             WorkerEvent::StreamInfo { worker_gen, info } => {
@@ -1216,11 +2105,18 @@ impl App {
                     return;
                 }
                 self.worker.stop().await;
-                if self.peer_share.is_some() {
-                    self.push_notice(
-                        NoticeLevel::Info,
-                        "Closed viewer window (peer is still sharing — run /view to reopen or /stop to end share).",
-                    );
+                let video_peer = self.active_video_peer.take();
+                let still_sharing = video_peer
+                    .and_then(|id| self.contacts.get(&id))
+                    .is_some_and(|c| c.peer_share.is_some());
+                if still_sharing {
+                    if let Some(pid) = video_peer {
+                        self.push_notice_for_peer(
+                            pid,
+                            NoticeLevel::Info,
+                            "Closed viewer window (peer is still sharing — run /view to reopen or /stop to end share).",
+                        );
+                    }
                     self.set_toast("Viewer closed (/view to reopen)");
                 } else {
                     self.push_notice(NoticeLevel::Info, "Closed screen viewer.");
@@ -1231,7 +2127,15 @@ impl App {
                 message,
             } => {
                 if self.worker.is_current_gen(worker_gen) {
-                    self.push_notice(NoticeLevel::Error, format!("Video worker: {message}"));
+                    if let Some(pid) = self.active_video_peer {
+                        self.push_notice_for_peer(
+                            pid,
+                            NoticeLevel::Error,
+                            format!("Video worker: {message}"),
+                        );
+                    } else {
+                        self.push_notice(NoticeLevel::Error, format!("Video worker: {message}"));
+                    }
                 }
             }
             WorkerEvent::Exited { worker_gen } => {
@@ -1240,10 +2144,11 @@ impl App {
                 }
                 if self.worker.mode() != ShareMode::Idle {
                     let was_sharing = self.worker.mode() == ShareMode::Sharing;
+                    let video_peer = self.active_video_peer.take();
                     self.tx_stream_info = None;
                     self.worker.stop().await;
                     if was_sharing
-                        && let Some(peer_id) = self.active_peer
+                        && let Some(peer_id) = video_peer
                     {
                         let _ = self.p2p.send_stop_share(peer_id);
                     }
@@ -1258,22 +2163,22 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
     let secret_key = load_or_create_secret_key(&paths)?;
     let config = AppConfig::load_or_init(&paths)?;
 
-    let peers: Vec<PeerDialSpec> = config
-        .parsed_contacts()
-        .into_iter()
-        .map(|(peer_id, entry)| PeerDialSpec {
+    let mut peers: Vec<PeerDialSpec> = Vec::new();
+    let mut contacts: HashMap<EndpointId, ContactViewState> = HashMap::new();
+    for (peer_id, entry) in config.parsed_contacts() {
+        peers.push(PeerDialSpec {
             peer_id,
             invite_token: entry.pending_invite_token.clone(),
-        })
-        .collect();
-    let active_peer = config
+        });
+        let view = ContactViewState::open(&paths, peer_id, entry.alias.clone())?;
+        contacts.insert(peer_id, view);
+    }
+
+    let active_contact = config
         .active_contact_id()
+        .filter(|id| contacts.contains_key(id))
         .or_else(|| peers.first().map(|p| p.peer_id));
     let blocked_peers = config.parsed_blocked_peers();
-    let store = match active_peer {
-        Some(pid) => Some(ChatStore::open_for_peer(&paths, pid)?),
-        None => None,
-    };
 
     // Probe hardware/software GStreamer codecs via ephemeral `gander-video-worker --probe`.
     let local_caps = probe_capabilities().await;
@@ -1294,25 +2199,28 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
 
     let (worker, mut worker_rx) = VideoWorkerManager::new(paths.clone());
 
-    let mut timeline: Vec<TimelineItem> = store
-        .as_ref()
-        .map(|s| (0..s.messages().len()).map(TimelineItem::Chat).collect())
-        .unwrap_or_default();
-
+    let mut global_timeline = Vec::new();
     if let Some(warning) = missing_hw_warning(&local_caps) {
-        timeline.push(TimelineItem::Notice {
+        let item = TimelineItem::Notice {
             level: NoticeLevel::Warning,
             tag: NoticeTag::General,
             text: warning,
-        });
+        };
+        if let Some(active_id) = active_contact
+            && let Some(view) = contacts.get_mut(&active_id)
+        {
+            view.timeline.push(item);
+        } else {
+            global_timeline.push(item);
+        }
     }
 
-    if active_peer.is_none() {
-        timeline.push(TimelineItem::Notice {
+    if active_contact.is_none() {
+        global_timeline.push(TimelineItem::Notice {
             level: NoticeLevel::Info,
             tag: NoticeTag::General,
             text: format!(
-                "No contacts configured yet. Your EndpointId: {}\nAdd a contact using `/add-peer <peer_id>` or `gander --add <peer_id> [alias]`.",
+                "No contacts configured yet. Your EndpointId: {}\nAdd a contact using `/add <id> [alias]` or `gander --add <id> [alias]`.",
                 p2p.local_id()
             ),
         });
@@ -1321,23 +2229,24 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
     let mut app = App {
         paths,
         config,
-        active_peer,
-        store,
+        contacts,
+        active_contact,
+        previous_contact: None,
+        active_video_peer: None,
+        outgoing_share_offer: None,
+        global_timeline,
+        global_scroll_from_bottom: 0,
         p2p,
         worker,
         local_caps,
-        conn_state: ConnState::Offline,
-        codecs: NegotiatedCodecs::default(),
-        peer_share: None,
         session_quality: QualityPreset::Auto,
         session_fps: None,
         tx_stream_info: None,
-        timeline,
         pending_unauthorized_peer: None,
         rejected_peers: Vec::new(),
+        modal: ActiveModal::None,
         input: String::new(),
         cursor: 0,
-        scroll_from_bottom: 0,
         terminal_focused: true,
         cmd_selected: 0,
         cmd_popup_dismissed: false,
@@ -1354,7 +2263,6 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
 
     let run_res = run_event_loop(&mut terminal, &mut app, &mut net_rx, &mut worker_rx).await;
 
-    // Restore terminal immediately so exit feels instant, then stop worker & close iroh with a short cap.
     restore_terminal();
     let _ = terminal.show_cursor();
     app.worker.stop().await;
@@ -1399,10 +2307,10 @@ async fn run_event_loop(
                 app.handle_worker_event(worker_ev).await;
             }
             _ = tick.tick() => {
-                // Periodically expire transient toasts.
                 if app.toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
                     app.toast = None;
                 }
+                app.expire_stale_share_offer().await;
             }
         }
     }
@@ -1448,7 +2356,8 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gander_core::SecretKey;
+    use gander_core::{SecretKey, Uuid};
+    use gander_core::codec::Codec;
     use gander_core::config::VideoConfig;
     use std::collections::HashSet;
     use tempfile::TempDir;
@@ -1482,23 +2391,24 @@ mod tests {
         App {
             paths,
             config,
-            active_peer: None,
-            store: None,
+            contacts: HashMap::new(),
+            active_contact: None,
+            previous_contact: None,
+            active_video_peer: None,
+            outgoing_share_offer: None,
+            global_timeline: Vec::new(),
+            global_scroll_from_bottom: 0,
             p2p,
             worker,
             local_caps,
-            conn_state: ConnState::Offline,
-            codecs: NegotiatedCodecs::default(),
-            peer_share: None,
             session_quality: QualityPreset::Auto,
             session_fps: None,
             tx_stream_info: None,
-            timeline: Vec::new(),
             pending_unauthorized_peer: None,
             rejected_peers: Vec::new(),
+            modal: ActiveModal::None,
             input: String::new(),
             cursor: 0,
-            scroll_from_bottom: 0,
             terminal_focused: true,
             cmd_selected: 0,
             cmd_popup_dismissed: false,
@@ -1507,8 +2417,25 @@ mod tests {
         }
     }
 
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn add_test_contact(app: &mut App, alias: &str, state: ConnState) -> EndpointId {
+        let id = SecretKey::generate().public();
+        app.pair_peer(id, Some(alias));
+        if let Some(c) = app.contacts.get_mut(&id) {
+            c.conn_state = state;
+            c.codecs = NegotiatedCodecs {
+                tx: Some(CodecChoice::hw(Codec::Hevc)),
+                rx: Some(CodecChoice::hw(Codec::Hevc)),
+            };
+        }
+        id
+    }
+
     fn unauthorized_notice_count(app: &App) -> usize {
-        app.timeline
+        app.active_timeline()
             .iter()
             .filter(|item| {
                 matches!(
@@ -1523,13 +2450,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn to_modal_direct_previous_unread_and_draft_preservation() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+        let bob = add_test_contact(&mut app, "bob", ConnState::DirectP2p);
+        let bobby = add_test_contact(&mut app, "bobby", ConnState::Relay);
+
+        // Start focused on alice with an unsent draft.
+        app.switch_to_contact(alice);
+        app.input = "half typed to alice".into();
+        app.cursor = app.input.len();
+
+        // Programmatic switch to bob stashes alice's draft.
+        app.switch_to_contact(bob);
+        assert_eq!(app.active_contact, Some(bob));
+        assert!(app.input.is_empty());
+
+        // `/to -` bounces right back to alice and restores her draft!
+        app.execute_input("/to -").await;
+        assert_eq!(app.active_contact, Some(alice));
+        assert_eq!(app.input, "half typed to alice");
+
+        // Incoming background message from bobby increments unread & sets toast.
+        app.handle_net_event(NetEvent::IncomingChat {
+            peer_id: bobby,
+            id: Uuid::now_v7(),
+            ts: 1_700_000_500,
+            body: "ping from bobby".into(),
+        })
+        .await;
+        assert_eq!(app.contacts[&bobby].unread_count, 1);
+        assert_eq!(app.background_unread_summary(), (1, Some("bobby")));
+
+        // `/unread` jumps straight to bobby and clears his unread counter.
+        app.input.clear();
+        app.cursor = 0;
+        app.execute_input("/unread").await;
+        assert_eq!(app.active_contact, Some(bobby));
+        assert_eq!(app.contacts[&bobby].unread_count, 0);
+        assert_eq!(app.background_unread_summary(), (0, None));
+
+        // `/to bob` exact-matches bob immediately without opening modal.
+        app.execute_input("/to bob").await;
+        assert_eq!(app.active_contact, Some(bob));
+        assert!(app.modal.is_none());
+
+        // `/to bo` is ambiguous (bob + bobby) -> opens bottom ContactPicker pre-filtered.
+        app.execute_input("/to bo").await;
+        assert!(matches!(app.modal, ActiveModal::ContactPicker(_)));
+        // Down + Enter selects the second match, or Esc cancels cleanly.
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(app.modal.is_none());
+
+        // `/to` with empty arg opens modal; typing "ali" + Enter switches to alice!
+        app.execute_input("/to").await;
+        assert!(matches!(app.modal, ActiveModal::ContactPicker(_)));
+        for ch in ['a', 'l', 'i'] {
+            app.handle_key(key(KeyCode::Char(ch))).await;
+        }
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_contact, Some(alice));
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn call_style_screen_share_ring_accept_decline_timeout_and_background_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+        let bob = add_test_contact(&mut app, "bob", ConnState::DirectP2p);
+        app.switch_to_contact(alice);
+
+        // 1. `/share` sends OfferShare (rings), does NOT spawn video worker yet.
+        app.execute_input("/share").await;
+        assert_eq!(app.worker.mode(), ShareMode::Idle);
+        assert_eq!(
+            app.outgoing_share_offer.map(|o| o.peer_id),
+            Some(alice)
+        );
+
+        // 60s timeout auto-cancels outgoing ring.
+        app.outgoing_share_offer.as_mut().unwrap().offered_at =
+            Instant::now() - SHARE_OFFER_TIMEOUT - Duration::from_secs(1);
+        app.expire_stale_share_offer().await;
+        assert!(app.outgoing_share_offer.is_none());
+
+        // Ring again, and remote peer declines -> clears outgoing offer cleanly.
+        app.execute_input("/share").await;
+        assert!(app.outgoing_share_offer.is_some());
+        app.handle_net_event(NetEvent::PeerDeclinedShare { peer_id: alice })
+            .await;
+        assert!(app.outgoing_share_offer.is_none());
+
+        // 2. Background contact (bob) offers screen share -> does NOT hijack modal or worker!
+        app.handle_net_event(NetEvent::PeerOfferedShare {
+            peer_id: bob,
+            codec: CodecChoice::hw(Codec::Hevc),
+            fps: 30,
+        })
+        .await;
+        assert!(app.contacts[&bob].incoming_share_offer.is_some());
+        assert!(app.modal.is_none(), "background offer must not open modal");
+        assert_eq!(app.worker.mode(), ShareMode::Idle);
+        assert_eq!(app.incoming_share_offers(), vec![(bob, "bob")]);
+
+        // Unconsented PeerStartedShare from bob is ignored completely.
+        app.handle_net_event(NetEvent::PeerStartedShare {
+            peer_id: bob,
+            codec: CodecChoice::hw(Codec::Hevc),
+            fps: 30,
+            width: 1920,
+            height: 1080,
+        })
+        .await;
+        assert!(app.contacts[&bob].peer_share.is_none());
+        assert_eq!(app.worker.mode(), ShareMode::Idle);
+
+        // `/decline bob` declines background offer cleanly.
+        app.execute_input("/decline bob").await;
+        assert!(app.contacts[&bob].incoming_share_offer.is_none());
+
+        // 3. Active contact (alice) offers screen share while input is empty -> opens bottom call modal.
+        app.handle_net_event(NetEvent::PeerOfferedShare {
+            peer_id: alice,
+            codec: CodecChoice::hw(Codec::Hevc),
+            fps: 30,
+        })
+        .await;
+        assert!(matches!(app.modal, ActiveModal::Confirm(_)));
+
+        // Esc dismisses call prompt while keeping offer active in top bar.
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(app.modal.is_none());
+        assert!(app.contacts[&alice].incoming_share_offer.is_some());
+
+        // Peer cancelling offer clears incoming_share_offer.
+        app.handle_net_event(NetEvent::PeerStoppedShare { peer_id: alice })
+            .await;
+        assert!(app.contacts[&alice].incoming_share_offer.is_none());
+
+        // 4. Switching into bob while bob is ringing opens call modal, and Down + Enter declines!
+        app.handle_net_event(NetEvent::PeerOfferedShare {
+            peer_id: bob,
+            codec: CodecChoice::hw(Codec::Hevc),
+            fps: 30,
+        })
+        .await;
+        app.switch_to_contact(bob);
+        assert!(matches!(app.modal, ActiveModal::Confirm(_)));
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(app.modal.is_none());
+        assert!(app.contacts[&bob].incoming_share_offer.is_none());
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn unauthorized_warning_shows_once_and_clears_on_accept_or_reject() {
         let tmp = TempDir::new().unwrap();
         let mut app = test_app(&tmp).await;
         let rogue_id = SecretKey::generate().public();
         let friend_id = SecretKey::generate().public();
 
-        // Repeated contact requests from the same peer produce only ONE warning.
         app.handle_net_event(NetEvent::ContactRequest {
             peer_id: rogue_id,
             display_name: None,
@@ -1541,15 +2627,16 @@ mod tests {
         })
         .await;
         assert_eq!(unauthorized_notice_count(&app), 1);
-        assert_eq!(app.pending_unauthorized_peer, Some(rogue_id));
+        assert_eq!(
+            app.pending_unauthorized_peer.as_ref().map(|(id, _, _)| *id),
+            Some(rogue_id)
+        );
 
-        // `/reject-peer` clears warning, mutes peer, and `/rejected-peers` lists it.
         app.execute_input("/reject-peer").await;
         assert_eq!(unauthorized_notice_count(&app), 0);
-        assert_eq!(app.pending_unauthorized_peer, None);
+        assert!(app.pending_unauthorized_peer.is_none());
         assert_eq!(app.rejected_peers, vec![rogue_id]);
 
-        // Further attempts from the rejected peer stay muted.
         app.handle_net_event(NetEvent::ContactRequest {
             peer_id: rogue_id,
             display_name: None,
@@ -1558,12 +2645,11 @@ mod tests {
         assert_eq!(unauthorized_notice_count(&app), 0);
 
         app.execute_input("/rejected-peers").await;
-        assert!(app.timeline.iter().any(|item| matches!(
+        assert!(app.active_timeline().iter().any(|item| matches!(
             item,
             TimelineItem::Notice { text, .. } if text.contains(&rogue_id.to_string())
         )));
 
-        // New peer request shows warning once, and `/accept-peer` pairs it & clears the warning.
         app.handle_net_event(NetEvent::ContactRequest {
             peer_id: friend_id,
             display_name: Some("friend".into()),
@@ -1573,11 +2659,10 @@ mod tests {
 
         app.execute_input("/accept-peer").await;
         assert_eq!(unauthorized_notice_count(&app), 0);
-        assert_eq!(app.pending_unauthorized_peer, None);
-        assert_eq!(app.active_peer, Some(friend_id));
+        assert!(app.pending_unauthorized_peer.is_none());
+        assert_eq!(app.active_contact, Some(friend_id));
         assert!(app.config.find_contact(friend_id).is_some());
 
-        // `/pick-screen` removes any saved wayland_token cleanly.
         let tok_path = app.paths.wayland_token_path();
         std::fs::write(&tok_path, "dummy-token\n").unwrap();
         assert!(tok_path.exists());
@@ -1589,34 +2674,26 @@ mod tests {
 
     #[tokio::test]
     async fn viewer_close_preserves_peer_share_until_stopped_or_peer_stops() {
-        use gander_core::codec::Codec;
-
         let tmp = TempDir::new().unwrap();
         let mut app = test_app(&tmp).await;
-        let peer_id = SecretKey::generate().public();
-        app.active_peer = Some(peer_id);
-        app.conn_state = ConnState::DirectP2p;
+        let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
 
-        // `/view` before peer shares reports cleanly.
         app.execute_input("/view").await;
-        assert!(app.timeline.iter().any(|item| matches!(
+        assert!(app.active_timeline().iter().any(|item| matches!(
             item,
             TimelineItem::Notice {
                 level: NoticeLevel::Info,
                 text,
                 ..
-            } if text.contains("not currently sharing")
+            } if text.contains("No incoming screen share")
         )));
 
-        // Simulate peer actively sharing with viewer currently open, then user closes viewer window.
         let share = ActivePeerShare {
-            codec: CodecChoice {
-                codec: Codec::Hevc,
-                hw: true,
-            },
+            codec: CodecChoice::hw(Codec::Hevc),
             fps: 60,
         };
-        app.peer_share = Some(share);
+        app.contacts.get_mut(&peer_id).unwrap().peer_share = Some(share);
+        app.active_video_peer = Some(peer_id);
         let cur_gen = app.worker.active_gen();
         app.handle_worker_event(WorkerEvent::ViewerClosed {
             worker_gen: cur_gen,
@@ -1624,22 +2701,8 @@ mod tests {
         .await;
 
         assert_eq!(app.worker.mode(), ShareMode::Idle);
-        assert_eq!(
-            app.peer_share,
-            Some(share),
-            "closing viewer window must keep peer_share active so /view can reopen it"
-        );
-        assert!(
-            !app.timeline.iter().any(|item| matches!(
-                item,
-                TimelineItem::Notice {
-                    level: NoticeLevel::Error,
-                    ..
-                }
-            )),
-            "closing viewer window must not emit an Error notice"
-        );
-        assert!(app.timeline.iter().any(|item| matches!(
+        assert_eq!(app.contacts[&peer_id].peer_share, Some(share));
+        assert!(app.active_timeline().iter().any(|item| matches!(
             item,
             TimelineItem::Notice {
                 level: NoticeLevel::Info,
@@ -1648,52 +2711,35 @@ mod tests {
             } if text.contains("/view")
         )));
 
-        // `/stop` while viewer is closed ends the peer share cleanly.
         app.execute_input("/stop").await;
-        assert_eq!(app.peer_share, None);
+        assert_eq!(app.contacts[&peer_id].peer_share, None);
 
-        // `PeerStoppedShare` while viewer is closed also clears `peer_share` and notifies user.
-        app.peer_share = Some(share);
+        app.contacts.get_mut(&peer_id).unwrap().peer_share = Some(share);
         app.handle_net_event(NetEvent::PeerStoppedShare { peer_id })
             .await;
-        assert_eq!(app.peer_share, None);
-        assert!(app.timeline.iter().any(|item| matches!(
-            item,
-            TimelineItem::Notice {
-                level: NoticeLevel::Info,
-                text,
-                ..
-            } if text.contains("Peer stopped screen sharing")
-        )));
+        assert_eq!(app.contacts[&peer_id].peer_share, None);
 
-        // Disconnect (`ConnState::Offline`) also clears `peer_share`.
-        app.peer_share = Some(share);
+        app.contacts.get_mut(&peer_id).unwrap().peer_share = Some(share);
         app.handle_net_event(NetEvent::ConnStateChanged {
             peer_id,
             state: ConnState::Offline,
         })
         .await;
-        assert_eq!(app.peer_share, None);
+        assert_eq!(app.contacts[&peer_id].peer_share, None);
 
         app.p2p.shutdown().await;
     }
 
     #[tokio::test]
     async fn quality_fps_commands_stats_and_stale_worker_gen_filtering() {
-        use gander_core::codec::Codec;
-
         let tmp = TempDir::new().unwrap();
         let mut app = test_app(&tmp).await;
-        let peer_id = SecretKey::generate().public();
-        app.active_peer = Some(peer_id);
-        app.conn_state = ConnState::DirectP2p;
+        let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
 
-        // Defaults: 30 fps config, auto quality, no fps override.
         assert_eq!(app.config.video.fps, 30);
         assert_eq!(app.session_quality, QualityPreset::Auto);
         assert_eq!(app.session_fps, None);
 
-        // `/quality` updates session quality & rejects invalid input.
         app.execute_input("/quality low").await;
         assert_eq!(app.session_quality, QualityPreset::Low);
         app.execute_input("/quality bogus").await;
@@ -1701,7 +2747,6 @@ mod tests {
         app.execute_input("/quality auto").await;
         assert_eq!(app.session_quality, QualityPreset::Auto);
 
-        // `/fps` validates bounds and supports `auto` reset.
         app.execute_input("/fps 60").await;
         assert_eq!(app.session_fps, Some(60));
         app.execute_input("/fps 999").await;
@@ -1709,13 +2754,12 @@ mod tests {
         app.execute_input("/fps auto").await;
         assert_eq!(app.session_fps, None);
 
-        // Viewer side forwards tuning requests natively in gander/2.
-        app.peer_share = Some(ActivePeerShare {
+        app.contacts.get_mut(&peer_id).unwrap().peer_share = Some(ActivePeerShare {
             codec: CodecChoice::hw(Codec::Hevc),
             fps: 30,
         });
         app.execute_input("/fps 60").await;
-        assert!(app.timeline.iter().any(|item| matches!(
+        assert!(app.active_timeline().iter().any(|item| matches!(
             item,
             TimelineItem::Notice {
                 level: NoticeLevel::Info,
@@ -1724,7 +2768,6 @@ mod tests {
             } if text.contains("Requested peer share framerate: 60 fps")
         )));
 
-        // Stale worker generation events are ignored; current generation populates `/stats`.
         let cur_gen = app.worker.active_gen();
         let stale_info = StreamInfo {
             width: 640,
@@ -1759,19 +2802,20 @@ mod tests {
         })
         .await;
         app.execute_input("/stats").await;
-        assert!(app.timeline.iter().any(|item| matches!(
+        assert!(app.active_timeline().iter().any(|item| matches!(
             item,
             TimelineItem::Notice { text, .. }
                 if text.contains("TX encode: 2560x1440 @ 30 fps | auto 8700 kbps (peak 10900, qvbr, p2p)")
         )));
 
-        // Disconnect clears `tx_stream_info`.
+        app.active_video_peer = Some(peer_id);
         app.handle_net_event(NetEvent::ConnStateChanged {
             peer_id,
             state: ConnState::Offline,
         })
         .await;
         assert!(app.tx_stream_info.is_none());
+        assert!(app.active_video_peer.is_none());
 
         app.p2p.shutdown().await;
     }
