@@ -597,3 +597,114 @@ async fn unpaired_dial_backoff_does_not_spin() {
     node_b.shutdown().await;
     node_a.shutdown().await;
 }
+
+#[tokio::test]
+async fn real_shared_invite_store_one_step_p2p_auto_accept_and_replay_rejection() {
+    use gander_core::invite::{DEFAULT_INVITE_TTL_SECS, SharedInviteStore, decode_invite_uri};
+
+    let tmp = TempDir::new().unwrap();
+    let paths_a = AppPaths::from_roots(
+        tmp.path().join("a/cfg"),
+        tmp.path().join("a/data"),
+        tmp.path().join("a/run"),
+    );
+
+    let key_a = SecretKey::generate();
+    let key_b = SecretKey::generate();
+    let key_c = SecretKey::generate();
+    let id_a = key_a.public();
+    let id_b = key_b.public();
+    let id_c = key_c.public();
+
+    // Node A uses the real disk-backed BLAKE3 SharedInviteStore.
+    let store_a = SharedInviteStore::load_or_init(&paths_a).unwrap();
+    let (_pending, uri) = store_a
+        .create_invite(id_a, Some("Alice"), Some("bob"), DEFAULT_INVITE_TTL_SECS)
+        .unwrap();
+    let parsed = decode_invite_uri(&uri).unwrap();
+    assert_eq!(parsed.peer_id, id_a);
+
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: Vec::new(),
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: Some(Arc::new(store_a.clone())),
+    })
+    .await
+    .unwrap();
+
+    // Node B decodes the gander://invite/... URI and connects to A in one step.
+    let (node_b, mut rx_b) = P2pNode::spawn(P2pConfig {
+        secret_key: key_b,
+        peers: vec![PeerDialSpec::with_invite_token(parsed.peer_id, parsed.token.clone())],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Bob".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+    node_b.connect_addr(node_a.local_addr());
+
+    let (redeemed_id, label) = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::InviteRedeemed { peer_id, label, .. } => Some((peer_id, label)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(redeemed_id, id_b);
+    assert_eq!(label.as_deref(), Some("bob"));
+    assert!(store_a.active_invites().unwrap().is_empty());
+
+    recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::SessionReady {
+            peer_id,
+            display_name,
+            ..
+        } if peer_id == id_a => {
+            assert_eq!(display_name.as_deref(), Some("Alice"));
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Node C replays the exact same invite URI -> rejected cleanly as ContactRequest.
+    let (node_c, _rx_c) = P2pNode::spawn(P2pConfig {
+        secret_key: key_c,
+        peers: vec![PeerDialSpec::with_invite_token(parsed.peer_id, parsed.token)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Attacker".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+    node_c.connect_addr(node_a.local_addr());
+
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::ContactRequest { peer_id, .. } if peer_id == id_c => Some(()),
+        NetEvent::InviteRedeemed { peer_id, .. } if peer_id == id_c => {
+            panic!("single-use invite must never be redeemed twice")
+        }
+        _ => None,
+    })
+    .await;
+
+    node_c.shutdown().await;
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}

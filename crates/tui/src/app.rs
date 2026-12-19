@@ -3,7 +3,10 @@ use crate::modal::{
     ActiveModal, ConfirmAction, ConfirmModalState, ConfirmOption, ContactPickerState, PickerEntry,
     PickerPurpose, fuzzy_score,
 };
-use crate::platform::{copy_to_clipboard, extract_copy_target, send_notification_async};
+use crate::platform::{
+    build_invite_snippet, copy_to_clipboard, extract_copy_target, open_mailto,
+    register_url_handler, send_notification_async, unregister_url_handler,
+};
 use crate::ui;
 use crate::worker::{ShareMode, VideoWorkerManager, WorkerEvent, probe_capabilities};
 use anyhow::{Context, Result};
@@ -19,6 +22,10 @@ use gander_core::EndpointId;
 use gander_core::bitrate::{MAX_USER_FPS, MIN_USER_FPS, QualityPreset, TransportPath};
 use gander_core::codec::{Capabilities, CodecChoice, NegotiatedCodecs, missing_hw_warning};
 use gander_core::config::{AppConfig, load_or_create_secret_key};
+use gander_core::control_ipc::{ControlIpcRequest, ControlIpcServer};
+use gander_core::invite::{
+    DEFAULT_INVITE_TTL_SECS, SharedInviteStore, decode_invite_uri, drain_pending_uri_invites,
+};
 use gander_core::ipc::StreamInfo;
 use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode, PeerDialSpec};
 use gander_core::paths::AppPaths;
@@ -26,9 +33,10 @@ use gander_core::storage::{ChatMessage, ChatStore, delete_peer_history, now_unix
 use n0_future::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::stdout;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -137,6 +145,8 @@ pub struct PendingRequest {
 pub struct App {
     pub paths: AppPaths,
     pub config: AppConfig,
+    pub invites: SharedInviteStore,
+    pub pending_uri_invites: VecDeque<String>,
     pub contacts: HashMap<EndpointId, ContactViewState>,
     pub active_contact: Option<EndpointId>,
     pub previous_contact: Option<EndpointId>,
@@ -1139,8 +1149,12 @@ impl App {
             } => {
                 self.remove_contact_confirmed(peer_id, delete_history).await;
             }
+            ConfirmAction::JoinInvite { uri } => {
+                self.join_invite_uri(&uri);
+            }
             ConfirmAction::Cancel => {}
         }
+        self.maybe_show_next_invite_confirmation();
     }
 
     fn on_input_changed(&mut self) {
@@ -1189,6 +1203,51 @@ impl App {
                             self.push_notice(
                                 NoticeLevel::Error,
                                 format!("Invalid EndpointId '{id_str}': {e}"),
+                            );
+                        }
+                    }
+                    self.set_active_scroll_from_bottom(0);
+                }
+                ParsedCommand::Invite(arg) => self.handle_invite_command(arg).await,
+                ParsedCommand::Join(arg) => {
+                    if arg.is_empty() {
+                        self.push_notice(
+                            NoticeLevel::Error,
+                            "Usage: /join <gander://invite/...>",
+                        );
+                    } else {
+                        self.join_invite_uri(arg);
+                    }
+                    self.set_active_scroll_from_bottom(0);
+                }
+                ParsedCommand::RegisterHandler => {
+                    match std::env::current_exe()
+                        .context("failed locating current executable")
+                        .and_then(|exe| register_url_handler(&exe))
+                    {
+                        Ok(msg) => {
+                            self.push_notice(NoticeLevel::Info, msg);
+                            self.set_toast("gander:// handler registered");
+                        }
+                        Err(e) => {
+                            self.push_notice(
+                                NoticeLevel::Error,
+                                format!("Failed registering gander:// handler: {e}"),
+                            );
+                        }
+                    }
+                    self.set_active_scroll_from_bottom(0);
+                }
+                ParsedCommand::UnregisterHandler => {
+                    match unregister_url_handler() {
+                        Ok(msg) => {
+                            self.push_notice(NoticeLevel::Info, msg);
+                            self.set_toast("gander:// handler removed");
+                        }
+                        Err(e) => {
+                            self.push_notice(
+                                NoticeLevel::Error,
+                                format!("Failed removing gander:// handler: {e}"),
                             );
                         }
                     }
@@ -1259,7 +1318,7 @@ impl App {
                 ParsedCommand::Help => {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "Commands: /to [name|-], /unread, /add <id> [alias], /name [name|clear], /rename [old] <new>, /accept [alias], /reject, /block [contact|id], /unblock [id], /blocked, /remove [contact], /share, /view [alias], /decline [alias], /stop, /pick-screen, /quality <low|auto|high>, /fps <15|30|60|auto>, /id, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
+                        "Commands: /to [name|-], /unread, /add <id> [alias], /invite [alias] [email] | list | revoke <id>, /join <uri>, /register-handler, /unregister-handler, /name [name|clear], /rename [old] <new>, /accept [alias], /reject, /block [contact|id], /unblock [id], /blocked, /remove [contact], /share, /view [alias], /decline [alias], /stop, /pick-screen, /quality <low|auto|high>, /fps <15|30|60|auto>, /id, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
                     );
                     self.set_active_scroll_from_bottom(0);
                 }
@@ -1299,6 +1358,280 @@ impl App {
             }
             Err(e) => {
                 self.push_notice(NoticeLevel::Error, format!("Failed saving message: {e}"));
+            }
+        }
+    }
+
+    async fn handle_invite_command(&mut self, arg: &str) {
+        let trimmed = arg.trim();
+        if trimmed.eq_ignore_ascii_case("list") {
+            match self.invites.active_invites() {
+                Ok(list) if list.is_empty() => {
+                    self.push_notice(NoticeLevel::Info, "No active pending invites.");
+                }
+                Ok(list) => {
+                    let now = now_unix_secs();
+                    let lines = list
+                        .iter()
+                        .map(|inv| {
+                            let rem_hours = inv.expires_at.saturating_sub(now) / 3600;
+                            let lbl = inv
+                                .label
+                                .as_deref()
+                                .map(|l| format!(" label={l}"))
+                                .unwrap_or_default();
+                            format!("  {}  (expires in {}h){lbl}", inv.short_id, rem_hours)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        format!("Active single-use invites:\n{lines}"),
+                    );
+                }
+                Err(e) => {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        format!("Failed reading invites: {e}"),
+                    );
+                }
+            }
+            self.set_active_scroll_from_bottom(0);
+            return;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("revoke")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let short_id = rest.trim();
+            if short_id.is_empty() {
+                self.push_notice(NoticeLevel::Error, "Usage: /invite revoke <short_id>");
+                return;
+            }
+            match self.invites.revoke(short_id) {
+                Ok(true) => {
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        format!("Revoked invite '{short_id}'."),
+                    );
+                    self.set_toast("Invite revoked");
+                }
+                Ok(false) => {
+                    self.push_notice(
+                        NoticeLevel::Warning,
+                        format!("No active invite found with id '{short_id}'."),
+                    );
+                }
+                Err(e) => {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        format!("Failed revoking invite: {e}"),
+                    );
+                }
+            }
+            self.set_active_scroll_from_bottom(0);
+            return;
+        }
+
+        // Parse optional `[alias]` and optional `[email]` (token containing `@`).
+        let mut alias: Option<&str> = None;
+        let mut email: Option<&str> = None;
+        for token in trimmed.split_whitespace() {
+            if token.contains('@') && email.is_none() {
+                email = Some(token);
+            } else if alias.is_none() {
+                alias = Some(token);
+            }
+        }
+
+        let local_id = self.p2p.local_id();
+        let display_name = self.config.display_name.clone();
+        match self.invites.create_invite(
+            local_id,
+            display_name.as_deref(),
+            alias,
+            DEFAULT_INVITE_TTL_SECS,
+        ) {
+            Ok((entry, uri)) => {
+                let snippet = build_invite_snippet(&uri, display_name.as_deref());
+                let copied = copy_to_clipboard(&snippet).await.is_ok();
+                let lbl_note = entry
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" for '{l}'"))
+                    .unwrap_or_default();
+                let clip_note = if copied {
+                    " (invite snippet copied to clipboard)"
+                } else {
+                    ""
+                };
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "Created single-use invite [{}]{lbl_note} (expires in 7d){clip_note}:\n{uri}",
+                        entry.short_id
+                    ),
+                );
+                if let Some(addr) = email {
+                    let subject = match &display_name {
+                        Some(n) => format!("{n} invited you to gander"),
+                        None => "Invitation to chat on gander".to_string(),
+                    };
+                    match open_mailto(addr, &subject, &snippet).await {
+                        Ok(()) => {
+                            self.set_toast(format!("Opened mail draft for {addr}"));
+                        }
+                        Err(e) => {
+                            self.push_notice(
+                                NoticeLevel::Warning,
+                                format!("Could not open mail client ({e}); invite is in your clipboard."),
+                            );
+                            self.set_toast("Invite copied to clipboard");
+                        }
+                    }
+                } else if copied {
+                    self.set_toast("Invite copied to clipboard");
+                }
+            }
+            Err(e) => {
+                self.push_notice(
+                    NoticeLevel::Error,
+                    format!("Failed creating invite: {e}"),
+                );
+            }
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    pub fn queue_invite_confirmation(&mut self, uri: String) {
+        let parsed = match decode_invite_uri(&uri) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_notice(NoticeLevel::Error, format!("Ignoring invalid invite URI: {e}"));
+                return;
+            }
+        };
+        if parsed.peer_id == self.p2p.local_id() {
+            self.push_notice(NoticeLevel::Warning, "Ignored invite URI pointing to yourself.");
+            return;
+        }
+        if !self.terminal_focused {
+            let who = parsed
+                .name
+                .clone()
+                .unwrap_or_else(|| AppConfig::short_id_prefix(parsed.peer_id));
+            send_notification_async(
+                "gander · invite received",
+                &format!("Confirm invite from {who} in gander"),
+            );
+        }
+        if !self.pending_uri_invites.iter().any(|u| u == &uri) {
+            self.pending_uri_invites.push_back(uri);
+        }
+        self.maybe_show_next_invite_confirmation();
+    }
+
+    pub fn maybe_show_next_invite_confirmation(&mut self) {
+        if self.modal.is_open() {
+            return;
+        }
+        while let Some(uri) = self.pending_uri_invites.pop_front() {
+            let Ok(parsed) = decode_invite_uri(&uri) else {
+                continue;
+            };
+            if parsed.peer_id == self.p2p.local_id() {
+                continue;
+            }
+            let short_id = AppConfig::short_id_prefix(parsed.peer_id);
+            let who = parsed
+                .name
+                .as_deref()
+                .map(|n| format!("'{n}' ({short_id}…)"))
+                .unwrap_or_else(|| format!("{short_id}…"));
+            self.modal = ActiveModal::Confirm(ConfirmModalState::new(
+                format!("Join invite from {who}?"),
+                Some(format!("EndpointId: {}", parsed.peer_id)),
+                vec![
+                    ConfirmOption {
+                        label: "Accept & Connect".into(),
+                        action: ConfirmAction::JoinInvite { uri },
+                    },
+                    ConfirmOption {
+                        label: "Cancel".into(),
+                        action: ConfirmAction::Cancel,
+                    },
+                ],
+            ));
+            return;
+        }
+    }
+
+    fn join_invite_uri(&mut self, raw: &str) {
+        let parsed = match decode_invite_uri(raw) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_notice(NoticeLevel::Error, format!("Invalid invite URI: {e}"));
+                return;
+            }
+        };
+        let local_id = self.p2p.local_id();
+        if parsed.peer_id == local_id {
+            self.push_notice(
+                NoticeLevel::Error,
+                "Cannot join your own invite link.",
+            );
+            return;
+        }
+
+        let alias = if let Some(existing) = self.config.find_contact(parsed.peer_id) {
+            existing.alias.clone()
+        } else {
+            match self.config.add_contact(
+                &self.paths,
+                local_id,
+                parsed.peer_id,
+                parsed.name.as_deref(),
+                Some(parsed.token.clone()),
+            ) {
+                Ok(entry) => entry.alias,
+                Err(e) => {
+                    self.push_notice(NoticeLevel::Error, format!("Failed adding contact: {e}"));
+                    return;
+                }
+            }
+        };
+
+        if !self.contacts.contains_key(&parsed.peer_id) {
+            match ContactViewState::open(&self.paths, parsed.peer_id, alias.clone()) {
+                Ok(mut view) => {
+                    view.advertised_name = parsed.name.clone();
+                    self.contacts.insert(parsed.peer_id, view);
+                }
+                Err(e) => {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        format!("Failed opening chat store: {e}"),
+                    );
+                    return;
+                }
+            }
+        }
+
+        self.session_rejected.remove(&parsed.peer_id);
+        self.remove_pending_request(parsed.peer_id);
+        self.p2p.add_peer(parsed.peer_id, Some(parsed.token));
+        self.switch_to_contact(parsed.peer_id);
+        self.push_notice(
+            NoticeLevel::Info,
+            format!("Joined invite from '{alias}' ({}) — connecting...", parsed.peer_id),
+        );
+        self.set_toast(format!("Connecting to {alias}"));
+    }
+
+    pub fn handle_control_ipc(&mut self, req: ControlIpcRequest) {
+        match req {
+            ControlIpcRequest::OpenInvite { uri } => {
+                self.queue_invite_confirmation(uri);
             }
         }
     }
@@ -2680,6 +3013,24 @@ impl App {
             } => {
                 let preferred = label.as_deref().or(display_name.as_deref());
                 self.pair_peer(peer_id, preferred);
+                if let Some(view) = self.contacts.get_mut(&peer_id)
+                    && display_name.is_some()
+                {
+                    view.advertised_name = display_name;
+                }
+                let alias = self.contact_alias(peer_id);
+                self.push_notice_for_peer(
+                    peer_id,
+                    NoticeLevel::Info,
+                    format!("{alias} joined via your single-use invite!"),
+                );
+                self.set_toast(format!("{alias} joined via invite"));
+                if !self.terminal_focused {
+                    send_notification_async(
+                        &format!("gander · {alias}"),
+                        "joined via your invite",
+                    );
+                }
             }
             NetEvent::BlockedAttempt(_) => {}
             NetEvent::StatusNotice { peer_id, message } => {
@@ -2771,10 +3122,11 @@ impl App {
     }
 }
 
-pub async fn run_tui(paths: AppPaths) -> Result<()> {
+pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Result<()> {
     paths.ensure_dirs()?;
     let secret_key = load_or_create_secret_key(&paths)?;
     let config = AppConfig::load_or_init(&paths)?;
+    let invites = SharedInviteStore::load_or_init(&paths)?;
 
     let mut peers: Vec<PeerDialSpec> = Vec::new();
     let mut contacts: HashMap<EndpointId, ContactViewState> = HashMap::new();
@@ -2806,11 +3158,19 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
         use_n0_preset: true,
         relay_mode: None,
         enable_mdns: true,
-        invite_verifier: None,
+        invite_verifier: Some(Arc::new(invites.clone())),
     })
     .await?;
 
     let (worker, mut worker_rx) = VideoWorkerManager::new(paths.clone());
+
+    let (_ctrl_server, mut ctrl_rx) = match ControlIpcServer::bind(&paths).await {
+        Ok((srv, rx)) => (Some(srv), Some(rx)),
+        Err(e) => {
+            tracing::warn!("control IPC listener not bound: {e}");
+            (None, None)
+        }
+    };
 
     let mut global_timeline = Vec::new();
     if let Some(warning) = missing_hw_warning(&local_caps) {
@@ -2833,15 +3193,17 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
             level: NoticeLevel::Info,
             tag: NoticeTag::General,
             text: format!(
-                "No contacts configured yet. Your EndpointId: {}\nAdd a contact using `/add <id> [alias]` or `gander --add <id> [alias]`.",
+                "No contacts configured yet. Your EndpointId: {}\nAdd a contact using `/add <id> [alias]`, `/invite [alias] [email]`, or `/join <uri>`.",
                 p2p.local_id()
             ),
         });
     }
 
     let mut app = App {
-        paths,
+        paths: paths.clone(),
         config,
+        invites,
+        pending_uri_invites: VecDeque::new(),
         contacts,
         active_contact,
         previous_contact: None,
@@ -2867,6 +3229,16 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
         should_quit: false,
     };
 
+    // Load any invites queued while the TUI was closed + any startup URI argument for confirmation.
+    if let Ok(queued) = drain_pending_uri_invites(&paths) {
+        for uri in queued {
+            app.queue_invite_confirmation(uri);
+        }
+    }
+    for uri in startup_uri_invites {
+        app.queue_invite_confirmation(uri);
+    }
+
     install_panic_hook();
     enable_raw_mode().context("failed to enable terminal raw mode")?;
     let mut out = stdout();
@@ -2874,7 +3246,14 @@ pub async fn run_tui(paths: AppPaths) -> Result<()> {
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
 
-    let run_res = run_event_loop(&mut terminal, &mut app, &mut net_rx, &mut worker_rx).await;
+    let run_res = run_event_loop(
+        &mut terminal,
+        &mut app,
+        &mut net_rx,
+        &mut worker_rx,
+        &mut ctrl_rx,
+    )
+    .await;
 
     restore_terminal();
     let _ = terminal.show_cursor();
@@ -2889,6 +3268,7 @@ async fn run_event_loop(
     app: &mut App,
     net_rx: &mut UnboundedReceiver<NetEvent>,
     worker_rx: &mut UnboundedReceiver<WorkerEvent>,
+    ctrl_rx: &mut Option<UnboundedReceiver<ControlIpcRequest>>,
 ) -> Result<()> {
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -2918,6 +3298,14 @@ async fn run_event_loop(
             }
             Some(worker_ev) = worker_rx.recv() => {
                 app.handle_worker_event(worker_ev).await;
+            }
+            Some(ctrl_req) = async {
+                match ctrl_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                app.handle_control_ipc(ctrl_req);
             }
             _ = tick.tick() => {
                 if app.toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
@@ -2984,6 +3372,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let secret_key = SecretKey::generate();
         let config = AppConfig::load_or_init(&paths).unwrap();
+        let invites = SharedInviteStore::load_or_init(&paths).unwrap();
         let local_caps = Capabilities::default();
         let (p2p, _rx) = P2pNode::spawn(P2pConfig {
             secret_key,
@@ -2995,7 +3384,7 @@ mod tests {
             use_n0_preset: false,
             relay_mode: None,
             enable_mdns: false,
-            invite_verifier: None,
+            invite_verifier: Some(Arc::new(invites.clone())),
         })
         .await
         .unwrap();
@@ -3004,6 +3393,8 @@ mod tests {
         App {
             paths,
             config,
+            invites,
+            pending_uri_invites: VecDeque::new(),
             contacts: HashMap::new(),
             active_contact: None,
             previous_contact: None,
@@ -3428,6 +3819,71 @@ mod tests {
         assert!(!app.contacts.contains_key(&carol));
         assert!(app.config.parsed_blocked_peers().contains(&carol));
         assert_eq!(app.active_contact, None);
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invite_commands_and_control_ipc_confirmation_gate() {
+        use gander_core::invite::encode_invite_uri;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+
+        // 1. `/invite bob`, `/invite list`, `/invite revoke <short_id>`.
+        app.execute_input("/invite bob").await;
+        let active = app.invites.active_invites().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].label.as_deref(), Some("bob"));
+        let short_id = active[0].short_id.clone();
+
+        app.execute_input("/invite list").await;
+        assert!(app.active_timeline().iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice { text, .. } if text.contains(&short_id)
+        )));
+
+        app.execute_input(&format!("/invite revoke {short_id}"))
+            .await;
+        assert!(app.invites.active_invites().unwrap().is_empty());
+
+        // 2. Incoming ControlIpcRequest::OpenInvite opens confirmation modal and NEVER auto-adds!
+        let inviter_id = SecretKey::generate().public();
+        let uri = encode_invite_uri(
+            inviter_id,
+            "0123456789abcdef0123456789abcdef",
+            Some("Alice"),
+        )
+        .unwrap();
+
+        app.handle_control_ipc(ControlIpcRequest::OpenInvite { uri: uri.clone() });
+        assert!(matches!(app.modal, ActiveModal::Confirm(_)));
+        assert!(
+            app.config.find_contact(inviter_id).is_none(),
+            "OS link click must never auto-add peer before user confirms"
+        );
+
+        // Selecting Cancel (Down + Enter) leaves contacts unchanged.
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(app.modal.is_none());
+        assert!(app.config.find_contact(inviter_id).is_none());
+
+        // Re-sending OpenInvite and pressing Enter (Accept & Connect) adds peer + token!
+        app.handle_control_ipc(ControlIpcRequest::OpenInvite { uri });
+        assert!(matches!(app.modal, ActiveModal::Confirm(_)));
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(app.modal.is_none());
+        let saved = app
+            .config
+            .find_contact(inviter_id)
+            .expect("confirmed invite must add contact");
+        assert_eq!(saved.alias, "Alice");
+        assert_eq!(
+            saved.pending_invite_token.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(app.active_contact, Some(inviter_id));
 
         app.p2p.shutdown().await;
     }

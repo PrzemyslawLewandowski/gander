@@ -86,4 +86,51 @@ fn cli_id_add_and_contacts_roundtrip() {
         .output()
         .unwrap();
     assert!(!add_self.status.success());
+
+    // 6. `--invite` mints a `gander://invite/...` URI, and clicking it non-interactively
+    //    queues it for confirmation rather than auto-adding to config.toml.
+    let inv_out = Command::new(gander_bin())
+        .args(["--invite", "bob"])
+        .env("XDG_CONFIG_HOME", tmp_a.path().join("cfg"))
+        .env("XDG_DATA_HOME", tmp_a.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(inv_out.status.success());
+    let invite_uri = String::from_utf8(inv_out.stdout).unwrap().trim().to_string();
+    assert!(invite_uri.starts_with("gander://invite/"));
+
+    let tmp_c = TempDir::new().unwrap();
+    let click_out = Command::new(gander_bin())
+        .arg(&invite_uri)
+        .env("XDG_CONFIG_HOME", tmp_c.path().join("cfg"))
+        .env("XDG_DATA_HOME", tmp_c.path().join("data"))
+        .env("XDG_RUNTIME_DIR", tmp_c.path().join("run"))
+        .output()
+        .unwrap();
+    assert!(
+        click_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&click_out.stderr)
+    );
+    let queued = std::fs::read_to_string(
+        tmp_c.path().join("cfg/gander/pending_uri_invites.json"),
+    )
+    .unwrap();
+    assert!(queued.contains(&invite_uri));
+    assert!(
+        !tmp_c.path().join("cfg/gander/config.toml").exists(),
+        "non-interactive link click must queue for confirmation without auto-adding contact"
+    );
+
+    // 7. Explicit `--join <uri>` saves contact + pending token immediately.
+    let join_out = Command::new(gander_bin())
+        .args(["--join", &invite_uri])
+        .env("XDG_CONFIG_HOME", tmp_c.path().join("cfg"))
+        .env("XDG_DATA_HOME", tmp_c.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(join_out.status.success());
+    let cfg_c = std::fs::read_to_string(tmp_c.path().join("cfg/gander/config.toml")).unwrap();
+    assert!(cfg_c.contains(&peer_a));
+    assert!(cfg_c.contains("pending_invite_token"));
 }

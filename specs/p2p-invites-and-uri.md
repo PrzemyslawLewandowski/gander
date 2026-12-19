@@ -1,6 +1,6 @@
 # Single-Use P2P Invite Tokens, `mailto:` Invites & `gander://` URI Handler
 
-- **Status**: `Proposed`
+- **Status**: `Implemented`
 - **Related Crates**: `gander-core`, `gander-tui`
 - **Depends On**: `specs/contact-lifecycle.md` (Session 4 of 4 in the multi-contact roadmap)
 

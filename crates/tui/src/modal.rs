@@ -368,6 +368,9 @@ pub enum ConfirmAction {
         peer_id: EndpointId,
         delete_history: bool,
     },
+    JoinInvite {
+        uri: String,
+    },
     Cancel,
 }
 

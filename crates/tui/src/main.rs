@@ -8,11 +8,18 @@ mod worker;
 
 use anyhow::{Context, Result, bail};
 use gander_core::config::{AppConfig, load_or_create_secret_key};
+use gander_core::control_ipc::{ControlIpcRequest, ControlIpcResponse, send_control_request};
+use gander_core::invite::{
+    DEFAULT_INVITE_TTL_SECS, InviteStore, decode_invite_uri, is_invite_uri,
+    queue_pending_uri_invite,
+};
 use gander_core::paths::AppPaths;
 use gander_core::{RelayMap, RelayMode, RelayUrl};
 use std::fs::OpenOptions;
+use std::io::IsTerminal;
 use std::str::FromStr;
 use std::sync::Mutex;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 fn init_file_logging(paths: &AppPaths) {
@@ -41,22 +48,27 @@ fn print_help() {
         "gander - ultra-lightweight P2P terminal messenger & screen sharing\n\
          \n\
          USAGE:\n\
-           gander                         Launch interactive TUI\n\
-           gander --id                    Print local EndpointId and exit\n\
-           gander --add <id> [alias]      Save contact EndpointId to config.toml and exit\n\
-           gander --contacts              List saved contacts and exit\n\
-           gander --headless              Run headless JSON-line mode (for automated tests)\n\
-           gander --help                  Show this help\n\
+           gander                              Launch interactive TUI\n\
+           gander --id                         Print local EndpointId and exit\n\
+           gander --add <id> [alias]           Save contact EndpointId to config.toml and exit\n\
+           gander --contacts                   List saved contacts and exit\n\
+           gander --invite [alias] [email]     Generate a single-use gander://invite/ URI\n\
+           gander --join <gander://invite/...> Join a peer via a single-use invite URI\n\
+           gander --register-handler           Register OS gander:// URI scheme handler\n\
+           gander --unregister-handler         Remove OS gander:// URI scheme handler\n\
+           gander <gander://invite/...>        Handle clicked invite link (confirms in TUI)\n\
+           gander --headless                   Run headless JSON-line mode (for automated tests)\n\
+           gander --help                       Show this help\n\
          \n\
          HEADLESS / NETWORK FLAGS:\n\
-           --relay-url <url>         Use a custom iroh-relay URL (e.g. http://relay:3340)\n\
-           --no-relay                Disable relays (LAN mDNS only)\n\
-           --no-n0                   Disable public N0 DNS/Pkarr lookup (use Minimal preset)\n\
-           --no-mdns                 Disable LAN mDNS discovery\n\
+           --relay-url <url>                   Use a custom iroh-relay URL (e.g. http://relay:3340)\n\
+           --no-relay                          Disable relays (LAN mDNS only)\n\
+           --no-n0                             Disable public N0 DNS/Pkarr lookup (use Minimal preset)\n\
+           --no-mdns                           Disable LAN mDNS discovery\n\
          \n\
          TUI SHORTCUTS:\n\
            Enter      Send message / execute command\n\
-           /          Open live slash-command matcher (/to, /unread, /add, /name, /rename, /accept, /reject, /block, /unblock, /remove, /share, /view, /decline, /stop, /id, /copy, /stats, /help, /quit)\n\
+           /          Open live slash-command matcher (/to, /unread, /add, /invite, /join, /name, /rename, /accept, /reject, /block, /unblock, /remove, /share, /view, /decline, /stop, /id, /copy, /stats, /help, /quit)\n\
            Ctrl+S     Offer or stop screen sharing\n\
            Ctrl+Y     Copy latest message (or URL within it) to clipboard\n\
            Ctrl+Q     Quit"
@@ -104,11 +116,52 @@ async fn main() -> Result<()> {
         .await;
     }
 
+    // Handle positional `gander://invite/...` URI invoked by OS URL handler or shell.
+    if let [uri] = args.as_slice()
+        && is_invite_uri(uri)
+    {
+        let paths = AppPaths::resolve()?;
+        let parsed = decode_invite_uri(uri)?;
+        let local_id = load_or_create_secret_key(&paths)?.public();
+        if parsed.peer_id == local_id {
+            bail!("cannot open your own invite URI");
+        }
+
+        // 1. Forward to an already-running TUI instance so it displays the confirmation modal.
+        if let Ok(ControlIpcResponse::Accepted) = send_control_request(
+            &paths,
+            &ControlIpcRequest::OpenInvite { uri: uri.clone() },
+        )
+        .await
+        {
+            println!("Forwarded invite to running gander instance for confirmation.");
+            return Ok(());
+        }
+
+        // 2. No running TUI: launch TUI with confirmation modal if TTY, else queue + notify.
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            init_file_logging(&paths);
+            return app::run_tui(paths, vec![uri.clone()]).await;
+        }
+
+        queue_pending_uri_invite(&paths, uri)?;
+        let who = parsed
+            .name
+            .unwrap_or_else(|| AppConfig::short_id_prefix(parsed.peer_id));
+        platform::send_notification_async(
+            "gander · invite received",
+            &format!("Invite from {who} received — open gander to confirm"),
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        println!("Queued invite from {who} — open gander to confirm.");
+        return Ok(());
+    }
+
     match args.as_slice() {
         [] => {
             let paths = AppPaths::resolve()?;
             init_file_logging(&paths);
-            app::run_tui(paths).await
+            app::run_tui(paths, Vec::new()).await
         }
         [flag] if flag == "--help" || flag == "-h" => {
             print_help();
@@ -163,6 +216,74 @@ async fn main() -> Result<()> {
         [flag] if flag == "--add" => {
             bail!("--add requires an <endpoint_id> [alias] argument");
         }
+        [flag, rest @ ..] if flag == "--invite" => {
+            let paths = AppPaths::resolve()?;
+            let local_id = load_or_create_secret_key(&paths)?.public();
+            let cfg = AppConfig::load_or_init(&paths)?;
+            let mut store = InviteStore::load_or_init(&paths)?;
+
+            let mut alias: Option<&str> = None;
+            let mut email: Option<&str> = None;
+            for tok in rest {
+                if tok.contains('@') && email.is_none() {
+                    email = Some(tok.as_str());
+                } else if alias.is_none() {
+                    alias = Some(tok.as_str());
+                }
+            }
+            let (entry, uri) = store.create_invite(
+                local_id,
+                cfg.display_name.as_deref(),
+                alias,
+                DEFAULT_INVITE_TTL_SECS,
+            )?;
+            let snippet = platform::build_invite_snippet(&uri, cfg.display_name.as_deref());
+            let _ = platform::copy_to_clipboard(&snippet).await;
+            println!("{uri}");
+            eprintln!("Created single-use invite [{}] (expires in 7 days).", entry.short_id);
+            if let Some(addr) = email {
+                let subject = match &cfg.display_name {
+                    Some(n) => format!("{n} invited you to gander"),
+                    None => "Invitation to chat on gander".to_string(),
+                };
+                if let Err(e) = platform::open_mailto(addr, &subject, &snippet).await {
+                    eprintln!("Warning: could not open mail client: {e}");
+                }
+            }
+            Ok(())
+        }
+        [flag, uri] if flag == "--join" => {
+            let paths = AppPaths::resolve()?;
+            let local_id = load_or_create_secret_key(&paths)?.public();
+            let parsed = decode_invite_uri(uri)?;
+            let mut cfg = AppConfig::load_or_init(&paths)?;
+            let entry = cfg.add_contact(
+                &paths,
+                local_id,
+                parsed.peer_id,
+                parsed.name.as_deref(),
+                Some(parsed.token),
+            )?;
+            println!(
+                "Joined invite from '{}' ({}) — launch `gander` to connect.",
+                entry.alias, parsed.peer_id
+            );
+            Ok(())
+        }
+        [flag] if flag == "--join" => {
+            bail!("--join requires a <gander://invite/...> URI argument");
+        }
+        [flag] if flag == "--register-handler" => {
+            let exe = std::env::current_exe().context("failed locating current executable")?;
+            let msg = platform::register_url_handler(&exe)?;
+            println!("{msg}");
+            Ok(())
+        }
+        [flag] if flag == "--unregister-handler" => {
+            let msg = platform::unregister_url_handler()?;
+            println!("{msg}");
+            Ok(())
+        }
         other => {
             bail!(
                 "unknown arguments: {:?}. Run `gander --help` for usage.",
@@ -175,13 +296,15 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::commands::{ParsedCommand, matching_commands, parse_command};
-    use crate::platform::{extract_copy_target, format_local_hhmm};
+    use crate::platform::{
+        build_mailto_url, extract_copy_target, format_local_hhmm, percent_encode_rfc6068,
+    };
 
     #[test]
     fn slash_command_matching_and_parsing() {
         // Bare `/` returns all commands.
         let all = matching_commands("/");
-        assert_eq!(all.len(), 23);
+        assert_eq!(all.len(), 27);
 
         let t_matches: Vec<&str> = matching_commands("/t").into_iter().map(|c| c.name).collect();
         assert_eq!(
@@ -190,6 +313,9 @@ mod tests {
                 "/to",
                 "/stop",
                 "/quality",
+                "/invite",
+                "/register-handler",
+                "/unregister-handler",
                 "/accept",
                 "/reject",
                 "/stats",
@@ -198,16 +324,33 @@ mod tests {
         );
 
         let u_matches: Vec<&str> = matching_commands("/u").into_iter().map(|c| c.name).collect();
-        assert_eq!(u_matches, vec!["/unread", "/unblock", "/quality", "/quit"]);
+        assert_eq!(
+            u_matches,
+            vec![
+                "/unread",
+                "/unregister-handler",
+                "/unblock",
+                "/quality",
+                "/quit"
+            ]
+        );
 
         let v_matches: Vec<&str> = matching_commands("/v").into_iter().map(|c| c.name).collect();
-        assert_eq!(v_matches, vec!["/view", "/remove"]);
+        assert_eq!(v_matches, vec!["/view", "/invite", "/remove"]);
 
         // Prefix match prioritized before substring match.
         let s_matches: Vec<&str> = matching_commands("/s").into_iter().map(|c| c.name).collect();
         assert_eq!(
             s_matches,
-            vec!["/share", "/stop", "/stats", "/pick-screen", "/fps"]
+            vec![
+                "/share",
+                "/stop",
+                "/stats",
+                "/pick-screen",
+                "/fps",
+                "/register-handler",
+                "/unregister-handler"
+            ]
         );
 
         // Once arguments start (whitespace present), popup closes.
@@ -234,6 +377,23 @@ mod tests {
         assert_eq!(
             parse_command("/add  xyz123 alice "),
             Some(ParsedCommand::Add("xyz123 alice"))
+        );
+        assert_eq!(parse_command("/invite"), Some(ParsedCommand::Invite("")));
+        assert_eq!(
+            parse_command("/invite bob bob@example.com"),
+            Some(ParsedCommand::Invite("bob bob@example.com"))
+        );
+        assert_eq!(
+            parse_command("/join gander://invite/abc"),
+            Some(ParsedCommand::Join("gander://invite/abc"))
+        );
+        assert_eq!(
+            parse_command("/register-handler"),
+            Some(ParsedCommand::RegisterHandler)
+        );
+        assert_eq!(
+            parse_command("/unregister-handler"),
+            Some(ParsedCommand::UnregisterHandler)
         );
         assert_eq!(parse_command("/name"), Some(ParsedCommand::Name("")));
         assert_eq!(parse_command("/name Alice"), Some(ParsedCommand::Name("Alice")));
@@ -266,6 +426,16 @@ mod tests {
         assert_eq!(
             extract_copy_target("plain message without link"),
             ("plain message without link", false)
+        );
+    }
+
+    #[test]
+    fn mailto_rfc6068_percent_encoding() {
+        assert_eq!(percent_encode_rfc6068("a b&c?d+e"), "a%20b%26c%3Fd%2Be");
+        let url = build_mailto_url("bob@example.com", "Chat & Share?", "Line 1\nLine 2");
+        assert_eq!(
+            url,
+            "mailto:bob@example.com?subject=Chat%20%26%20Share%3F&body=Line%201%0ALine%202"
         );
     }
 

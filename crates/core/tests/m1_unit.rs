@@ -574,3 +574,93 @@ fn adaptive_bitrate_scaling_caps_and_presets() {
     assert_eq!(gop_size_for_fps(30), 60);
     assert_eq!(gop_size_for_fps(60), 120);
 }
+
+#[tokio::test]
+async fn invite_uri_store_single_use_expiry_revoke_and_control_ipc() {
+    use gander_core::control_ipc::{
+        ControlIpcRequest, ControlIpcResponse, ControlIpcServer, send_control_request,
+    };
+    use gander_core::invite::{
+        DEFAULT_INVITE_TTL_SECS, InviteStore, decode_invite_uri, drain_pending_uri_invites,
+        encode_invite_uri, is_invite_uri, queue_pending_uri_invite,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(&tmp);
+    let local_id = SecretKey::generate().public();
+
+    // 1. Create single-use invite, decode URI, and verify plaintext token is NEVER stored on disk.
+    let mut store = InviteStore::load_or_init(&paths).unwrap();
+    let (inv, uri) = store
+        .create_invite(local_id, Some("Alice"), Some("bob"), DEFAULT_INVITE_TTL_SECS)
+        .unwrap();
+    assert!(is_invite_uri(&uri));
+    let parsed = decode_invite_uri(&uri).unwrap();
+    assert_eq!(parsed.peer_id, local_id);
+    assert_eq!(parsed.name.as_deref(), Some("Alice"));
+
+    let disk_toml = std::fs::read_to_string(paths.invites_toml_path()).unwrap();
+    assert!(
+        !disk_toml.contains(&parsed.token),
+        "plaintext invite token must never be persisted to invites.toml"
+    );
+    assert!(disk_toml.contains(&inv.token_hash_hex));
+
+    // Malformed / tampered / unsupported version URIs are rejected.
+    assert!(decode_invite_uri("https://example.com").is_err());
+    assert!(decode_invite_uri("gander://invite/not_valid_base64!!!").is_err());
+    assert!(encode_invite_uri(local_id, "", None).is_err());
+
+    // 2. Single-use verification consumes token atomically; replay fails.
+    let mut reloaded = InviteStore::load_or_init(&paths).unwrap();
+    let consumed = reloaded
+        .verify_and_consume(&parsed.token, inv.created_at + 10)
+        .unwrap()
+        .expect("valid token must succeed once");
+    assert_eq!(consumed.label.as_deref(), Some("bob"));
+    assert!(
+        reloaded
+            .verify_and_consume(&parsed.token, inv.created_at + 11)
+            .unwrap()
+            .is_none(),
+        "replaying a consumed token must fail"
+    );
+
+    // 3. Expiry pruning & revoke.
+    let (inv2, uri2) = reloaded
+        .create_invite(local_id, None, Some("carol"), 60)
+        .unwrap();
+    let parsed2 = decode_invite_uri(&uri2).unwrap();
+    assert!(
+        reloaded
+            .verify_and_consume(&parsed2.token, inv2.expires_at + 1)
+            .unwrap()
+            .is_none(),
+        "expired token must be rejected"
+    );
+
+    let (inv3, _) = reloaded
+        .create_invite(local_id, None, Some("dan"), DEFAULT_INVITE_TTL_SECS)
+        .unwrap();
+    assert_eq!(reloaded.active_invites(inv3.created_at + 1).unwrap().len(), 1);
+    assert!(reloaded.revoke(&inv3.short_id).unwrap());
+    assert!(!reloaded.revoke(&inv3.short_id).unwrap());
+    assert!(reloaded.active_invites(inv3.created_at + 1).unwrap().is_empty());
+
+    // 4. Pending URI queue round-trip (non-interactive OS link clicks).
+    queue_pending_uri_invite(&paths, &uri).unwrap();
+    queue_pending_uri_invite(&paths, &uri).unwrap(); // deduplicated
+    let drained = drain_pending_uri_invites(&paths).unwrap();
+    assert_eq!(drained, vec![uri.clone()]);
+    assert!(drain_pending_uri_invites(&paths).unwrap().is_empty());
+
+    // 5. Real local single-instance ControlIpcServer round-trip.
+    let (server, mut rx) = ControlIpcServer::bind(&paths).await.unwrap();
+    let reply = send_control_request(&paths, &ControlIpcRequest::OpenInvite { uri: uri.clone() })
+        .await
+        .unwrap();
+    assert_eq!(reply, ControlIpcResponse::Accepted);
+    let got = rx.recv().await.unwrap();
+    assert_eq!(got, ControlIpcRequest::OpenInvite { uri });
+    drop(server);
+}

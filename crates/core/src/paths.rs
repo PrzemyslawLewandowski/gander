@@ -120,8 +120,31 @@ impl AppPaths {
         self.config_dir.join("config.toml")
     }
 
+    pub fn invites_toml_path(&self) -> PathBuf {
+        self.config_dir.join("invites.toml")
+    }
+
+    pub fn pending_uri_invites_path(&self) -> PathBuf {
+        self.config_dir.join("pending_uri_invites.json")
+    }
+
     pub fn wayland_token_path(&self) -> PathBuf {
         self.config_dir.join("wayland_token")
+    }
+
+    /// Local single-instance control IPC endpoint used to forward `gander://` URI clicks
+    /// to an already-running TUI instance.
+    pub fn control_socket_path(&self) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            let hash = blake3::hash(self.config_dir.to_string_lossy().as_bytes());
+            let short = &hash.to_hex()[..12];
+            PathBuf::from(format!(r"\\.\pipe\gander-control-{short}"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.runtime_dir.join("control.sock")
+        }
     }
 
     pub fn chats_dir(&self) -> PathBuf {

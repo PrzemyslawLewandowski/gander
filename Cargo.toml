@@ -16,6 +16,8 @@ license = "MIT"
 gander-core = { path = "crates/core" }
 
 anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
 bytes = "1"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }

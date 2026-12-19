@@ -58,7 +58,7 @@ flowchart LR
    - Incoming share offers show `[CALL: <alias>]` in the status bar, fire unfocused desktop notifications, and pop an `agy`-style bottom call prompt (`[Accept & View]` / `[Decline]`) when focused with an empty input box without interrupting typing or hijacking background chats.
    - Once accepted, closing the viewer window keeps the share alive so `/view` reopens it immediately without re-ringing; `/stop` ends the share cleanly.
 6. **CLI & TUI Slash Commands (with live matching & bottom modals)**:
-   - Shell CLI: `gander --id` prints local `EndpointId` and exits; `gander --add <endpoint_id> [alias]` validates & saves a contact to `~/.config/gander/config.toml`; `gander --contacts` lists saved contacts.
+   - Shell CLI: `gander --id` prints local `EndpointId`; `gander --add <endpoint_id> [alias]` adds a contact; `gander --contacts` lists saved contacts; `gander --invite [alias] [email]` mints a single-use `gander://invite/...` URI; `gander --join <uri>` joins an invite; `gander --register-handler` / `--unregister-handler` manages the OS `gander://` URL scheme handler; `gander <gander://invite/...>` forwards clicked links to the running TUI (or queues for next launch) for interactive confirmation.
    - Inside the TUI, typing `/` opens a compact inline command matcher directly above the input box (live prefix/substring filtering, `Up`/`Down` to select, `Tab` to complete, `Enter` to run, `Esc` to dismiss):
      - `/to [name|-]` — open `agy`-style bottom fuzzy contact modal (urgency-sorted: calls → requests → active shares → unreads → previous → online → offline), jump directly on exact/unambiguous match, or bounce back to previous contact with `/to -`
      - `/unread` — jump straight to next contact with an incoming share offer or unread messages
@@ -71,6 +71,9 @@ flowchart LR
      - `/fps <15|30|60|auto>` — adjust share framerate for the session (bidirectional; seamless TX worker restart)
      - `/id` — display and copy local `EndpointId`
      - `/add <id> [alias]` — add a contact by `EndpointId` and connect live
+     - `/invite [alias] [email]` / `/invite list` / `/invite revoke <id>` — mint single-use 7-day `gander://invite/...` tokens (BLAKE3 hashed on disk, 1-step auto-accept on sender, copies snippet to clipboard, opens `mailto:` draft if email provided)
+     - `/join <gander://invite/...>` — join a peer via a single-use invite URI
+     - `/register-handler` / `/unregister-handler` — register/remove the user-scoped OS `gander://` URI handler (clicked email links always prompt for confirmation in the TUI before adding)
      - `/name [your_name|clear]` — view, set, or clear your self-advertised display name
      - `/rename [old] <new>` — rename active contact (or specify old & new alias); local alias always wins over peer-advertised names
      - `/accept [alias]` / `/reject` — accept or session-mute pending contact requests (bounded inbox of 20 surfaced at top of `/to` with interactive action modal)
@@ -108,15 +111,17 @@ flowchart LR
 - `src/codec.rs` — `Codec`, `CodecChoice`, `Capabilities`, directional `negotiate`, `missing_hw_warning`.
 - `src/storage.rs` — per-contact append-only JSONL `ChatStore::open_for_peer` + `delete_peer_history` + UUIDv7 + `Outbox` reconstruction + deduplication + `Ack`.
 - `src/protocol.rs` — `ALPN = b"gander/2"`, `PeerHello`, `ControlMessage` (including `OfferShare`/`AcceptShare`/`DeclineShare`), bounded unauthenticated hello reader, binary `VideoFrame` stream & datagram framing.
+- `src/invite.rs` — single-use expiring `gander://invite/...` URI codec, BLAKE3-hashed `InviteStore` (`invites.toml`, `0o600`), `SharedInviteStore` (`InviteVerifier`), and `pending_uri_invites.json` queue.
+- `src/control_ipc.rs` — single-instance local control socket (`control.sock` `0o600` / profile-scoped Windows Named Pipe) forwarding OS `gander://` clicks to a running TUI.
 - `src/ipc.rs` — binary UDS / Named Pipe `IpcMessage` framing.
-- `src/net.rs` — Multi-peer `P2pNode` over a single `iroh` 1.x `Endpoint` (`presets::N0` + `MdnsAddressLookup`), per-peer concurrent dialers/sessions/tie-breaking/stats, QUIC-level blocklist drop, bounded unknown-peer `PeerHello` peek, `InviteVerifier` hook seam.
+- `src/net.rs` — Multi-peer `P2pNode` over a single `iroh` 1.x `Endpoint` (`presets::N0` + `MdnsAddressLookup`), per-peer concurrent dialers/sessions/tie-breaking/stats, QUIC-level blocklist drop, bounded unknown-peer `PeerHello` peek, `InviteVerifier` 1-step invite redemption.
 
 ### `crates/tui` (`gander-tui`, binary `gander`)
-- `src/main.rs` — CLI (`--id`, `--add <id> [alias]`, `--contacts`, `--headless`) + TUI bootstrap.
-- `src/app.rs` — event loop (`crossterm` + `P2pNode` + `VideoWorkerManager`), per-contact `ContactViewState` & drafts, `/to` & `/unread` switching, call-style screen-share state machine & `active_video_peer` isolation.
+- `src/main.rs` — CLI (`--id`, `--add`, `--contacts`, `--invite`, `--join`, `--register-handler`, `--unregister-handler`, positional `gander://invite/...` handoff, `--headless`) + TUI bootstrap.
+- `src/app.rs` — event loop (`crossterm` + `P2pNode` + `VideoWorkerManager` + `ControlIpcServer`), per-contact `ContactViewState` & drafts, `/to` & `/unread` switching, contact lifecycle, call-style screen-share state machine & `active_video_peer` isolation, invite commands & confirmation gate.
 - `src/modal.rs` — shared `agy`-style bottom-anchored modal primitives (`ContactPickerState` with fuzzy subsequence scoring & urgency sort, `ConfirmModalState`).
 - `src/ui.rs` — minimalist 4-row `ratatui` layout with zero-extra-row background badges, `● alias > ` prompt, padded alias columns, inline `/` matcher, and bottom modals.
-- `src/platform.rs` — clipboard (`wl-copy`/`pbcopy`/Win32) + titled focus-aware notifications (`gander · <alias>`).
+- `src/platform.rs` — clipboard (`wl-copy`/`pbcopy`/Win32), titled focus-aware notifications (`gander · <alias>`), RFC 6068 `mailto:` launcher, and Linux/macOS/Windows `gander://` URI handler registration.
 - `src/worker.rs` — `--probe` runner + single active `gander-video-worker` UDS/Named Pipe lifecycle manager.
 
 ### `crates/video-worker` (`gander-video-worker`, binary `gander-video-worker`) *(M4)*
