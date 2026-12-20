@@ -30,6 +30,7 @@ pub fn pick_win_hw_encoder(codec: Codec) -> Option<&'static str> {
     let candidates: &[&str] = match codec {
         Codec::Av1 => &[
             "d3d12av1enc",
+            "nvd3d11av1enc",
             "nvav1enc",
             "qsvav1enc",
             "amfav1enc",
@@ -66,10 +67,16 @@ pub fn pick_win_hw_decoder(codec: Codec) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn pick_win_capture_src() -> Option<&'static str> {
-    ["d3d12screencapturesrc", "d3d11screencapturesrc"]
-        .into_iter()
-        .find(|name| has_element(name))
+pub fn pick_win_capture_src_for_encoder(enc: Option<&str>) -> Option<&'static str> {
+    let prefer_d3d11 = enc
+        .map(|name| name.starts_with("nvd3d11") || name.starts_with("d3d11"))
+        .unwrap_or(false);
+    let candidates: [&str; 2] = if prefer_d3d11 {
+        ["d3d11screencapturesrc", "d3d12screencapturesrc"]
+    } else {
+        ["d3d12screencapturesrc", "d3d11screencapturesrc"]
+    };
+    candidates.into_iter().find(|name| has_element(name))
 }
 
 #[cfg(target_os = "windows")]

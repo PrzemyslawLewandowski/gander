@@ -12,6 +12,9 @@ const IPC_TAG_ERROR: u8 = 0x05;
 const IPC_TAG_SET_TRANSPORT_PATH: u8 = 0x06;
 const IPC_TAG_SET_QUALITY: u8 = 0x07;
 const IPC_TAG_STREAM_INFO: u8 = 0x08;
+const IPC_TAG_WORKER_STATS: u8 = 0x09;
+
+const WORKER_STATS_PAYLOAD_LEN: usize = 59;
 
 /// Active TX encode metadata reported from `gander-video-worker` to the TUI for `/stats`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +27,41 @@ pub struct StreamInfo {
     pub path: TransportPath,
     pub quality: QualityPreset,
     pub rate_control: String,
+}
+
+/// Per-second pipeline telemetry reported from `gander-video-worker` to the TUI for `/stats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerStats {
+    /// `true` for TX worker, `false` for RX worker.
+    pub is_tx: bool,
+    /// Measurement window duration in milliseconds.
+    pub window_ms: u32,
+    /// TX: frames emitted by capture source (`pwsrc`/`capsrc`). RX: frames read from IPC.
+    pub stage_in_frames: u32,
+    /// TX: frames entering encoder (`enc` sink). RX: frames entering decoder (`dec` sink).
+    pub codec_in_frames: u32,
+    /// TX: frames exiting encoder (`enc` src). RX: frames exiting decoder (`dec` src).
+    pub codec_out_frames: u32,
+    /// TX: frames pulled by `appsink`. RX: frames pushed cleanly to `appsrc`.
+    pub sink_frames: u32,
+    /// TX: frames dropped at `appsink -> IPC` channel. RX: `appsrc.push_buffer` errors.
+    pub drop_count: u32,
+    /// Keyframes observed in this window.
+    pub keyframes: u32,
+    /// Total encoded bytes in this window (TX appsink / RX IPC in).
+    pub bytes: u64,
+    /// Largest single encoded frame in bytes in this window.
+    pub max_frame_bytes: u32,
+    /// Average encode (TX) or decode (RX) latency in 0.1 ms units.
+    pub codec_avg_ms_x10: u32,
+    /// Max encode (TX) or decode (RX) latency in 0.1 ms units.
+    pub codec_max_ms_x10: u32,
+    /// Max inter-frame wall-clock gap in ms (TX: capture source; RX: post-decoder output).
+    pub max_gap_ms: u32,
+    /// TX: max IPC write stall in ms. RX: max `appsrc.push_buffer` stall in ms.
+    pub max_io_ms: u32,
+    /// TX: peak occupancy of `appsink -> IPC` channel (out of 32). RX: 0.
+    pub ipc_queue_max: u16,
 }
 
 /// Binary IPC messages exchanged between `gander` (TUI) and `gander-video-worker`
@@ -42,6 +80,7 @@ pub enum IpcMessage {
     SetTransportPath(TransportPath),
     SetQuality(QualityPreset),
     StreamInfo(StreamInfo),
+    WorkerStats(WorkerStats),
 }
 
 impl IpcMessage {
@@ -124,6 +163,27 @@ pub async fn write_ipc_msg<W: AsyncWrite + Unpin>(writer: &mut W, msg: &IpcMessa
             if !rc_bytes.is_empty() {
                 writer.write_all(rc_bytes).await?;
             }
+        }
+        IpcMessage::WorkerStats(s) => {
+            let mut buf = [0u8; 5 + WORKER_STATS_PAYLOAD_LEN];
+            buf[0] = IPC_TAG_WORKER_STATS;
+            buf[1..5].copy_from_slice(&(WORKER_STATS_PAYLOAD_LEN as u32).to_be_bytes());
+            buf[5] = u8::from(s.is_tx);
+            buf[6..10].copy_from_slice(&s.window_ms.to_be_bytes());
+            buf[10..14].copy_from_slice(&s.stage_in_frames.to_be_bytes());
+            buf[14..18].copy_from_slice(&s.codec_in_frames.to_be_bytes());
+            buf[18..22].copy_from_slice(&s.codec_out_frames.to_be_bytes());
+            buf[22..26].copy_from_slice(&s.sink_frames.to_be_bytes());
+            buf[26..30].copy_from_slice(&s.drop_count.to_be_bytes());
+            buf[30..34].copy_from_slice(&s.keyframes.to_be_bytes());
+            buf[34..42].copy_from_slice(&s.bytes.to_be_bytes());
+            buf[42..46].copy_from_slice(&s.max_frame_bytes.to_be_bytes());
+            buf[46..50].copy_from_slice(&s.codec_avg_ms_x10.to_be_bytes());
+            buf[50..54].copy_from_slice(&s.codec_max_ms_x10.to_be_bytes());
+            buf[54..58].copy_from_slice(&s.max_gap_ms.to_be_bytes());
+            buf[58..62].copy_from_slice(&s.max_io_ms.to_be_bytes());
+            buf[62..64].copy_from_slice(&s.ipc_queue_max.to_be_bytes());
+            writer.write_all(&buf).await?;
         }
     }
     writer.flush().await?;
@@ -216,6 +276,31 @@ pub async fn read_ipc_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
                 path,
                 quality,
                 rate_control,
+            })
+        }
+        IPC_TAG_WORKER_STATS => {
+            if payload.len() != WORKER_STATS_PAYLOAD_LEN {
+                bail!(
+                    "IPC WorkerStats payload invalid len ({} != {WORKER_STATS_PAYLOAD_LEN})",
+                    payload.len()
+                );
+            }
+            IpcMessage::WorkerStats(WorkerStats {
+                is_tx: payload[0] != 0,
+                window_ms: u32::from_be_bytes(payload[1..5].try_into().unwrap()),
+                stage_in_frames: u32::from_be_bytes(payload[5..9].try_into().unwrap()),
+                codec_in_frames: u32::from_be_bytes(payload[9..13].try_into().unwrap()),
+                codec_out_frames: u32::from_be_bytes(payload[13..17].try_into().unwrap()),
+                sink_frames: u32::from_be_bytes(payload[17..21].try_into().unwrap()),
+                drop_count: u32::from_be_bytes(payload[21..25].try_into().unwrap()),
+                keyframes: u32::from_be_bytes(payload[25..29].try_into().unwrap()),
+                bytes: u64::from_be_bytes(payload[29..37].try_into().unwrap()),
+                max_frame_bytes: u32::from_be_bytes(payload[37..41].try_into().unwrap()),
+                codec_avg_ms_x10: u32::from_be_bytes(payload[41..45].try_into().unwrap()),
+                codec_max_ms_x10: u32::from_be_bytes(payload[45..49].try_into().unwrap()),
+                max_gap_ms: u32::from_be_bytes(payload[49..53].try_into().unwrap()),
+                max_io_ms: u32::from_be_bytes(payload[53..57].try_into().unwrap()),
+                ipc_queue_max: u16::from_be_bytes(payload[57..59].try_into().unwrap()),
             })
         }
         other => bail!("unknown IPC message tag 0x{other:02x}"),

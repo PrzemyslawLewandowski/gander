@@ -6,7 +6,7 @@ use gander_core::codec::{
     Capabilities, Codec, CodecChoice, NegotiatedCodecs, missing_hw_warning, negotiate,
 };
 use gander_core::config::{AppConfig, ForceCodec, VideoConfig, load_or_create_secret_key};
-use gander_core::ipc::{IpcMessage, StreamInfo, read_ipc_msg, write_ipc_msg};
+use gander_core::ipc::{IpcMessage, StreamInfo, WorkerStats, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::AppPaths;
 use gander_core::protocol::{
     ControlMessage, FRAME_FLAG_KEYFRAME, PeerHello, VideoFrame, read_control_msg,
@@ -403,6 +403,40 @@ async fn protocol_and_ipc_framing_roundtrips() {
             path: TransportPath::DirectP2p,
             quality: QualityPreset::Auto,
             rate_control: "qvbr".into(),
+        }),
+        IpcMessage::WorkerStats(WorkerStats {
+            is_tx: true,
+            window_ms: 1002,
+            stage_in_frames: 60,
+            codec_in_frames: 60,
+            codec_out_frames: 58,
+            sink_frames: 58,
+            drop_count: 1,
+            keyframes: 1,
+            bytes: 1_800_000,
+            max_frame_bytes: 95_000,
+            codec_avg_ms_x10: 24,
+            codec_max_ms_x10: 81,
+            max_gap_ms: 33,
+            max_io_ms: 4,
+            ipc_queue_max: 7,
+        }),
+        IpcMessage::WorkerStats(WorkerStats {
+            is_tx: false,
+            window_ms: 1000,
+            stage_in_frames: 57,
+            codec_in_frames: 57,
+            codec_out_frames: 56,
+            sink_frames: 57,
+            drop_count: 0,
+            keyframes: 1,
+            bytes: 1_750_000,
+            max_frame_bytes: 95_000,
+            codec_avg_ms_x10: 31,
+            codec_max_ms_x10: 112,
+            max_gap_ms: 51,
+            max_io_ms: 2,
+            ipc_queue_max: 0,
         }),
         IpcMessage::ViewerClosed,
         IpcMessage::Error("vaapi init failed".into()),

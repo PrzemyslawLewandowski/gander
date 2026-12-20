@@ -14,7 +14,7 @@ use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -49,6 +49,34 @@ impl fmt::Display for ConnState {
     }
 }
 
+/// Last ~1s rolling transport + QUIC telemetry window for a peer session.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RecentTransportStats {
+    pub window_secs: f64,
+    pub tx_fps: f64,
+    pub tx_kbps: f64,
+    pub tx_dropped: u64,
+    pub tx_keyframes: u64,
+    pub tx_max_frame_bytes: u64,
+    pub tx_max_write_ms: u64,
+    pub tx_max_queue_depth: u64,
+    pub rx_fps: f64,
+    pub rx_kbps: f64,
+    pub rx_seq_gaps: u64,
+    pub rx_ipc_dropped: u64,
+    pub rx_keyframes: u64,
+    pub rx_max_frame_bytes: u64,
+    pub rx_max_pts_gap_ms: u64,
+    pub rx_max_arrival_gap_ms: u64,
+    /// Selected QUIC path metrics sampled at end of window.
+    pub quic_is_p2p: Option<bool>,
+    pub quic_rtt_ms: Option<f64>,
+    pub quic_cwnd_bytes: Option<u64>,
+    pub quic_sent_packets: u64,
+    pub quic_lost_packets: u64,
+    pub quic_congestion_events: u64,
+}
+
 /// Snapshot of live video transport metrics (shown by `/stats` and used for benchmarking).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TransportStatsSnapshot {
@@ -59,6 +87,8 @@ pub struct TransportStatsSnapshot {
     pub frames_rx_stream: u64,
     pub frames_rx_datagram: u64,
     pub bytes_rx: u64,
+    pub rx_seq_gaps: u64,
+    pub rx_ipc_dropped: u64,
     pub avg_tx_frame_bytes: u64,
     pub avg_rx_frame_bytes: u64,
     pub tx_fps: f64,
@@ -67,19 +97,103 @@ pub struct TransportStatsSnapshot {
     pub rx_kbps: f64,
     pub max_datagram_size: Option<usize>,
     pub elapsed_secs: f64,
+    pub recent: RecentTransportStats,
 }
+
+#[derive(Debug, Default)]
+struct RxFrameTracker {
+    last_seq: Option<u64>,
+    last_pts_ns: Option<u64>,
+    last_rx_at: Option<Instant>,
+}
+
+/// Gaps longer than this between incoming frames are treated as idle breaks between share
+/// sessions rather than intra-stream stalls.
+const RX_IDLE_SESSION_GAP_MS: u64 = 5_000;
 
 #[derive(Debug)]
 struct TransportStatsInner {
     frames_tx_stream: AtomicU64,
     frames_tx_datagram: AtomicU64,
     frames_tx_dropped: AtomicU64,
+    frames_tx_keyframes: AtomicU64,
     bytes_tx: AtomicU64,
     frames_rx_stream: AtomicU64,
     frames_rx_datagram: AtomicU64,
+    frames_rx_keyframes: AtomicU64,
     bytes_rx: AtomicU64,
+    rx_seq_gaps: AtomicU64,
+    rx_ipc_dropped: AtomicU64,
+    rx_needs_keyframe: AtomicBool,
     max_datagram_size: AtomicU64,
+    // Per-1s window maxes (swapped to 0 on each telemetry tick)
+    win_tx_max_frame_bytes: AtomicU64,
+    win_tx_max_write_ms: AtomicU64,
+    win_tx_max_queue_depth: AtomicU64,
+    win_rx_max_frame_bytes: AtomicU64,
+    win_rx_max_pts_gap_ms: AtomicU64,
+    win_rx_max_arrival_gap_ms: AtomicU64,
+    rx_tracker: std::sync::Mutex<RxFrameTracker>,
+    recent: std::sync::Mutex<RecentTransportStats>,
     started_at: std::sync::Mutex<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QuicPathSample {
+    is_p2p: Option<bool>,
+    rtt_ms: Option<f64>,
+    cwnd_bytes: Option<u64>,
+    sent_packets: u64,
+    lost_packets: u64,
+    congestion_events: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TelemetryBaseline {
+    tick_at: Instant,
+    tx_frames: u64,
+    tx_dropped: u64,
+    tx_keyframes: u64,
+    tx_bytes: u64,
+    rx_frames: u64,
+    rx_keyframes: u64,
+    rx_bytes: u64,
+    rx_seq_gaps: u64,
+    rx_ipc_dropped: u64,
+    quic_sent_packets: u64,
+    quic_lost_packets: u64,
+    quic_congestion_events: u64,
+}
+
+impl TelemetryBaseline {
+    fn from_now(stats: &TransportStatsInner, quic: QuicPathSample) -> Self {
+        Self {
+            tick_at: Instant::now(),
+            tx_frames: stats.frames_tx_stream.load(Ordering::Relaxed)
+                + stats.frames_tx_datagram.load(Ordering::Relaxed),
+            tx_dropped: stats.frames_tx_dropped.load(Ordering::Relaxed),
+            tx_keyframes: stats.frames_tx_keyframes.load(Ordering::Relaxed),
+            tx_bytes: stats.bytes_tx.load(Ordering::Relaxed),
+            rx_frames: stats.frames_rx_stream.load(Ordering::Relaxed)
+                + stats.frames_rx_datagram.load(Ordering::Relaxed),
+            rx_keyframes: stats.frames_rx_keyframes.load(Ordering::Relaxed),
+            rx_bytes: stats.bytes_rx.load(Ordering::Relaxed),
+            rx_seq_gaps: stats.rx_seq_gaps.load(Ordering::Relaxed),
+            rx_ipc_dropped: stats.rx_ipc_dropped.load(Ordering::Relaxed),
+            quic_sent_packets: quic.sent_packets,
+            quic_lost_packets: quic.lost_packets,
+            quic_congestion_events: quic.congestion_events,
+        }
+    }
+}
+
+fn counter_delta(current: u64, prev: u64) -> u64 {
+    if current >= prev {
+        current - prev
+    } else {
+        // Counter was reset between ticks.
+        current
+    }
 }
 
 impl TransportStatsInner {
@@ -88,11 +202,24 @@ impl TransportStatsInner {
             frames_tx_stream: AtomicU64::new(0),
             frames_tx_datagram: AtomicU64::new(0),
             frames_tx_dropped: AtomicU64::new(0),
+            frames_tx_keyframes: AtomicU64::new(0),
             bytes_tx: AtomicU64::new(0),
             frames_rx_stream: AtomicU64::new(0),
             frames_rx_datagram: AtomicU64::new(0),
+            frames_rx_keyframes: AtomicU64::new(0),
             bytes_rx: AtomicU64::new(0),
+            rx_seq_gaps: AtomicU64::new(0),
+            rx_ipc_dropped: AtomicU64::new(0),
+            rx_needs_keyframe: AtomicBool::new(false),
             max_datagram_size: AtomicU64::new(0),
+            win_tx_max_frame_bytes: AtomicU64::new(0),
+            win_tx_max_write_ms: AtomicU64::new(0),
+            win_tx_max_queue_depth: AtomicU64::new(0),
+            win_rx_max_frame_bytes: AtomicU64::new(0),
+            win_rx_max_pts_gap_ms: AtomicU64::new(0),
+            win_rx_max_arrival_gap_ms: AtomicU64::new(0),
+            rx_tracker: std::sync::Mutex::new(RxFrameTracker::default()),
+            recent: std::sync::Mutex::new(RecentTransportStats::default()),
             started_at: std::sync::Mutex::new(Instant::now()),
         }
     }
@@ -101,13 +228,192 @@ impl TransportStatsInner {
         self.frames_tx_stream.store(0, Ordering::Relaxed);
         self.frames_tx_datagram.store(0, Ordering::Relaxed);
         self.frames_tx_dropped.store(0, Ordering::Relaxed);
+        self.frames_tx_keyframes.store(0, Ordering::Relaxed);
         self.bytes_tx.store(0, Ordering::Relaxed);
         self.frames_rx_stream.store(0, Ordering::Relaxed);
         self.frames_rx_datagram.store(0, Ordering::Relaxed);
+        self.frames_rx_keyframes.store(0, Ordering::Relaxed);
         self.bytes_rx.store(0, Ordering::Relaxed);
+        self.rx_seq_gaps.store(0, Ordering::Relaxed);
+        self.rx_ipc_dropped.store(0, Ordering::Relaxed);
+        self.rx_needs_keyframe.store(false, Ordering::Relaxed);
+        self.win_tx_max_frame_bytes.store(0, Ordering::Relaxed);
+        self.win_tx_max_write_ms.store(0, Ordering::Relaxed);
+        self.win_tx_max_queue_depth.store(0, Ordering::Relaxed);
+        self.win_rx_max_frame_bytes.store(0, Ordering::Relaxed);
+        self.win_rx_max_pts_gap_ms.store(0, Ordering::Relaxed);
+        self.win_rx_max_arrival_gap_ms.store(0, Ordering::Relaxed);
+        if let Ok(mut guard) = self.rx_tracker.lock() {
+            *guard = RxFrameTracker::default();
+        }
+        if let Ok(mut guard) = self.recent.lock() {
+            *guard = RecentTransportStats::default();
+        }
         if let Ok(mut guard) = self.started_at.lock() {
             *guard = Instant::now();
         }
+    }
+
+    fn record_tx_queue_depth(&self, depth: u64) {
+        self.win_tx_max_queue_depth
+            .fetch_max(depth, Ordering::Relaxed);
+    }
+
+    fn record_tx_sent(&self, encoded_len: u64, is_keyframe: bool, write_ms: u64) {
+        self.frames_tx_stream.fetch_add(1, Ordering::Relaxed);
+        self.bytes_tx.fetch_add(encoded_len, Ordering::Relaxed);
+        if is_keyframe {
+            self.frames_tx_keyframes.fetch_add(1, Ordering::Relaxed);
+        }
+        self.win_tx_max_frame_bytes
+            .fetch_max(encoded_len, Ordering::Relaxed);
+        self.win_tx_max_write_ms
+            .fetch_max(write_ms, Ordering::Relaxed);
+    }
+
+    fn record_rx_frame(
+        &self,
+        seq: u64,
+        pts_ns: u64,
+        is_keyframe: bool,
+        encoded_len: u64,
+        is_datagram: bool,
+    ) {
+        if is_datagram {
+            self.frames_rx_datagram.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.frames_rx_stream.fetch_add(1, Ordering::Relaxed);
+        }
+        self.bytes_rx.fetch_add(encoded_len, Ordering::Relaxed);
+        if is_keyframe {
+            self.frames_rx_keyframes.fetch_add(1, Ordering::Relaxed);
+        }
+        self.win_rx_max_frame_bytes
+            .fetch_max(encoded_len, Ordering::Relaxed);
+
+        let now = Instant::now();
+        if let Ok(mut tracker) = self.rx_tracker.lock() {
+            let arr_gap_ms = tracker
+                .last_rx_at
+                .map(|prev| now.saturating_duration_since(prev).as_millis() as u64);
+            let within_active_stream = arr_gap_ms.is_some_and(|ms| ms < RX_IDLE_SESSION_GAP_MS);
+            if within_active_stream && let Some(gap_ms) = arr_gap_ms {
+                self.win_rx_max_arrival_gap_ms
+                    .fetch_max(gap_ms, Ordering::Relaxed);
+            }
+
+            if let Some(prev_seq) = tracker.last_seq {
+                if seq > prev_seq + 1 {
+                    self.rx_seq_gaps
+                        .fetch_add(seq - prev_seq - 1, Ordering::Relaxed);
+                    self.rx_needs_keyframe.store(true, Ordering::Relaxed);
+                } else if seq == prev_seq + 1
+                    && within_active_stream
+                    && let Some(prev_pts) = tracker.last_pts_ns
+                    && pts_ns > prev_pts
+                {
+                    let pts_gap_ms = (pts_ns - prev_pts) / 1_000_000;
+                    self.win_rx_max_pts_gap_ms
+                        .fetch_max(pts_gap_ms, Ordering::Relaxed);
+                }
+            }
+
+            tracker.last_seq = Some(seq);
+            tracker.last_pts_ns = (pts_ns > 0).then_some(pts_ns);
+            tracker.last_rx_at = Some(now);
+        }
+    }
+
+    fn record_rx_ipc_drop(&self) {
+        self.rx_ipc_dropped.fetch_add(1, Ordering::Relaxed);
+        self.rx_needs_keyframe.store(true, Ordering::Relaxed);
+    }
+
+    fn take_rx_needs_keyframe(&self) -> bool {
+        self.rx_needs_keyframe.swap(false, Ordering::Relaxed)
+    }
+
+    fn roll_window(
+        &self,
+        baseline: &mut TelemetryBaseline,
+        quic: QuicPathSample,
+    ) -> (RecentTransportStats, u64, u64) {
+        let now = Instant::now();
+        let window_secs = now
+            .saturating_duration_since(baseline.tick_at)
+            .as_secs_f64()
+            .max(0.001);
+
+        let tx_frames = self.frames_tx_stream.load(Ordering::Relaxed)
+            + self.frames_tx_datagram.load(Ordering::Relaxed);
+        let tx_dropped = self.frames_tx_dropped.load(Ordering::Relaxed);
+        let tx_keyframes = self.frames_tx_keyframes.load(Ordering::Relaxed);
+        let tx_bytes = self.bytes_tx.load(Ordering::Relaxed);
+        let rx_frames = self.frames_rx_stream.load(Ordering::Relaxed)
+            + self.frames_rx_datagram.load(Ordering::Relaxed);
+        let rx_keyframes = self.frames_rx_keyframes.load(Ordering::Relaxed);
+        let rx_bytes = self.bytes_rx.load(Ordering::Relaxed);
+        let rx_seq_gaps = self.rx_seq_gaps.load(Ordering::Relaxed);
+        let rx_ipc_dropped = self.rx_ipc_dropped.load(Ordering::Relaxed);
+
+        let d_tx_frames = counter_delta(tx_frames, baseline.tx_frames);
+        let d_tx_dropped = counter_delta(tx_dropped, baseline.tx_dropped);
+        let d_tx_kf = counter_delta(tx_keyframes, baseline.tx_keyframes);
+        let d_tx_bytes = counter_delta(tx_bytes, baseline.tx_bytes);
+        let d_rx_frames = counter_delta(rx_frames, baseline.rx_frames);
+        let d_rx_kf = counter_delta(rx_keyframes, baseline.rx_keyframes);
+        let d_rx_bytes = counter_delta(rx_bytes, baseline.rx_bytes);
+        let d_rx_seq_gaps = counter_delta(rx_seq_gaps, baseline.rx_seq_gaps);
+        let d_rx_ipc_dropped = counter_delta(rx_ipc_dropped, baseline.rx_ipc_dropped);
+        let d_quic_sent = counter_delta(quic.sent_packets, baseline.quic_sent_packets);
+        let d_quic_lost = counter_delta(quic.lost_packets, baseline.quic_lost_packets);
+        let d_quic_cong = counter_delta(quic.congestion_events, baseline.quic_congestion_events);
+
+        *baseline = TelemetryBaseline {
+            tick_at: now,
+            tx_frames,
+            tx_dropped,
+            tx_keyframes,
+            tx_bytes,
+            rx_frames,
+            rx_keyframes,
+            rx_bytes,
+            rx_seq_gaps,
+            rx_ipc_dropped,
+            quic_sent_packets: quic.sent_packets,
+            quic_lost_packets: quic.lost_packets,
+            quic_congestion_events: quic.congestion_events,
+        };
+
+        let recent = RecentTransportStats {
+            window_secs,
+            tx_fps: d_tx_frames as f64 / window_secs,
+            tx_kbps: (d_tx_bytes as f64 * 8.0 / 1000.0) / window_secs,
+            tx_dropped: d_tx_dropped,
+            tx_keyframes: d_tx_kf,
+            tx_max_frame_bytes: self.win_tx_max_frame_bytes.swap(0, Ordering::Relaxed),
+            tx_max_write_ms: self.win_tx_max_write_ms.swap(0, Ordering::Relaxed),
+            tx_max_queue_depth: self.win_tx_max_queue_depth.swap(0, Ordering::Relaxed),
+            rx_fps: d_rx_frames as f64 / window_secs,
+            rx_kbps: (d_rx_bytes as f64 * 8.0 / 1000.0) / window_secs,
+            rx_seq_gaps: d_rx_seq_gaps,
+            rx_ipc_dropped: d_rx_ipc_dropped,
+            rx_keyframes: d_rx_kf,
+            rx_max_frame_bytes: self.win_rx_max_frame_bytes.swap(0, Ordering::Relaxed),
+            rx_max_pts_gap_ms: self.win_rx_max_pts_gap_ms.swap(0, Ordering::Relaxed),
+            rx_max_arrival_gap_ms: self.win_rx_max_arrival_gap_ms.swap(0, Ordering::Relaxed),
+            quic_is_p2p: quic.is_p2p,
+            quic_rtt_ms: quic.rtt_ms,
+            quic_cwnd_bytes: quic.cwnd_bytes,
+            quic_sent_packets: d_quic_sent,
+            quic_lost_packets: d_quic_lost,
+            quic_congestion_events: d_quic_cong,
+        };
+
+        if let Ok(mut guard) = self.recent.lock() {
+            *guard = recent;
+        }
+        (recent, d_tx_frames, d_rx_frames)
     }
 
     fn set_max_datagram_size(&self, size: Option<usize>) {
@@ -123,6 +429,8 @@ impl TransportStatsInner {
         let frames_rx_stream = self.frames_rx_stream.load(Ordering::Relaxed);
         let frames_rx_datagram = self.frames_rx_datagram.load(Ordering::Relaxed);
         let bytes_rx = self.bytes_rx.load(Ordering::Relaxed);
+        let rx_seq_gaps = self.rx_seq_gaps.load(Ordering::Relaxed);
+        let rx_ipc_dropped = self.rx_ipc_dropped.load(Ordering::Relaxed);
 
         let total_tx_frames = frames_tx_stream + frames_tx_datagram;
         let total_rx_frames = frames_rx_stream + frames_rx_datagram;
@@ -134,6 +442,7 @@ impl TransportStatsInner {
         let denom = elapsed_secs.max(0.001);
 
         let max_dgram = self.max_datagram_size.load(Ordering::Relaxed);
+        let recent = self.recent.lock().map(|g| *g).unwrap_or_default();
 
         TransportStatsSnapshot {
             frames_tx_stream,
@@ -143,6 +452,8 @@ impl TransportStatsInner {
             frames_rx_stream,
             frames_rx_datagram,
             bytes_rx,
+            rx_seq_gaps,
+            rx_ipc_dropped,
             avg_tx_frame_bytes: bytes_tx.checked_div(total_tx_frames).unwrap_or(0),
             avg_rx_frame_bytes: bytes_rx.checked_div(total_rx_frames).unwrap_or(0),
             tx_fps: total_tx_frames as f64 / denom,
@@ -155,6 +466,7 @@ impl TransportStatsInner {
                 None
             },
             elapsed_secs,
+            recent,
         }
     }
 }
@@ -309,9 +621,25 @@ enum SessionCommand {
     Shutdown,
 }
 
+/// Result of attempting to enqueue a video frame on a peer's bounded TX queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendVideoOutcome {
+    /// Frame was accepted into the peer's outgoing video queue.
+    Enqueued,
+    /// Frame was dropped due to queue pressure and the stream entered keyframe-recovery mode;
+    /// caller should request a debounced IDR keyframe from the local encoder.
+    DroppedNeedsKeyframe,
+    /// Non-keyframe dropped cleanly because an earlier frame in the current GOP was already
+    /// dropped and we are waiting for the next keyframe.
+    DroppedAwaitingKeyframe,
+    /// Peer is not currently connected.
+    Disconnected,
+}
+
 struct PeerFastPath {
     video_tx: Option<mpsc::Sender<VideoFrame>>,
     video_seq: Arc<AtomicU64>,
+    tx_awaiting_keyframe: Arc<AtomicBool>,
     stats: Arc<TransportStatsInner>,
 }
 
@@ -320,6 +648,7 @@ impl PeerFastPath {
         Self {
             video_tx: None,
             video_seq: Arc::new(AtomicU64::new(0)),
+            tx_awaiting_keyframe: Arc::new(AtomicBool::new(false)),
             stats,
         }
     }
@@ -441,24 +770,30 @@ impl P2pHandle {
     /// Enqueue an encoded video frame for low-latency transmission to `peer_id`.
     ///
     /// Uses a bounded per-peer queue. Under congestion, stale non-keyframe packets are dropped
-    /// immediately rather than accumulating latency.
+    /// immediately rather than accumulating latency, and remaining delta frames in the broken GOP
+    /// are skipped until the next keyframe is enqueued cleanly.
     pub async fn send_video_frame(
         &self,
         peer_id: EndpointId,
         pts_ns: u64,
         flags: u8,
         data: Bytes,
-    ) {
+    ) -> SendVideoOutcome {
         let target = {
             let guard = self.fast_paths.read().expect("fast_paths lock poisoned");
             guard.get(&peer_id).and_then(|fp| {
-                fp.video_tx
-                    .clone()
-                    .map(|tx| (tx, Arc::clone(&fp.video_seq), Arc::clone(&fp.stats)))
+                fp.video_tx.clone().map(|tx| {
+                    (
+                        tx,
+                        Arc::clone(&fp.video_seq),
+                        Arc::clone(&fp.tx_awaiting_keyframe),
+                        Arc::clone(&fp.stats),
+                    )
+                })
             })
         };
-        let Some((tx, seq_counter, stats)) = target else {
-            return;
+        let Some((tx, seq_counter, awaiting_kf, stats)) = target else {
+            return SendVideoOutcome::Disconnected;
         };
 
         let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
@@ -469,16 +804,7 @@ impl P2pHandle {
             data,
         };
 
-        if frame.is_keyframe() {
-            if tokio::time::timeout(Duration::from_millis(50), tx.send(frame))
-                .await
-                .is_err()
-            {
-                stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        } else if tx.try_send(frame).is_err() {
-            stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        enqueue_video_frame(&tx, &awaiting_kf, &stats, frame).await
     }
 
     /// Authorize and begin dialing a peer concurrently.
@@ -527,8 +853,26 @@ impl P2pHandle {
     pub fn reset_stats(&self, peer_id: EndpointId) {
         let guard = self.fast_paths.read().expect("fast_paths lock poisoned");
         if let Some(fp) = guard.get(&peer_id) {
+            fp.tx_awaiting_keyframe.store(false, Ordering::Relaxed);
             fp.stats.reset();
         }
+    }
+
+    /// Record that the local RX TUI -> video-worker IPC queue dropped an incoming video frame.
+    pub fn record_rx_ipc_drop(&self, peer_id: EndpointId) {
+        let guard = self.fast_paths.read().expect("fast_paths lock poisoned");
+        if let Some(fp) = guard.get(&peer_id) {
+            fp.stats.record_rx_ipc_drop();
+        }
+    }
+
+    /// Return `true` (and clear the flag) if an RX `seq` gap or RX IPC drop occurred since the
+    /// last check, indicating the receiver should request a recovery keyframe from the sender.
+    pub fn take_rx_needs_keyframe(&self, peer_id: EndpointId) -> bool {
+        let guard = self.fast_paths.read().expect("fast_paths lock poisoned");
+        guard
+            .get(&peer_id)
+            .is_some_and(|fp| fp.stats.take_rx_needs_keyframe())
     }
 
     pub async fn shutdown(&self) {
@@ -1132,6 +1476,7 @@ async fn run_node_supervisor(
                 {
                     let mut guard = fast_paths.write().expect("fast_paths lock poisoned");
                     if let Some(fp) = guard.get_mut(&peer_id) {
+                        fp.tx_awaiting_keyframe.store(false, Ordering::Relaxed);
                         fp.video_tx = Some(vid_tx);
                     }
                 }
@@ -1551,12 +1896,12 @@ async fn run_session(
         let stats = Arc::clone(&stats);
         tasks.spawn(async move {
             while let Some(frame) = vid_out_rx.recv().await {
-                let encoded_len = frame.encoded_len();
+                let encoded_len = frame.encoded_len() as u64;
+                let is_kf = frame.is_keyframe();
+                let started = Instant::now();
                 write_video_frame(&mut vid_send, &frame).await?;
-                stats.frames_tx_stream.fetch_add(1, Ordering::Relaxed);
-                stats
-                    .bytes_tx
-                    .fetch_add(encoded_len as u64, Ordering::Relaxed);
+                let write_ms = started.elapsed().as_millis() as u64;
+                stats.record_tx_sent(encoded_len, is_kf, write_ms);
             }
             let _ = vid_send.finish();
             Ok(())
@@ -1570,8 +1915,7 @@ async fn run_session(
         tasks.spawn(async move {
             while let Some(frame) = read_video_frame(&mut vid_recv).await? {
                 let len = frame.encoded_len() as u64;
-                stats.frames_rx_stream.fetch_add(1, Ordering::Relaxed);
-                stats.bytes_rx.fetch_add(len, Ordering::Relaxed);
+                stats.record_rx_frame(frame.seq, frame.pts_ns, frame.is_keyframe(), len, false);
                 let _ = event_tx.send(NetEvent::IncomingVideoFrame { peer_id, frame });
             }
             Ok(())
@@ -1589,13 +1933,86 @@ async fn run_session(
                 let len = raw.len() as u64;
                 match VideoFrame::decode_bytes(raw) {
                     Ok(frame) => {
-                        stats.frames_rx_datagram.fetch_add(1, Ordering::Relaxed);
-                        stats.bytes_rx.fetch_add(len, Ordering::Relaxed);
+                        stats.record_rx_frame(
+                            frame.seq,
+                            frame.pts_ns,
+                            frame.is_keyframe(),
+                            len,
+                            true,
+                        );
                         let _ = event_tx.send(NetEvent::IncomingVideoFrame { peer_id, frame });
                     }
                     Err(e) => {
                         debug!("ignoring invalid video datagram from {peer_id}: {e}");
                     }
+                }
+            }
+        });
+    }
+
+    // 8. 1-second video transport + QUIC telemetry reporter (logs only when video is active).
+    {
+        let conn = conn.clone();
+        let stats = Arc::clone(&stats);
+        tasks.spawn(async move {
+            let mut baseline = TelemetryBaseline::from_now(&stats, sample_quic_path(&conn));
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick at t=0.
+            ticker.tick().await;
+            let short_peer = peer_id.fmt_short();
+
+            loop {
+                ticker.tick().await;
+                let quic = sample_quic_path(&conn);
+                let (recent, d_tx_frames, d_rx_frames) = stats.roll_window(&mut baseline, quic);
+
+                let path_str = match recent.quic_is_p2p {
+                    Some(true) => "p2p",
+                    Some(false) => "relay",
+                    None => "unknown",
+                };
+                let rtt_str = recent
+                    .quic_rtt_ms
+                    .map(|ms| format!("{ms:.1}ms"))
+                    .unwrap_or_else(|| "n/a".to_string());
+                let cwnd_str = recent
+                    .quic_cwnd_bytes
+                    .map(|b| format!("{}KB", b / 1024))
+                    .unwrap_or_else(|| "n/a".to_string());
+
+                if d_tx_frames > 0 || recent.tx_dropped > 0 {
+                    info!(
+                        "video TX 1s [peer={short_peer}]: fps={:.1} drop={} qmax={}/{} kf={} kbps={:.0} max_kb={:.1} write_max={}ms | quic path={path_str} rtt={rtt_str} cwnd={cwnd_str} loss={}/{} cong={}",
+                        recent.tx_fps,
+                        recent.tx_dropped,
+                        recent.tx_max_queue_depth,
+                        VIDEO_TX_QUEUE_CAP,
+                        recent.tx_keyframes,
+                        recent.tx_kbps,
+                        recent.tx_max_frame_bytes as f64 / 1024.0,
+                        recent.tx_max_write_ms,
+                        recent.quic_lost_packets,
+                        recent.quic_sent_packets,
+                        recent.quic_congestion_events,
+                    );
+                }
+
+                if d_rx_frames > 0 || recent.rx_ipc_dropped > 0 {
+                    info!(
+                        "video RX 1s [peer={short_peer}]: fps={:.1} seq_gap={} ipc_drop={} kf={} kbps={:.0} max_kb={:.1} pts_gap_max={}ms arr_gap_max={}ms | quic path={path_str} rtt={rtt_str} cwnd={cwnd_str} loss={}/{} cong={}",
+                        recent.rx_fps,
+                        recent.rx_seq_gaps,
+                        recent.rx_ipc_dropped,
+                        recent.rx_keyframes,
+                        recent.rx_kbps,
+                        recent.rx_max_frame_bytes as f64 / 1024.0,
+                        recent.rx_max_pts_gap_ms,
+                        recent.rx_max_arrival_gap_ms,
+                        recent.quic_lost_packets,
+                        recent.quic_sent_packets,
+                        recent.quic_congestion_events,
+                    );
                 }
             }
         });
@@ -1614,6 +2031,36 @@ async fn run_session(
 
     tasks.abort_all();
     res
+}
+
+fn sample_quic_path(conn: &Connection) -> QuicPathSample {
+    let paths = conn.paths();
+    let selected = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next());
+
+    if let Some(path) = selected {
+        let pstats = path.stats();
+        QuicPathSample {
+            is_p2p: Some(path.is_ip()),
+            rtt_ms: Some(pstats.rtt.as_secs_f64() * 1000.0),
+            cwnd_bytes: Some(pstats.cwnd),
+            sent_packets: pstats.sent_packets,
+            lost_packets: pstats.lost_packets,
+            congestion_events: pstats.congestion_events,
+        }
+    } else {
+        let cstats = conn.stats();
+        QuicPathSample {
+            is_p2p: None,
+            rtt_ms: None,
+            cwnd_bytes: None,
+            sent_packets: cstats.sent_packets,
+            lost_packets: cstats.lost_packets,
+            congestion_events: 0,
+        }
+    }
 }
 
 fn classify_conn_state(conn: &Connection) -> ConnState {
@@ -1637,7 +2084,194 @@ fn classify_conn_state(conn: &Connection) -> ConnState {
     }
 }
 
+async fn enqueue_video_frame(
+    tx: &mpsc::Sender<VideoFrame>,
+    awaiting_kf: &AtomicBool,
+    stats: &TransportStatsInner,
+    frame: VideoFrame,
+) -> SendVideoOutcome {
+    if !frame.is_keyframe() && awaiting_kf.load(Ordering::Relaxed) {
+        stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
+        return SendVideoOutcome::DroppedAwaitingKeyframe;
+    }
+
+    let depth_before = VIDEO_TX_QUEUE_CAP.saturating_sub(tx.capacity()) as u64;
+    if frame.is_keyframe() {
+        match tokio::time::timeout(Duration::from_millis(50), tx.send(frame)).await {
+            Ok(Ok(())) => {
+                awaiting_kf.store(false, Ordering::Relaxed);
+                stats.record_tx_queue_depth(
+                    depth_before.saturating_add(1).min(VIDEO_TX_QUEUE_CAP as u64),
+                );
+                SendVideoOutcome::Enqueued
+            }
+            _ => {
+                awaiting_kf.store(true, Ordering::Relaxed);
+                stats.record_tx_queue_depth(VIDEO_TX_QUEUE_CAP as u64);
+                stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
+                SendVideoOutcome::DroppedNeedsKeyframe
+            }
+        }
+    } else if tx.try_send(frame).is_err() {
+        awaiting_kf.store(true, Ordering::Relaxed);
+        stats.record_tx_queue_depth(VIDEO_TX_QUEUE_CAP as u64);
+        stats.frames_tx_dropped.fetch_add(1, Ordering::Relaxed);
+        SendVideoOutcome::DroppedNeedsKeyframe
+    } else {
+        stats.record_tx_queue_depth(depth_before.saturating_add(1).min(VIDEO_TX_QUEUE_CAP as u64));
+        SendVideoOutcome::Enqueued
+    }
+}
+
 /// Helper for constructing a keyframe flag bitmask.
 pub fn frame_flags(is_keyframe: bool) -> u8 {
     if is_keyframe { FRAME_FLAG_KEYFRAME } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gop_clean_tx_drop_skips_broken_delta_frames_until_keyframe() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let awaiting = AtomicBool::new(false);
+        let stats = TransportStatsInner::new();
+
+        let mk = |seq: u64, kf: bool| VideoFrame {
+            seq,
+            pts_ns: seq * 16_666_666,
+            flags: frame_flags(kf),
+            data: Bytes::from_static(b"au"),
+        };
+
+        // Fill the 1-slot queue with a keyframe.
+        assert_eq!(
+            enqueue_video_frame(&tx, &awaiting, &stats, mk(1, true)).await,
+            SendVideoOutcome::Enqueued
+        );
+        // Queue is full -> delta frame drops and triggers keyframe recovery mode.
+        assert_eq!(
+            enqueue_video_frame(&tx, &awaiting, &stats, mk(2, false)).await,
+            SendVideoOutcome::DroppedNeedsKeyframe
+        );
+        assert!(awaiting.load(Ordering::Relaxed));
+
+        // Even after queue drains, subsequent delta frames in the broken GOP are skipped cleanly.
+        let popped = rx.recv().await.unwrap();
+        assert_eq!(popped.seq, 1);
+        assert_eq!(
+            enqueue_video_frame(&tx, &awaiting, &stats, mk(3, false)).await,
+            SendVideoOutcome::DroppedAwaitingKeyframe
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Next keyframe clears recovery mode and allows normal delta frames again.
+        assert_eq!(
+            enqueue_video_frame(&tx, &awaiting, &stats, mk(4, true)).await,
+            SendVideoOutcome::Enqueued
+        );
+        assert!(!awaiting.load(Ordering::Relaxed));
+        assert_eq!(rx.recv().await.unwrap().seq, 4);
+        assert_eq!(
+            enqueue_video_frame(&tx, &awaiting, &stats, mk(5, false)).await,
+            SendVideoOutcome::Enqueued
+        );
+        assert_eq!(rx.recv().await.unwrap().seq, 5);
+        assert_eq!(stats.frames_tx_dropped.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn rx_needs_keyframe_triggers_on_seq_gap_and_ipc_drop() {
+        let stats = TransportStatsInner::new();
+        stats.record_rx_frame(1, 100_000_000, true, 1000, false);
+        stats.record_rx_frame(2, 116_000_000, false, 500, false);
+        assert!(!stats.take_rx_needs_keyframe());
+
+        // Seq gap 2 -> 4 sets flag once.
+        stats.record_rx_frame(4, 150_000_000, false, 500, false);
+        assert!(stats.take_rx_needs_keyframe());
+        assert!(!stats.take_rx_needs_keyframe());
+
+        // RX IPC drop sets flag once.
+        stats.record_rx_ipc_drop();
+        assert!(stats.take_rx_needs_keyframe());
+        assert!(!stats.take_rx_needs_keyframe());
+    }
+
+    #[test]
+    fn transport_stats_tracks_seq_gaps_pts_gaps_and_rolling_window() {
+        let stats = TransportStatsInner::new();
+        let initial_quic = QuicPathSample {
+            is_p2p: Some(true),
+            rtt_ms: Some(2.5),
+            cwnd_bytes: Some(256 * 1024),
+            sent_packets: 100,
+            lost_packets: 0,
+            congestion_events: 0,
+        };
+        let mut baseline = TelemetryBaseline::from_now(&stats, initial_quic);
+
+        // TX activity in window
+        stats.record_tx_queue_depth(9);
+        stats.record_tx_sent(40_000, true, 12);
+        stats.record_tx_sent(80_000, false, 45);
+        stats.frames_tx_dropped.fetch_add(2, Ordering::Relaxed);
+
+        // RX activity:
+        // seq 1 -> seq 2 (contiguous, pts jump 50ms => upstream drop/stall before send_video_frame)
+        // seq 2 -> seq 5 (seq gap of 2 => dropped in TX queue; pts jump ignored since seq non-contiguous)
+        stats.record_rx_frame(1, 100_000_000, true, 50_000, false);
+        stats.record_rx_frame(2, 150_000_000, false, 20_000, false);
+        stats.record_rx_frame(5, 500_000_000, false, 70_000, false);
+        stats.record_rx_ipc_drop();
+
+        let next_quic = QuicPathSample {
+            is_p2p: Some(true),
+            rtt_ms: Some(4.0),
+            cwnd_bytes: Some(128 * 1024),
+            sent_packets: 350,
+            lost_packets: 5,
+            congestion_events: 1,
+        };
+        let (recent, d_tx, d_rx) = stats.roll_window(&mut baseline, next_quic);
+        assert_eq!(d_tx, 2);
+        assert_eq!(d_rx, 3);
+        assert_eq!(recent.tx_dropped, 2);
+        assert_eq!(recent.tx_keyframes, 1);
+        assert_eq!(recent.tx_max_frame_bytes, 80_000);
+        assert_eq!(recent.tx_max_write_ms, 45);
+        assert_eq!(recent.tx_max_queue_depth, 9);
+        assert_eq!(recent.rx_seq_gaps, 2);
+        assert_eq!(recent.rx_ipc_dropped, 1);
+        assert_eq!(recent.rx_keyframes, 1);
+        assert_eq!(recent.rx_max_frame_bytes, 70_000);
+        assert_eq!(recent.rx_max_pts_gap_ms, 50);
+        assert_eq!(recent.quic_is_p2p, Some(true));
+        assert_eq!(recent.quic_rtt_ms, Some(4.0));
+        assert_eq!(recent.quic_cwnd_bytes, Some(128 * 1024));
+        assert_eq!(recent.quic_sent_packets, 250);
+        assert_eq!(recent.quic_lost_packets, 5);
+        assert_eq!(recent.quic_congestion_events, 1);
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.rx_seq_gaps, 2);
+        assert_eq!(snap.rx_ipc_dropped, 1);
+        assert_eq!(snap.recent.rx_max_pts_gap_ms, 50);
+
+        // Next window with no new frames zeroes out window maxes & deltas.
+        let (recent2, d_tx2, d_rx2) = stats.roll_window(&mut baseline, next_quic);
+        assert_eq!(d_tx2, 0);
+        assert_eq!(d_rx2, 0);
+        assert_eq!(recent2.tx_max_write_ms, 0);
+        assert_eq!(recent2.rx_max_pts_gap_ms, 0);
+        assert_eq!(recent2.quic_lost_packets, 0);
+
+        // Reset clears cumulative and recent state.
+        stats.reset();
+        let after_reset = stats.snapshot();
+        assert_eq!(after_reset.rx_seq_gaps, 0);
+        assert_eq!(after_reset.rx_ipc_dropped, 0);
+        assert_eq!(after_reset.recent, RecentTransportStats::default());
+    }
 }

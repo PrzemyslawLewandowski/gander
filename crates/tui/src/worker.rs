@@ -3,7 +3,7 @@ use bytes::Bytes;
 use gander_core::bitrate::{QualityPreset, TransportPath};
 use gander_core::codec::{Capabilities, CodecChoice};
 use gander_core::config::VideoConfig;
-use gander_core::ipc::{IpcMessage, StreamInfo, read_ipc_msg, write_ipc_msg};
+use gander_core::ipc::{IpcMessage, StreamInfo, WorkerStats, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::AppPaths;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -41,6 +41,10 @@ pub enum WorkerEvent {
     StreamInfo {
         worker_gen: u64,
         info: StreamInfo,
+    },
+    WorkerStats {
+        worker_gen: u64,
+        stats: WorkerStats,
     },
     ViewerClosed {
         worker_gen: u64,
@@ -343,13 +347,16 @@ impl VideoWorkerManager {
         Ok(())
     }
 
-    pub async fn send_frame_to_viewer(&self, pts_ns: u64, flags: u8, data: Bytes) {
+    pub async fn send_frame_to_viewer(&self, pts_ns: u64, flags: u8, data: Bytes) -> bool {
         if self.mode != ShareMode::Viewing {
-            return;
+            return true;
         }
         if let Some(tx) = &self.ipc_tx {
-            let _ = tx.try_send(IpcMessage::VideoFrame { pts_ns, flags, data });
+            return tx
+                .try_send(IpcMessage::VideoFrame { pts_ns, flags, data })
+                .is_ok();
         }
+        true
     }
 
     pub async fn request_keyframe(&self) {
@@ -441,6 +448,9 @@ async fn run_ipc_bridge<S>(
                 }
                 Ok(Some(IpcMessage::StreamInfo(info))) => {
                     let _ = event_tx.send(WorkerEvent::StreamInfo { worker_gen, info });
+                }
+                Ok(Some(IpcMessage::WorkerStats(stats))) => {
+                    let _ = event_tx.send(WorkerEvent::WorkerStats { worker_gen, stats });
                 }
                 Ok(Some(IpcMessage::ViewerClosed)) => {
                     let _ = event_tx.send(WorkerEvent::ViewerClosed { worker_gen });

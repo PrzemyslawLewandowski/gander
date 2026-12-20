@@ -1,10 +1,11 @@
 use crate::common::{
-    AdaptiveBitrateController, WorkerArgs, WorkerMode, attach_appsink, configure_hw_rate_control,
-    get_appsrc, parser_element, run_ipc_pipeline_loop, set_bool_prop_if_matching,
-    set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element,
+    AdaptiveBitrateController, PipelineTelemetry, WorkerArgs, WorkerMode, attach_appsink_telemetry,
+    attach_rx_probes, attach_tx_probes, configure_hw_rate_control, get_appsrc, parser_element,
+    run_ipc_pipeline_loop_with_telemetry, set_bool_prop_if_matching, set_i32_prop_if_matching,
+    sw_decoder_element, sw_encoder_element,
 };
 use crate::probe::{
-    has_element, pick_win_capture_src, pick_win_hw_decoder, pick_win_hw_encoder,
+    has_element, pick_win_capture_src_for_encoder, pick_win_hw_decoder, pick_win_hw_encoder,
     pick_win_video_sink,
 };
 use anyhow::{Context, Result, bail};
@@ -14,6 +15,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_video::prelude::*;
 use std::ffi::c_void;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -46,6 +48,52 @@ pub fn run_windows(args: WorkerArgs) -> Result<()> {
     }
 }
 
+const TX_PRE_ENC_QUEUE: &str =
+    "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream";
+
+#[allow(clippy::too_many_arguments)]
+fn format_win_hw_tx_pipeline(
+    cap_src: &str,
+    enc: &str,
+    parse: &str,
+    fps: u32,
+    has_d3d12convert: bool,
+    has_d3d11convert: bool,
+    has_d3d12download: bool,
+    has_d3d11download: bool,
+) -> String {
+    if cap_src == "d3d12screencapturesrc" && enc.starts_with("d3d12") && has_d3d12convert {
+        format!(
+            "{cap_src} name=capsrc ! video/x-raw(memory:D3D12Memory),framerate={fps}/1 ! \
+             d3d12convert ! {TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
+             appsink name=sink sync=false drop=true max-buffers=4"
+        )
+    } else if cap_src == "d3d11screencapturesrc"
+        && (enc.starts_with("nvd3d11") || enc.starts_with("d3d11"))
+        && has_d3d11convert
+    {
+        format!(
+            "{cap_src} name=capsrc ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 ! \
+             d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12 ! \
+             {TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
+             appsink name=sink sync=false drop=true max-buffers=4"
+        )
+    } else {
+        let download = if cap_src == "d3d12screencapturesrc" && has_d3d12download {
+            "d3d12download"
+        } else if cap_src == "d3d11screencapturesrc" && has_d3d11download {
+            "d3d11download"
+        } else {
+            "videoconvert"
+        };
+        format!(
+            "{cap_src} name=capsrc ! {download} ! video/x-raw,framerate={fps}/1 ! \
+             videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
+             appsink name=sink sync=false drop=true max-buffers=4"
+        )
+    }
+}
+
 fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
     let parse = parser_element(args.choice.codec);
     let initial_plan = compute_bitrate(BitrateInput {
@@ -66,64 +114,49 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
             sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?
         };
         return Ok(format!(
-            "videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate={}/1 ! \
-             videoconvert ! {enc} ! {parse} name=parse ! \
+            "videotestsrc name=capsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate={}/1 ! \
+             videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! {parse} name=parse ! \
              appsink name=sink sync=false drop=true max-buffers=4",
             args.fps
         ));
     }
 
-    let cap_src = pick_win_capture_src().ok_or_else(|| {
-        anyhow::anyhow!(
-            "no Windows screen capture element found (install GStreamer d3d12 or d3d11 plugins)"
-        )
-    })?;
-    let download = if cap_src == "d3d12screencapturesrc" && has_element("d3d12download") {
-        "d3d12download"
-    } else if cap_src == "d3d11screencapturesrc" && has_element("d3d11download") {
-        "d3d11download"
-    } else {
-        "videoconvert"
-    };
-
     if args.choice.hw {
         let enc = pick_win_hw_encoder(args.choice.codec).ok_or_else(|| {
             anyhow::anyhow!("no Windows HW encoder found for {}", args.choice.codec)
         })?;
-
-        if cap_src == "d3d12screencapturesrc"
-            && enc.starts_with("d3d12")
-            && has_element("d3d12convert")
-        {
-            Ok(format!(
-                "{cap_src} name=capsrc ! video/x-raw(memory:D3D12Memory),framerate={}/1 ! \
-                 d3d12convert ! {enc} name=enc ! {parse} name=parse ! \
-                 appsink name=sink sync=false drop=true max-buffers=4",
-                args.fps
-            ))
-        } else if cap_src == "d3d11screencapturesrc"
-            && enc.starts_with("nvd3d11")
-            && has_element("d3d11convert")
-        {
-            Ok(format!(
-                "{cap_src} name=capsrc ! video/x-raw(memory:D3D11Memory),framerate={}/1 ! \
-                 d3d11convert ! {enc} name=enc ! {parse} name=parse ! \
-                 appsink name=sink sync=false drop=true max-buffers=4",
-                args.fps
-            ))
-        } else {
-            Ok(format!(
-                "{cap_src} name=capsrc ! {download} ! video/x-raw,framerate={}/1 ! \
-                 videoconvert ! {enc} name=enc ! {parse} name=parse ! \
-                 appsink name=sink sync=false drop=true max-buffers=4",
-                args.fps
-            ))
-        }
+        let cap_src = pick_win_capture_src_for_encoder(Some(enc)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no Windows screen capture element found (install GStreamer d3d12 or d3d11 plugins)"
+            )
+        })?;
+        Ok(format_win_hw_tx_pipeline(
+            cap_src,
+            enc,
+            parse,
+            args.fps,
+            has_element("d3d12convert"),
+            has_element("d3d11convert"),
+            has_element("d3d12download"),
+            has_element("d3d11download"),
+        ))
     } else {
+        let cap_src = pick_win_capture_src_for_encoder(None).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no Windows screen capture element found (install GStreamer d3d12 or d3d11 plugins)"
+            )
+        })?;
+        let download = if cap_src == "d3d12screencapturesrc" && has_element("d3d12download") {
+            "d3d12download"
+        } else if cap_src == "d3d11screencapturesrc" && has_element("d3d11download") {
+            "d3d11download"
+        } else {
+            "videoconvert"
+        };
         let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
         Ok(format!(
             "{cap_src} name=capsrc ! {download} ! video/x-raw,framerate={}/1 ! \
-             videoscale ! video/x-raw,height=[1,{}] ! videoconvert ! {enc} ! \
+             videoscale ! video/x-raw,height=[1,{}] ! videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! \
              {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
             args.fps, args.max_height
         ))
@@ -165,9 +198,11 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
     .map(|(c, rx)| (Some(c), Some(rx)))
     .unwrap_or((None, None));
 
+    let telemetry = Arc::new(PipelineTelemetry::new_tx());
+    attach_tx_probes(&pipeline, &telemetry);
     let (tx, rx) = mpsc::channel(32);
-    let appsink = attach_appsink(&pipeline, tx)?;
-    run_ipc_pipeline_loop(
+    let appsink = attach_appsink_telemetry(&pipeline, tx, Arc::clone(&telemetry))?;
+    run_ipc_pipeline_loop_with_telemetry(
         &args.socket,
         pipeline,
         Some(appsink),
@@ -176,6 +211,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         None,
         controller,
         info_rx,
+        Some(telemetry),
     )
     .await
 }
@@ -319,13 +355,15 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     };
     let vsink_name = pick_win_video_sink();
     let pipeline_str = format!(
-        "appsrc name=src ! {parse} ! {dec} ! {vsink_name} name=vsink sync=false"
+        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! {vsink_name} name=vsink sync=false"
     );
     tracing::info!("windows RX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
+    let telemetry = Arc::new(PipelineTelemetry::new_rx());
+    attach_rx_probes(&pipeline, &telemetry);
     let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
     let (close_tx, close_rx) = mpsc::unbounded_channel::<()>();
 
@@ -400,7 +438,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     let worker_thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().context("tokio runtime")?;
         let (_tx, rx) = mpsc::channel(1);
-        let res = rt.block_on(run_ipc_pipeline_loop(
+        let res = rt.block_on(run_ipc_pipeline_loop_with_telemetry(
             &args.socket,
             pipeline,
             None,
@@ -409,6 +447,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
             Some(close_rx),
             None,
             None,
+            Some(telemetry),
         ));
         unsafe {
             let h = send_hwnd.as_hwnd();
@@ -431,5 +470,68 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     match worker_thread.join() {
         Ok(res) => res,
         Err(_) => bail!("windows RX worker thread panicked"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hw_tx_pipeline_uses_zero_copy_d3d11_nv12_and_queue_for_nvd3d11() {
+        let p = format_win_hw_tx_pipeline(
+            "d3d11screencapturesrc",
+            "nvd3d11h265enc",
+            "h265parse",
+            60,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(p.contains("d3d11screencapturesrc name=capsrc"));
+        assert!(p.contains("video/x-raw(memory:D3D11Memory),framerate=60/1"));
+        assert!(p.contains("d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12"));
+        assert!(p.contains("queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream"));
+        assert!(p.contains("nvd3d11h265enc name=enc"));
+        assert!(!p.contains("d3d12download"));
+        assert!(!p.contains("videoconvert"));
+    }
+
+    #[test]
+    fn hw_tx_pipeline_uses_zero_copy_d3d12_and_queue_for_d3d12enc() {
+        let p = format_win_hw_tx_pipeline(
+            "d3d12screencapturesrc",
+            "d3d12h264enc",
+            "h264parse",
+            60,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(p.contains("d3d12screencapturesrc name=capsrc"));
+        assert!(p.contains("video/x-raw(memory:D3D12Memory),framerate=60/1"));
+        assert!(p.contains("d3d12convert"));
+        assert!(p.contains("queue max-size-buffers=2"));
+        assert!(!p.contains("d3d12download"));
+    }
+
+    #[test]
+    fn hw_tx_pipeline_falls_back_cleanly_for_non_d3d_encoders() {
+        let p = format_win_hw_tx_pipeline(
+            "d3d12screencapturesrc",
+            "mfh265enc",
+            "h265parse",
+            30,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(p.contains("d3d12download"));
+        assert!(p.contains("videoconvert"));
+        assert!(p.contains("queue max-size-buffers=2"));
+        assert!(p.contains("mfh265enc name=enc"));
     }
 }

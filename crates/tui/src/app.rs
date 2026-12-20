@@ -26,8 +26,10 @@ use gander_core::control_ipc::{ControlIpcRequest, ControlIpcServer};
 use gander_core::invite::{
     DEFAULT_INVITE_TTL_SECS, SharedInviteStore, decode_invite_uri, drain_pending_uri_invites,
 };
-use gander_core::ipc::StreamInfo;
-use gander_core::net::{ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode, PeerDialSpec};
+use gander_core::ipc::{StreamInfo, WorkerStats};
+use gander_core::net::{
+    ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode, PeerDialSpec, SendVideoOutcome,
+};
 use gander_core::paths::AppPaths;
 use gander_core::storage::{ChatMessage, ChatStore, delete_peer_history, now_unix_secs};
 use n0_future::StreamExt;
@@ -42,6 +44,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Duration before an unanswered outgoing screen-share ring automatically cancels.
 pub const SHARE_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Minimum spacing between automatic recovery keyframe requests on TX or RX frame drops.
+const KEYFRAME_RECOVERY_COOLDOWN: Duration = Duration::from_millis(500);
 
 /// Maximum number of unique unknown peers held in the pending contact requests inbox.
 pub const MAX_PENDING_REQUESTS: usize = 20;
@@ -160,6 +165,9 @@ pub struct App {
     pub session_quality: QualityPreset,
     pub session_fps: Option<u32>,
     pub tx_stream_info: Option<StreamInfo>,
+    pub worker_stats: Option<WorkerStats>,
+    pub last_local_keyframe_req: Option<Instant>,
+    pub last_remote_keyframe_req: Option<Instant>,
     pub pending_requests: Vec<PendingRequest>,
     pub session_rejected: HashSet<EndpointId>,
     pub modal: ActiveModal,
@@ -713,6 +721,7 @@ impl App {
         if self.active_video_peer == Some(peer_id) {
             self.active_video_peer = None;
             self.tx_stream_info = None;
+            self.worker_stats = None;
             if self.worker.mode() != ShareMode::Idle {
                 self.worker.stop().await;
             }
@@ -783,6 +792,7 @@ impl App {
         if self.active_video_peer == Some(peer_id) {
             self.active_video_peer = None;
             self.tx_stream_info = None;
+            self.worker_stats = None;
             if self.worker.mode() != ShareMode::Idle {
                 self.worker.stop().await;
             }
@@ -1274,9 +1284,27 @@ impl App {
                         .max_datagram_size
                         .map(|m| format!("{m} B"))
                         .unwrap_or_else(|| "disabled".to_string());
-                    let tx_encode_line = if let Some(info) = &self.tx_stream_info {
-                        format!(
-                            "\nTX encode: {}x{} @ {} fps | {} {} kbps (peak {}, {}, {})",
+                    let mut lines = vec![format!(
+                        "Stats{peer_label} ({:.1}s) | TX: {} stream, {} dgram, {} dropped ({:.1} fps, {:.0} kbps, avg {} B) | RX: {} stream, {} dgram, seq_gaps={}, ipc_drops={} ({:.1} fps, {:.0} kbps, avg {} B) | MaxDgram: {}",
+                        s.elapsed_secs,
+                        s.frames_tx_stream,
+                        s.frames_tx_datagram,
+                        s.frames_tx_dropped,
+                        s.tx_fps,
+                        s.tx_kbps,
+                        s.avg_tx_frame_bytes,
+                        s.frames_rx_stream,
+                        s.frames_rx_datagram,
+                        s.rx_seq_gaps,
+                        s.rx_ipc_dropped,
+                        s.rx_fps,
+                        s.rx_kbps,
+                        s.avg_rx_frame_bytes,
+                        dgram_mtu,
+                    )];
+                    if let Some(info) = &self.tx_stream_info {
+                        lines.push(format!(
+                            "TX encode: {}x{} @ {} fps | {} {} kbps (peak {}, {}, {})",
                             info.width,
                             info.height,
                             info.fps,
@@ -1285,34 +1313,100 @@ impl App {
                             info.max_bitrate_kbps,
                             info.rate_control,
                             info.path,
-                        )
-                    } else {
-                        String::new()
-                    };
-                    self.push_notice(
-                        NoticeLevel::Info,
-                        format!(
-                            "Stats{peer_label} ({:.1}s) | TX: {} stream, {} dgram, {} dropped ({:.1} fps, {:.0} kbps, avg {} B) | RX: {} stream, {} dgram ({:.1} fps, {:.0} kbps, avg {} B) | MaxDgram: {}{}\nLocal codecs: HW enc {:?} / dec {:?} | SW enc {:?} / dec {:?}",
-                            s.elapsed_secs,
-                            s.frames_tx_stream,
-                            s.frames_tx_datagram,
-                            s.frames_tx_dropped,
-                            s.tx_fps,
-                            s.tx_kbps,
-                            s.avg_tx_frame_bytes,
-                            s.frames_rx_stream,
-                            s.frames_rx_datagram,
-                            s.rx_fps,
-                            s.rx_kbps,
-                            s.avg_rx_frame_bytes,
-                            dgram_mtu,
-                            tx_encode_line,
-                            self.local_caps.hw_encoders,
-                            self.local_caps.hw_decoders,
-                            self.local_caps.sw_encoders,
-                            self.local_caps.sw_decoders,
-                        ),
-                    );
+                        ));
+                    }
+                    let recent = &s.recent;
+                    if recent.window_secs > 0.0 {
+                        if recent.tx_fps > 0.0 || recent.tx_dropped > 0 {
+                            lines.push(format!(
+                                "TX (1s): {:.1} fps | {:.0} kbps | drop={} qmax={}/32 | max_frame={:.1} KB | write_max={}ms | kf={}",
+                                recent.tx_fps,
+                                recent.tx_kbps,
+                                recent.tx_dropped,
+                                recent.tx_max_queue_depth,
+                                recent.tx_max_frame_bytes as f64 / 1024.0,
+                                recent.tx_max_write_ms,
+                                recent.tx_keyframes,
+                            ));
+                        }
+                        if recent.rx_fps > 0.0
+                            || recent.rx_seq_gaps > 0
+                            || recent.rx_ipc_dropped > 0
+                        {
+                            lines.push(format!(
+                                "RX (1s): {:.1} fps | {:.0} kbps | seq_gap={} ipc_drop={} | max_frame={:.1} KB | pts_gap={}ms arr_gap={}ms | kf={}",
+                                recent.rx_fps,
+                                recent.rx_kbps,
+                                recent.rx_seq_gaps,
+                                recent.rx_ipc_dropped,
+                                recent.rx_max_frame_bytes as f64 / 1024.0,
+                                recent.rx_max_pts_gap_ms,
+                                recent.rx_max_arrival_gap_ms,
+                                recent.rx_keyframes,
+                            ));
+                        }
+                        if recent.quic_rtt_ms.is_some() || recent.quic_sent_packets > 0 {
+                            let path = match recent.quic_is_p2p {
+                                Some(true) => "p2p",
+                                Some(false) => "relay",
+                                None => "-",
+                            };
+                            let rtt = recent
+                                .quic_rtt_ms
+                                .map(|r| format!("{r:.1}ms"))
+                                .unwrap_or_else(|| "-".to_string());
+                            let cwnd = recent
+                                .quic_cwnd_bytes
+                                .map(|c| format!("{:.1}KB", c as f64 / 1024.0))
+                                .unwrap_or_else(|| "-".to_string());
+                            lines.push(format!(
+                                "QUIC (1s): path={} | rtt={} | cwnd={} | loss={}/{} | cong={}",
+                                path,
+                                rtt,
+                                cwnd,
+                                recent.quic_lost_packets,
+                                recent.quic_sent_packets,
+                                recent.quic_congestion_events,
+                            ));
+                        }
+                    }
+                    if let Some(ws) = &self.worker_stats {
+                        if ws.is_tx {
+                            lines.push(format!(
+                                "TX worker (1s): cap={} enc_in={} enc_out={} sink={} ipc_drop={} | enc={:.1}/{:.1}ms | cap_gap={}ms ipc_q={}/32 ipc_w={}ms",
+                                ws.stage_in_frames,
+                                ws.codec_in_frames,
+                                ws.codec_out_frames,
+                                ws.sink_frames,
+                                ws.drop_count,
+                                ws.codec_avg_ms_x10 as f64 / 10.0,
+                                ws.codec_max_ms_x10 as f64 / 10.0,
+                                ws.max_gap_ms,
+                                ws.ipc_queue_max,
+                                ws.max_io_ms,
+                            ));
+                        } else {
+                            lines.push(format!(
+                                "RX worker (1s): in={} dec_in={} dec_out={} push_err={} | dec={:.1}/{:.1}ms | dec_gap={}ms push={}ms",
+                                ws.stage_in_frames,
+                                ws.codec_in_frames,
+                                ws.codec_out_frames,
+                                ws.drop_count,
+                                ws.codec_avg_ms_x10 as f64 / 10.0,
+                                ws.codec_max_ms_x10 as f64 / 10.0,
+                                ws.max_gap_ms,
+                                ws.max_io_ms,
+                            ));
+                        }
+                    }
+                    lines.push(format!(
+                        "Local codecs: HW enc {:?} / dec {:?} | SW enc {:?} / dec {:?}",
+                        self.local_caps.hw_encoders,
+                        self.local_caps.hw_decoders,
+                        self.local_caps.sw_encoders,
+                        self.local_caps.sw_decoders,
+                    ));
+                    self.push_notice(NoticeLevel::Info, lines.join("\n"));
                     self.set_active_scroll_from_bottom(0);
                 }
                 ParsedCommand::Help => {
@@ -2132,6 +2226,7 @@ impl App {
         if let Some(prev_peer) = self.active_video_peer.take() {
             self.worker.stop().await;
             self.tx_stream_info = None;
+            self.worker_stats = None;
             if prev_peer != peer_id {
                 let _ = self.p2p.send_stop_share(prev_peer);
                 if let Some(prev) = self.contacts.get_mut(&prev_peer) {
@@ -2241,6 +2336,7 @@ impl App {
         {
             self.worker.stop().await;
             self.tx_stream_info = None;
+            self.worker_stats = None;
             let _ = self.p2p.send_stop_share(prev_peer);
             if let Some(prev) = self.contacts.get_mut(&prev_peer) {
                 prev.peer_share = None;
@@ -2490,6 +2586,7 @@ impl App {
         }
 
         self.tx_stream_info = None;
+        self.worker_stats = None;
         let path = TransportPath::from(conn_state);
         match self
             .worker
@@ -2550,6 +2647,7 @@ impl App {
         {
             let fps = self.effective_tx_fps(tx_codec);
             self.tx_stream_info = None;
+            self.worker_stats = None;
             let _ = self
                 .worker
                 .start(
@@ -2592,6 +2690,7 @@ impl App {
             .is_some_and(|c| c.peer_share.take().is_some());
 
         self.tx_stream_info = None;
+        self.worker_stats = None;
         if prev_mode == ShareMode::Idle && !had_peer_share {
             self.set_toast("No active screen share");
             return;
@@ -2650,6 +2749,7 @@ impl App {
                     if self.active_video_peer == Some(peer_id) {
                         self.active_video_peer = None;
                         self.tx_stream_info = None;
+                        self.worker_stats = None;
                         if self.worker.mode() != ShareMode::Idle {
                             self.worker.stop().await;
                             self.push_notice_for_peer(
@@ -2805,6 +2905,7 @@ impl App {
                 }
 
                 self.tx_stream_info = None;
+                self.worker_stats = None;
                 let path = TransportPath::from(conn_state);
                 match self
                     .worker
@@ -2902,6 +3003,7 @@ impl App {
                 if was_active_video {
                     self.active_video_peer = None;
                     self.tx_stream_info = None;
+                    self.worker_stats = None;
                     if self.worker.mode() != ShareMode::Idle {
                         self.worker.stop().await;
                     }
@@ -2953,9 +3055,23 @@ impl App {
             }
             NetEvent::IncomingVideoFrame { peer_id, frame } => {
                 if self.active_video_peer == Some(peer_id) {
-                    self.worker
+                    if !self
+                        .worker
                         .send_frame_to_viewer(frame.pts_ns, frame.flags, frame.data)
-                        .await;
+                        .await
+                    {
+                        self.p2p.record_rx_ipc_drop(peer_id);
+                    }
+                    if self.p2p.take_rx_needs_keyframe(peer_id) {
+                        let now = Instant::now();
+                        let allow = self
+                            .last_remote_keyframe_req
+                            .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_RECOVERY_COOLDOWN);
+                        if allow {
+                            self.last_remote_keyframe_req = Some(now);
+                            let _ = self.p2p.send_request_keyframe(peer_id);
+                        }
+                    }
                 }
             }
             NetEvent::ContactRequest {
@@ -3054,9 +3170,20 @@ impl App {
                 if self.worker.is_current_gen(worker_gen)
                     && let Some(peer_id) = self.active_video_peer
                 {
-                    self.p2p
+                    let outcome = self
+                        .p2p
                         .send_video_frame(peer_id, pts_ns, flags, data)
                         .await;
+                    if outcome == SendVideoOutcome::DroppedNeedsKeyframe {
+                        let now = Instant::now();
+                        let allow = self
+                            .last_local_keyframe_req
+                            .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_RECOVERY_COOLDOWN);
+                        if allow {
+                            self.last_local_keyframe_req = Some(now);
+                            self.worker.request_keyframe().await;
+                        }
+                    }
                 }
             }
             WorkerEvent::StreamInfo { worker_gen, info } => {
@@ -3064,11 +3191,17 @@ impl App {
                     self.tx_stream_info = Some(info);
                 }
             }
+            WorkerEvent::WorkerStats { worker_gen, stats } => {
+                if self.worker.is_current_gen(worker_gen) {
+                    self.worker_stats = Some(stats);
+                }
+            }
             WorkerEvent::ViewerClosed { worker_gen } => {
                 if !self.worker.is_current_gen(worker_gen) {
                     return;
                 }
                 self.worker.stop().await;
+                self.worker_stats = None;
                 let video_peer = self.active_video_peer.take();
                 let still_sharing = video_peer
                     .and_then(|id| self.contacts.get(&id))
@@ -3110,6 +3243,7 @@ impl App {
                     let was_sharing = self.worker.mode() == ShareMode::Sharing;
                     let video_peer = self.active_video_peer.take();
                     self.tx_stream_info = None;
+                    self.worker_stats = None;
                     self.worker.stop().await;
                     if was_sharing
                         && let Some(peer_id) = video_peer
@@ -3217,6 +3351,9 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         session_quality: QualityPreset::Auto,
         session_fps: None,
         tx_stream_info: None,
+        worker_stats: None,
+        last_local_keyframe_req: None,
+        last_remote_keyframe_req: None,
         pending_requests: Vec::new(),
         session_rejected: HashSet::new(),
         modal: ActiveModal::None,
@@ -3408,6 +3545,9 @@ mod tests {
             session_quality: QualityPreset::Auto,
             session_fps: None,
             tx_stream_info: None,
+            worker_stats: None,
+            last_local_keyframe_req: None,
+            last_remote_keyframe_req: None,
             pending_requests: Vec::new(),
             session_rejected: HashSet::new(),
             modal: ActiveModal::None,
@@ -4032,6 +4172,92 @@ mod tests {
         .await;
         assert!(app.tx_stream_info.is_none());
         assert!(app.active_video_peer.is_none());
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn worker_stats_stale_gen_ignored_and_rendered_in_stats() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+        let cur_gen = app.worker.active_gen();
+
+        let tx_ws = WorkerStats {
+            is_tx: true,
+            window_ms: 1000,
+            stage_in_frames: 60,
+            codec_in_frames: 60,
+            codec_out_frames: 59,
+            sink_frames: 59,
+            drop_count: 1,
+            keyframes: 2,
+            bytes: 120_000,
+            max_frame_bytes: 8_192,
+            codec_avg_ms_x10: 25,
+            codec_max_ms_x10: 70,
+            max_gap_ms: 19,
+            max_io_ms: 4,
+            ipc_queue_max: 5,
+        };
+        app.handle_worker_event(WorkerEvent::WorkerStats {
+            worker_gen: cur_gen.wrapping_add(1),
+            stats: tx_ws,
+        })
+        .await;
+        assert!(app.worker_stats.is_none());
+
+        app.handle_worker_event(WorkerEvent::WorkerStats {
+            worker_gen: cur_gen,
+            stats: tx_ws,
+        })
+        .await;
+        assert_eq!(app.worker_stats, Some(tx_ws));
+
+        app.execute_input("/stats").await;
+        assert!(app.active_timeline().iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice { text, .. }
+                if text.contains("TX worker (1s): cap=60 enc_in=60 enc_out=59 sink=59 ipc_drop=1 | enc=2.5/7.0ms | cap_gap=19ms ipc_q=5/32 ipc_w=4ms")
+                    && text.contains("seq_gaps=0, ipc_drops=0")
+        )));
+
+        let rx_ws = WorkerStats {
+            is_tx: false,
+            window_ms: 1000,
+            stage_in_frames: 58,
+            codec_in_frames: 58,
+            codec_out_frames: 57,
+            sink_frames: 57,
+            drop_count: 1,
+            keyframes: 1,
+            bytes: 100_000,
+            max_frame_bytes: 6_144,
+            codec_avg_ms_x10: 15,
+            codec_max_ms_x10: 42,
+            max_gap_ms: 21,
+            max_io_ms: 3,
+            ipc_queue_max: 0,
+        };
+        app.handle_worker_event(WorkerEvent::WorkerStats {
+            worker_gen: cur_gen,
+            stats: rx_ws,
+        })
+        .await;
+        app.execute_input("/stats").await;
+        assert!(app.active_timeline().iter().any(|item| matches!(
+            item,
+            TimelineItem::Notice { text, .. }
+                if text.contains("RX worker (1s): in=58 dec_in=58 dec_out=57 push_err=1 | dec=1.5/4.2ms | dec_gap=21ms push=3ms")
+        )));
+
+        app.active_video_peer = Some(peer_id);
+        app.handle_net_event(NetEvent::ConnStateChanged {
+            peer_id,
+            state: ConnState::Offline,
+        })
+        .await;
+        assert!(app.worker_stats.is_none());
 
         app.p2p.shutdown().await;
     }

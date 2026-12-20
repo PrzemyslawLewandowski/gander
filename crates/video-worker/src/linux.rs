@@ -1,8 +1,9 @@
 use crate::common::{
-    AdaptiveBitrateController, PipelineRunOpts, PipelineStopReason, WorkerArgs, WorkerMode,
-    attach_appsink, attach_appsink_counted, configure_hw_rate_control, get_appsrc, parser_element,
-    run_ipc_pipeline_loop, run_pipeline_on_ipc, set_i32_prop_if_matching, sw_decoder_element,
-    sw_encoder_element,
+    AdaptiveBitrateController, PipelineRunOpts, PipelineStopReason, PipelineTelemetry, WorkerArgs,
+    WorkerMode, attach_appsink_counted_telemetry, attach_appsink_telemetry, attach_rx_probes,
+    attach_tx_probes, configure_hw_rate_control, get_appsrc, parser_element,
+    run_ipc_pipeline_loop_with_telemetry, run_pipeline_on_ipc, set_i32_prop_if_matching,
+    sw_decoder_element, sw_encoder_element,
 };
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::PersistMode;
@@ -14,6 +15,7 @@ use gander_core::paths::{AppPaths, write_private_file};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -75,16 +77,19 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             Codec::H264 => "vah264enc",
         };
         let pipeline_str = format!(
-            "videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate={}/1 ! \
-             vapostproc ! {enc} name=enc ! {parse} name=parse ! \
+            "videotestsrc name=capsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate={}/1 ! \
+             vapostproc ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+             {enc} name=enc ! {parse} name=parse ! \
              appsink name=sink sync=false drop=true max-buffers=8",
             args.fps
         );
         let (pipeline, ctrl, info_rx) =
             build_tx_pipeline(&args, current_path, current_quality, &pipeline_str)?;
+        let telemetry = Arc::new(PipelineTelemetry::new_tx());
+        attach_tx_probes(&pipeline, &telemetry);
         let (tx, rx) = mpsc::channel(32);
-        let appsink = attach_appsink(&pipeline, tx)?;
-        return run_ipc_pipeline_loop(
+        let appsink = attach_appsink_telemetry(&pipeline, tx, Arc::clone(&telemetry))?;
+        return run_ipc_pipeline_loop_with_telemetry(
             &args.socket,
             pipeline,
             Some(appsink),
@@ -93,6 +98,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             None,
             ctrl,
             info_rx,
+            Some(telemetry),
         )
         .await;
     }
@@ -198,7 +204,9 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             };
             format!(
                 "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
-                 video/x-raw,max-framerate={}/1 ! vapostproc ! {enc} name=enc ! \
+                 video/x-raw,max-framerate={}/1 ! vapostproc ! \
+                 queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+                 {enc} name=enc ! \
                  {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8",
                 pw_fd.as_raw_fd(),
                 args.fps
@@ -216,7 +224,9 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             format!(
                 "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
                  video/x-raw,max-framerate={}/1 ! videoscale ! \
-                 video/x-raw,height=[1,{}] ! videoconvert ! {enc} ! \
+                 video/x-raw,height=[1,{}] ! videoconvert ! \
+                 queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+                 {enc} ! \
                  {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
                 pw_fd.as_raw_fd(),
                 args.fps,
@@ -233,8 +243,11 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         // pipeline clock synchronization on this capture pipeline.
         pipeline.use_clock(None::<&gst::Clock>);
         attach_corrupted_buffer_drop_probe(&pipeline);
+        let telemetry = Arc::new(PipelineTelemetry::new_tx());
+        attach_tx_probes(&pipeline, &telemetry);
         let (tx, rx) = mpsc::channel(32);
-        let (appsink, frame_counter) = attach_appsink_counted(&pipeline, tx)?;
+        let (appsink, frame_counter) =
+            attach_appsink_counted_telemetry(&pipeline, tx, Arc::clone(&telemetry))?;
 
         let reason = run_pipeline_on_ipc(
             reader,
@@ -249,6 +262,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                 bitrate_controller,
                 stream_info_rx,
                 paused_settle: Some(PIPEWIRE_PAUSED_SETTLE),
+                telemetry: Some(telemetry),
             },
         )
         .await?;
@@ -381,13 +395,15 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
     };
 
     let pipeline_str = format!(
-        "appsrc name=src ! {parse} ! {dec} ! waylandsink sync=false"
+        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! waylandsink name=vsink sync=false"
     );
     tracing::info!("linux RX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
+    let telemetry = Arc::new(PipelineTelemetry::new_rx());
+    attach_rx_probes(&pipeline, &telemetry);
     let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
     let (_tx, rx) = mpsc::channel(1);
     let stream = UnixStream::connect(&args.socket)
@@ -408,6 +424,7 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
             bitrate_controller: None,
             stream_info_rx: None,
             paused_settle: None,
+            telemetry: Some(telemetry),
         },
     )
     .await?;

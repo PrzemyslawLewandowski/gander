@@ -5,16 +5,17 @@ use gander_core::bitrate::{
     BitrateInput, BitratePlan, QualityPreset, TransportPath, compute_bitrate, gop_size_for_fps,
 };
 use gander_core::codec::{Codec, CodecChoice};
-use gander_core::ipc::{IpcMessage, StreamInfo, read_ipc_msg, write_ipc_msg};
+use gander_core::ipc::{IpcMessage, StreamInfo, WorkerStats, read_ipc_msg, write_ipc_msg};
 use gander_core::protocol::FRAME_FLAG_KEYFRAME;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use gstreamer_video::UpstreamForceKeyUnitEvent;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -170,6 +171,11 @@ pub fn configure_hw_rate_control(enc_el: &gst::Element, fps: u32) -> String {
     set_i32_prop_if_matching(enc_el, "max-keyframe-interval", gop as i32);
     set_bool_prop_if_matching(enc_el, "low-latency", true);
     set_bool_prop_if_matching(enc_el, "zerolatency", true);
+    set_bool_prop_if_matching(enc_el, "repeat-sequence-header", true);
+    // NVENC low-latency tuning (safe no-ops on non-NVENC encoders where enum nicks do not exist).
+    let _ = try_set_enum_nick(enc_el, "tune", &["low-latency", "ultra-low-latency"]);
+    let _ = try_set_enum_nick(enc_el, "preset", &["p3", "low-latency-hq", "low-latency"]);
+    let _ = try_set_enum_nick(enc_el, "multi-pass", &["disabled"]);
     // VideoToolbox `vtenc_*` uses `quality` (0.0..1.0) alongside target `bitrate`.
     set_f64_prop_if_matching(enc_el, "quality", 0.75);
 
@@ -235,6 +241,20 @@ pub fn apply_encoder_bitrate(enc_el: &gst::Element, plan: BitratePlan, is_playin
             enc_el.set_property("max-bitrate", max_val);
         } else if max_pspec.value_type() == i32::static_type() {
             enc_el.set_property("max-bitrate", max_val.min(i32::MAX as u32) as i32);
+        }
+    }
+
+    // Clamp NVENC VBV/HRD buffer (~167ms of target bitrate) so scene cuts & IDRs do not burst
+    // multi-hundred-KB spikes that overflow Wi-Fi AP queues when `vbv-buffer-size` defaults to 0.
+    if applied
+        && let Some(vbv_pspec) = enc_el.find_property("vbv-buffer-size")
+        && (!is_playing || is_mutable_in_playing(&vbv_pspec))
+    {
+        let vbv_kbits = (plan.target_kbps / 6).max(500);
+        if vbv_pspec.value_type() == u32::static_type() {
+            enc_el.set_property("vbv-buffer-size", vbv_kbits);
+        } else if vbv_pspec.value_type() == i32::static_type() {
+            enc_el.set_property("vbv-buffer-size", vbv_kbits.min(i32::MAX as u32) as i32);
         }
     }
 
@@ -433,11 +453,288 @@ pub fn sw_decoder_element(threads: u32) -> Result<String> {
     }
 }
 
+const IPC_QUEUE_CAPACITY: usize = 32;
+const MAX_TRACKED_GAP_MS: u128 = 5000;
+const MAX_PENDING_CODEC_FRAMES: usize = 32;
+
+#[derive(Default)]
+struct CodecLatencyTracker {
+    pending: VecDeque<(u64, Instant)>,
+    pts_offset_ns: Option<u64>,
+    sum_us: u64,
+    samples: u32,
+    max_us: u32,
+}
+
+/// Per-stage GStreamer pipeline telemetry collected over 1-second windows.
+pub struct PipelineTelemetry {
+    is_tx: bool,
+    pub stage_in_frames: AtomicU32,
+    pub codec_in_frames: AtomicU32,
+    pub codec_out_frames: AtomicU32,
+    pub sink_frames: AtomicU32,
+    pub drop_count: AtomicU32,
+    pub keyframes: AtomicU32,
+    pub bytes: AtomicU64,
+    pub max_frame_bytes: AtomicU32,
+    pub max_gap_ms: AtomicU32,
+    pub max_io_ms: AtomicU32,
+    pub ipc_queue_max: AtomicU16,
+    last_gap_at: Mutex<Option<Instant>>,
+    latency: Mutex<CodecLatencyTracker>,
+}
+
+impl PipelineTelemetry {
+    fn new(is_tx: bool) -> Self {
+        Self {
+            is_tx,
+            stage_in_frames: AtomicU32::new(0),
+            codec_in_frames: AtomicU32::new(0),
+            codec_out_frames: AtomicU32::new(0),
+            sink_frames: AtomicU32::new(0),
+            drop_count: AtomicU32::new(0),
+            keyframes: AtomicU32::new(0),
+            bytes: AtomicU64::new(0),
+            max_frame_bytes: AtomicU32::new(0),
+            max_gap_ms: AtomicU32::new(0),
+            max_io_ms: AtomicU32::new(0),
+            ipc_queue_max: AtomicU16::new(0),
+            last_gap_at: Mutex::new(None),
+            latency: Mutex::new(CodecLatencyTracker::default()),
+        }
+    }
+
+    pub fn new_tx() -> Self {
+        Self::new(true)
+    }
+
+    pub fn new_rx() -> Self {
+        Self::new(false)
+    }
+
+    pub fn record_gap(&self) {
+        let now = Instant::now();
+        let mut guard = self.last_gap_at.lock().expect("gap mutex poisoned");
+        if let Some(prev) = *guard {
+            let gap_ms = now.saturating_duration_since(prev).as_millis();
+            if gap_ms < MAX_TRACKED_GAP_MS {
+                self.max_gap_ms.fetch_max(gap_ms as u32, Ordering::Relaxed);
+            }
+        }
+        *guard = Some(now);
+    }
+
+    pub fn record_codec_in(&self, pts_ns: Option<u64>) {
+        let Some(pts) = pts_ns else {
+            return;
+        };
+        let mut guard = self.latency.lock().expect("latency mutex poisoned");
+        if guard.pending.len() >= MAX_PENDING_CODEC_FRAMES {
+            guard.pending.pop_front();
+        }
+        guard.pending.push_back((pts, Instant::now()));
+    }
+
+    pub fn record_codec_out(&self, pts_ns: Option<u64>) {
+        let Some(pts) = pts_ns else {
+            return;
+        };
+        let now = Instant::now();
+        let mut guard = self.latency.lock().expect("latency mutex poisoned");
+        let offset = guard.pts_offset_ns.unwrap_or(0);
+        let matched_pos = guard
+            .pending
+            .iter()
+            .position(|(p, _)| p.checked_add(offset) == Some(pts))
+            .or_else(|| {
+                // GstVideoEncoder subclasses (such as NVENC) commonly shift output PTS by a large
+                // constant min-PTS offset (e.g. +1000h = 3.6e15 ns). Learn that shift on the
+                // first output buffer so latency matching stays exact across dropped frames.
+                if guard.pts_offset_ns.is_none()
+                    && let Some((first_p, _)) = guard.pending.front().copied()
+                    && let Some(shift) = pts.checked_sub(first_p)
+                    && shift >= 1_000_000_000
+                {
+                    guard.pts_offset_ns = Some(shift);
+                    return Some(0);
+                }
+                None
+            });
+
+        if let Some(pos) = matched_pos {
+            if guard.pts_offset_ns.is_none() {
+                guard.pts_offset_ns = Some(0);
+            }
+            for _ in 0..pos {
+                guard.pending.pop_front();
+            }
+            if let Some((_, started)) = guard.pending.pop_front() {
+                let us = now
+                    .saturating_duration_since(started)
+                    .as_micros()
+                    .min(u32::MAX as u128) as u32;
+                guard.sum_us += us as u64;
+                guard.samples += 1;
+                guard.max_us = guard.max_us.max(us);
+            }
+        }
+    }
+
+    pub fn snapshot_and_reset(&self, window_ms: u32) -> WorkerStats {
+        let stage_in_frames = self.stage_in_frames.swap(0, Ordering::Relaxed);
+        let codec_in_frames = self.codec_in_frames.swap(0, Ordering::Relaxed);
+        let codec_out_frames = self.codec_out_frames.swap(0, Ordering::Relaxed);
+        let sink_frames = self.sink_frames.swap(0, Ordering::Relaxed);
+        let drop_count = self.drop_count.swap(0, Ordering::Relaxed);
+        let keyframes = self.keyframes.swap(0, Ordering::Relaxed);
+        let bytes = self.bytes.swap(0, Ordering::Relaxed);
+        let max_frame_bytes = self.max_frame_bytes.swap(0, Ordering::Relaxed);
+        let max_gap_ms = self.max_gap_ms.swap(0, Ordering::Relaxed);
+        let max_io_ms = self.max_io_ms.swap(0, Ordering::Relaxed);
+        let ipc_queue_max = self.ipc_queue_max.swap(0, Ordering::Relaxed);
+
+        let (codec_avg_ms_x10, codec_max_ms_x10) = {
+            let mut guard = self.latency.lock().expect("latency mutex poisoned");
+            let sum_us = std::mem::take(&mut guard.sum_us);
+            let samples = std::mem::take(&mut guard.samples);
+            let max_us = std::mem::take(&mut guard.max_us);
+            let avg = if samples > 0 {
+                (((sum_us / samples as u64) + 50) / 100) as u32
+            } else {
+                0
+            };
+            let max = (max_us + 50) / 100;
+            (avg, max)
+        };
+
+        WorkerStats {
+            is_tx: self.is_tx,
+            window_ms,
+            stage_in_frames,
+            codec_in_frames,
+            codec_out_frames,
+            sink_frames,
+            drop_count,
+            keyframes,
+            bytes,
+            max_frame_bytes,
+            codec_avg_ms_x10,
+            codec_max_ms_x10,
+            max_gap_ms,
+            max_io_ms,
+            ipc_queue_max,
+        }
+    }
+}
+
+fn buffer_pts_ns(info: &gst::PadProbeInfo<'_>) -> Option<u64> {
+    match info.data {
+        Some(gst::PadProbeData::Buffer(ref buf)) => buf.pts().map(|t| t.nseconds()),
+        _ => None,
+    }
+}
+
+/// Attach TX pipeline pad probes on capture source (`pwsrc`/`capsrc`) and encoder (`enc`).
+pub fn attach_tx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTelemetry>) {
+    if let Some(cap) = pipeline
+        .by_name("pwsrc")
+        .or_else(|| pipeline.by_name("capsrc"))
+    {
+        if let Some(pad) = cap.static_pad("src") {
+            let t = Arc::clone(telemetry);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                t.stage_in_frames.fetch_add(1, Ordering::Relaxed);
+                t.record_gap();
+                gst::PadProbeReturn::Ok
+            });
+        } else {
+            tracing::debug!("TX probe: capture element `{}` missing `src` pad", cap.name());
+        }
+    } else {
+        tracing::debug!("TX probe: neither `pwsrc` nor `capsrc` element found");
+    }
+
+    if let Some(enc) = pipeline.by_name("enc") {
+        if let Some(pad) = enc.static_pad("sink") {
+            let t = Arc::clone(telemetry);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                t.codec_in_frames.fetch_add(1, Ordering::Relaxed);
+                t.record_codec_in(buffer_pts_ns(info));
+                gst::PadProbeReturn::Ok
+            });
+        } else {
+            tracing::debug!("TX probe: `enc` missing `sink` pad");
+        }
+
+        if let Some(pad) = enc.static_pad("src") {
+            let t = Arc::clone(telemetry);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                t.codec_out_frames.fetch_add(1, Ordering::Relaxed);
+                t.record_codec_out(buffer_pts_ns(info));
+                gst::PadProbeReturn::Ok
+            });
+        } else {
+            tracing::debug!("TX probe: `enc` missing `src` pad");
+        }
+    } else {
+        tracing::debug!("TX probe: `enc` element not found");
+    }
+}
+
+/// Attach RX pipeline pad probes on decoder (`dec`).
+pub fn attach_rx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTelemetry>) {
+    if let Some(dec) = pipeline.by_name("dec") {
+        if let Some(pad) = dec.static_pad("sink") {
+            let t = Arc::clone(telemetry);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                t.codec_in_frames.fetch_add(1, Ordering::Relaxed);
+                t.record_codec_in(buffer_pts_ns(info));
+                gst::PadProbeReturn::Ok
+            });
+        } else {
+            tracing::debug!("RX probe: `dec` missing `sink` pad");
+        }
+
+        if let Some(pad) = dec.static_pad("src") {
+            let t = Arc::clone(telemetry);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                t.codec_out_frames.fetch_add(1, Ordering::Relaxed);
+                t.record_codec_out(buffer_pts_ns(info));
+                t.record_gap();
+                gst::PadProbeReturn::Ok
+            });
+        } else {
+            tracing::debug!("RX probe: `dec` missing `src` pad");
+        }
+    } else {
+        tracing::debug!("RX probe: `dec` element not found");
+    }
+}
+
 /// Wire an `appsink` named `"sink"` to forward encoded access units over `tx` and return both the
 /// sink and an atomic counter of emitted frames.
+#[allow(dead_code)]
 pub fn attach_appsink_counted(
     pipeline: &gst::Pipeline,
     tx: mpsc::Sender<IpcMessage>,
+) -> Result<(AppSink, Arc<AtomicU64>)> {
+    attach_appsink_counted_with_telemetry(pipeline, tx, None)
+}
+
+/// Wire an `appsink` named `"sink"` with [`PipelineTelemetry`] tracking and return both the sink
+/// and an atomic counter of emitted frames.
+pub fn attach_appsink_counted_telemetry(
+    pipeline: &gst::Pipeline,
+    tx: mpsc::Sender<IpcMessage>,
+    telemetry: Arc<PipelineTelemetry>,
+) -> Result<(AppSink, Arc<AtomicU64>)> {
+    attach_appsink_counted_with_telemetry(pipeline, tx, Some(telemetry))
+}
+
+fn attach_appsink_counted_with_telemetry(
+    pipeline: &gst::Pipeline,
+    tx: mpsc::Sender<IpcMessage>,
+    telemetry: Option<Arc<PipelineTelemetry>>,
 ) -> Result<(AppSink, Arc<AtomicU64>)> {
     let sink_el = pipeline
         .by_name("sink")
@@ -457,19 +754,48 @@ pub fn attach_appsink_counted(
                 let pts_ns = buffer.pts().map(|t| t.nseconds()).unwrap_or(0);
                 let is_kf = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                 let flags = if is_kf { FRAME_FLAG_KEYFRAME } else { 0 };
+                let frame_len = map.len();
                 let sample_count = counter_cb.fetch_add(1, Ordering::Relaxed) + 1;
-                if sample_count == 1 || sample_count.is_multiple_of(120) {
+                if sample_count == 1 {
                     tracing::info!(
-                        "TX appsink frame #{sample_count}: {} bytes, keyframe={is_kf}",
-                        map.len()
+                        "TX appsink frame #{sample_count}: {frame_len} bytes, keyframe={is_kf}"
                     );
+                } else if sample_count.is_multiple_of(120) {
+                    tracing::debug!(
+                        "TX appsink frame #{sample_count}: {frame_len} bytes, keyframe={is_kf}"
+                    );
+                }
+                if let Some(ref t) = telemetry {
+                    t.sink_frames.fetch_add(1, Ordering::Relaxed);
+                    t.bytes.fetch_add(frame_len as u64, Ordering::Relaxed);
+                    t.max_frame_bytes
+                        .fetch_max(frame_len as u32, Ordering::Relaxed);
+                    if is_kf {
+                        t.keyframes.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let msg = IpcMessage::VideoFrame {
                     pts_ns,
                     flags,
                     data: Bytes::copy_from_slice(map.as_slice()),
                 };
-                let _ = tx.try_send(msg);
+                match tx.try_send(msg) {
+                    Ok(()) => {
+                        if let Some(ref t) = telemetry {
+                            let q = IPC_QUEUE_CAPACITY
+                                .saturating_sub(tx.capacity())
+                                .max(1) as u16;
+                            t.ipc_queue_max.fetch_max(q, Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(ref t) = telemetry {
+                            t.drop_count.fetch_add(1, Ordering::Relaxed);
+                            t.ipc_queue_max
+                                .fetch_max(IPC_QUEUE_CAPACITY as u16, Ordering::Relaxed);
+                        }
+                    }
+                }
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
@@ -479,8 +805,19 @@ pub fn attach_appsink_counted(
 }
 
 /// Wire an `appsink` named `"sink"` to forward encoded access units over `tx`.
+#[allow(dead_code)]
 pub fn attach_appsink(pipeline: &gst::Pipeline, tx: mpsc::Sender<IpcMessage>) -> Result<AppSink> {
     let (appsink, _) = attach_appsink_counted(pipeline, tx)?;
+    Ok(appsink)
+}
+
+/// Wire an `appsink` named `"sink"` with [`PipelineTelemetry`] tracking.
+pub fn attach_appsink_telemetry(
+    pipeline: &gst::Pipeline,
+    tx: mpsc::Sender<IpcMessage>,
+    telemetry: Arc<PipelineTelemetry>,
+) -> Result<AppSink> {
+    let (appsink, _) = attach_appsink_counted_telemetry(pipeline, tx, telemetry)?;
     Ok(appsink)
 }
 
@@ -505,7 +842,11 @@ pub fn get_appsrc(pipeline: &gst::Pipeline, codec: Codec) -> Result<AppSrc> {
     Ok(appsrc)
 }
 
-pub fn push_frame_to_appsrc(appsrc: &AppSrc, pts_ns: u64, data: &[u8]) {
+pub fn push_frame_to_appsrc(
+    appsrc: &AppSrc,
+    pts_ns: u64,
+    data: &[u8],
+) -> Result<(), gst::FlowError> {
     let mut buf = gst::Buffer::with_size(data.len()).expect("allocate gst buffer");
     {
         let buf_ref = buf.get_mut().expect("mutable gst buffer");
@@ -516,7 +857,7 @@ pub fn push_frame_to_appsrc(appsrc: &AppSrc, pts_ns: u64, data: &[u8]) {
             map.as_mut_slice().copy_from_slice(data);
         }
     }
-    let _ = appsrc.push_buffer(buf);
+    appsrc.push_buffer(buf).map(|_| ())
 }
 
 /// Configuration for running a single GStreamer pipeline over an already-connected IPC pair.
@@ -533,6 +874,8 @@ pub struct PipelineRunOpts {
     /// If set, enter `State::Paused` and hold for this duration before entering `State::Playing`,
     /// while continuing to honor `Stop` and GStreamer bus errors.
     pub paused_settle: Option<Duration>,
+    /// Optional 1-second pipeline telemetry collector reported over IPC.
+    pub telemetry: Option<Arc<PipelineTelemetry>>,
 }
 
 async fn set_pipeline_state(
@@ -677,17 +1020,90 @@ where
         }
 
         let mut rx_frames: u64 = 0;
+        let mut stats_interval = tokio::time::interval(Duration::from_secs(1));
+        stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        stats_interval.tick().await;
+        let mut last_stats_tick = tokio::time::Instant::now();
 
         loop {
             tokio::select! {
                 maybe_out = opts.out_rx.recv() => {
                     match maybe_out {
                         Some(msg) => {
-                            if write_ipc_msg(writer, &msg).await.is_err() {
+                            let is_video = matches!(msg, IpcMessage::VideoFrame { .. });
+                            let t0 = Instant::now();
+                            let write_res = write_ipc_msg(writer, &msg).await;
+                            if is_video && let Some(ref telemetry) = opts.telemetry {
+                                let io_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                telemetry.max_io_ms.fetch_max(io_ms, Ordering::Relaxed);
+                            }
+                            if write_res.is_err() {
                                 return PipelineStopReason::Stopped;
                             }
                         }
                         None => return PipelineStopReason::Stopped,
+                    }
+                }
+                _ = stats_interval.tick(), if opts.telemetry.is_some() => {
+                    if let Some(ref telemetry) = opts.telemetry {
+                        let now = tokio::time::Instant::now();
+                        let window_ms = now
+                            .saturating_duration_since(last_stats_tick)
+                            .as_millis()
+                            .clamp(1, u32::MAX as u128) as u32;
+                        last_stats_tick = now;
+                        let stats = telemetry.snapshot_and_reset(window_ms);
+                        let has_activity = stats.stage_in_frames > 0
+                            || stats.codec_in_frames > 0
+                            || stats.codec_out_frames > 0
+                            || stats.sink_frames > 0
+                            || stats.drop_count > 0;
+                        if has_activity {
+                            let kbps = (stats.bytes as f64 * 8.0) / (stats.window_ms as f64);
+                            let max_kb = stats.max_frame_bytes as f64 / 1024.0;
+                            let avg_ms = stats.codec_avg_ms_x10 as f64 / 10.0;
+                            let max_ms = stats.codec_max_ms_x10 as f64 / 10.0;
+                            if stats.is_tx {
+                                tracing::info!(
+                                    "TX worker 1s: cap={} enc_in={} enc_out={} sink={} ipc_drop={} enc_ms=avg{:.1}/max{:.1} cap_gap_max={}ms ipc_qmax={}/32 ipc_wmax={}ms kbps={:.0} max_kb={:.1} kf={}",
+                                    stats.stage_in_frames,
+                                    stats.codec_in_frames,
+                                    stats.codec_out_frames,
+                                    stats.sink_frames,
+                                    stats.drop_count,
+                                    avg_ms,
+                                    max_ms,
+                                    stats.max_gap_ms,
+                                    stats.ipc_queue_max,
+                                    stats.max_io_ms,
+                                    kbps,
+                                    max_kb,
+                                    stats.keyframes,
+                                );
+                            } else {
+                                tracing::info!(
+                                    "RX worker 1s: in={} dec_in={} dec_out={} push_ok={} push_err={} dec_ms=avg{:.1}/max{:.1} dec_gap_max={}ms push_max={}ms kbps={:.0} max_kb={:.1} kf={}",
+                                    stats.stage_in_frames,
+                                    stats.codec_in_frames,
+                                    stats.codec_out_frames,
+                                    stats.sink_frames,
+                                    stats.drop_count,
+                                    avg_ms,
+                                    max_ms,
+                                    stats.max_gap_ms,
+                                    stats.max_io_ms,
+                                    kbps,
+                                    max_kb,
+                                    stats.keyframes,
+                                );
+                            }
+                            if write_ipc_msg(writer, &IpcMessage::WorkerStats(stats))
+                                .await
+                                .is_err()
+                            {
+                                return PipelineStopReason::Stopped;
+                            }
+                        }
                     }
                 }
                 Some(info) = async {
@@ -723,14 +1139,45 @@ where
                         Ok(Some(IpcMessage::VideoFrame { pts_ns, flags, data })) => {
                             if let Some(ref src) = opts.appsrc {
                                 rx_frames += 1;
-                                if rx_frames == 1 || rx_frames.is_multiple_of(120) {
+                                let is_kf = (flags & FRAME_FLAG_KEYFRAME) != 0;
+                                if rx_frames == 1 {
                                     tracing::info!(
-                                        "RX appsrc frame #{rx_frames}: {} bytes, keyframe={}",
+                                        "RX appsrc frame #{rx_frames}: {} bytes, keyframe={is_kf}",
                                         data.len(),
-                                        (flags & FRAME_FLAG_KEYFRAME) != 0
+                                    );
+                                } else if rx_frames.is_multiple_of(120) {
+                                    tracing::debug!(
+                                        "RX appsrc frame #{rx_frames}: {} bytes, keyframe={is_kf}",
+                                        data.len(),
                                     );
                                 }
-                                push_frame_to_appsrc(src, pts_ns, &data);
+                                if let Some(ref telemetry) = opts.telemetry {
+                                    telemetry.stage_in_frames.fetch_add(1, Ordering::Relaxed);
+                                    telemetry.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                                    telemetry
+                                        .max_frame_bytes
+                                        .fetch_max(data.len() as u32, Ordering::Relaxed);
+                                    if is_kf {
+                                        telemetry.keyframes.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                let t0 = Instant::now();
+                                let push_res = push_frame_to_appsrc(src, pts_ns, &data);
+                                let io_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                if let Some(ref telemetry) = opts.telemetry {
+                                    telemetry.max_io_ms.fetch_max(io_ms, Ordering::Relaxed);
+                                    match push_res {
+                                        Ok(()) => {
+                                            telemetry.sink_frames.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(err) => {
+                                            telemetry.drop_count.fetch_add(1, Ordering::Relaxed);
+                                            tracing::warn!("RX appsrc.push_buffer error: {err:?}");
+                                        }
+                                    }
+                                } else if let Err(err) = push_res {
+                                    tracing::warn!("RX appsrc.push_buffer error: {err:?}");
+                                }
                             }
                         }
                         Ok(Some(_)) => {}
@@ -766,6 +1213,7 @@ where
 
 /// Connect to the worker IPC endpoint (UDS on Unix, Named Pipe on Windows) and run the
 /// shared IPC + GStreamer bus loop for TX or RX pipelines.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ipc_pipeline_loop(
     socket_path: &PathBuf,
@@ -776,6 +1224,34 @@ pub async fn run_ipc_pipeline_loop(
     extra_stop_rx: Option<mpsc::UnboundedReceiver<()>>,
     bitrate_controller: Option<AdaptiveBitrateController>,
     stream_info_rx: Option<mpsc::UnboundedReceiver<StreamInfo>>,
+) -> Result<()> {
+    run_ipc_pipeline_loop_with_telemetry(
+        socket_path,
+        pipeline,
+        appsink,
+        appsrc,
+        out_rx,
+        extra_stop_rx,
+        bitrate_controller,
+        stream_info_rx,
+        None,
+    )
+    .await
+}
+
+/// Connect to the worker IPC endpoint (UDS on Unix, Named Pipe on Windows) and run the
+/// shared IPC + GStreamer bus loop for TX or RX pipelines with optional [`PipelineTelemetry`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ipc_pipeline_loop_with_telemetry(
+    socket_path: &PathBuf,
+    pipeline: gst::Pipeline,
+    appsink: Option<AppSink>,
+    appsrc: Option<AppSrc>,
+    out_rx: mpsc::Receiver<IpcMessage>,
+    extra_stop_rx: Option<mpsc::UnboundedReceiver<()>>,
+    bitrate_controller: Option<AdaptiveBitrateController>,
+    stream_info_rx: Option<mpsc::UnboundedReceiver<StreamInfo>>,
+    telemetry: Option<Arc<PipelineTelemetry>>,
 ) -> Result<()> {
     #[cfg(unix)]
     let (mut reader, mut writer) = {
@@ -804,6 +1280,7 @@ pub async fn run_ipc_pipeline_loop(
             bitrate_controller,
             stream_info_rx,
             paused_settle: None,
+            telemetry,
         },
     )
     .await?;
@@ -895,7 +1372,7 @@ mod tests {
         pipeline.set_state(gst::State::Playing).unwrap();
 
         // Minimal HEVC Annex-B AUD/VPS-like byte-stream buffer to exercise caps negotiation.
-        push_frame_to_appsrc(&appsrc, 0, &[0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50]);
+        push_frame_to_appsrc(&appsrc, 0, &[0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50]).unwrap();
         let _ = appsrc.end_of_stream();
 
         let bus = pipeline.bus().unwrap();
@@ -950,6 +1427,7 @@ mod tests {
                     bitrate_controller: None,
                     stream_info_rx: None,
                     paused_settle: Some(settle),
+                    telemetry: None,
                 },
             )
             .await
@@ -1018,6 +1496,7 @@ mod tests {
                     bitrate_controller: None,
                     stream_info_rx: None,
                     paused_settle: Some(Duration::from_secs(5)),
+                    telemetry: None,
                 },
             )
             .await
@@ -1090,6 +1569,7 @@ mod tests {
                     bitrate_controller: Some(ctrl),
                     stream_info_rx: Some(info_rx),
                     paused_settle: None,
+                    telemetry: None,
                 },
             )
             .await
@@ -1220,5 +1700,104 @@ mod tests {
         assert_eq!(info.fps, 30);
 
         let _ = pipeline.set_state(gst::State::Null);
+    }
+
+    #[test]
+    fn pipeline_telemetry_tracks_latency_drops_and_resets() {
+        let t = PipelineTelemetry::new_tx();
+        t.stage_in_frames.fetch_add(10, Ordering::Relaxed);
+        t.codec_in_frames.fetch_add(10, Ordering::Relaxed);
+        t.codec_out_frames.fetch_add(8, Ordering::Relaxed);
+        t.sink_frames.fetch_add(7, Ordering::Relaxed);
+        t.drop_count.fetch_add(1, Ordering::Relaxed);
+        t.keyframes.fetch_add(2, Ordering::Relaxed);
+        t.bytes.fetch_add(50_000, Ordering::Relaxed);
+        t.max_frame_bytes.fetch_max(12_345, Ordering::Relaxed);
+        t.max_gap_ms.fetch_max(42, Ordering::Relaxed);
+        t.max_io_ms.fetch_max(7, Ordering::Relaxed);
+        t.ipc_queue_max.fetch_max(5, Ordering::Relaxed);
+
+        // Simulate dropped frame pts=100 before matched pts=200.
+        t.record_codec_in(Some(100));
+        t.record_codec_in(Some(200));
+        std::thread::sleep(Duration::from_millis(2));
+        t.record_codec_out(Some(200));
+        // Unmatched pts should not panic or corrupt state.
+        t.record_codec_out(Some(999));
+
+        let stats = t.snapshot_and_reset(1000);
+        assert!(stats.is_tx);
+        assert_eq!(stats.window_ms, 1000);
+        assert_eq!(stats.stage_in_frames, 10);
+        assert_eq!(stats.codec_in_frames, 10);
+        assert_eq!(stats.codec_out_frames, 8);
+        assert_eq!(stats.sink_frames, 7);
+        assert_eq!(stats.drop_count, 1);
+        assert_eq!(stats.keyframes, 2);
+        assert_eq!(stats.bytes, 50_000);
+        assert_eq!(stats.max_frame_bytes, 12_345);
+        assert_eq!(stats.max_gap_ms, 42);
+        assert_eq!(stats.max_io_ms, 7);
+        assert_eq!(stats.ipc_queue_max, 5);
+        assert!(stats.codec_avg_ms_x10 >= 10);
+        assert!(stats.codec_max_ms_x10 >= stats.codec_avg_ms_x10);
+
+        // Second snapshot must be zeroed.
+        let empty = t.snapshot_and_reset(1000);
+        assert_eq!(empty.stage_in_frames, 0);
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(empty.codec_avg_ms_x10, 0);
+        assert_eq!(empty.codec_max_ms_x10, 0);
+    }
+
+    #[test]
+    fn pipeline_telemetry_tracks_latency_across_constant_encoder_pts_shift() {
+        const SHIFT_1000H_NS: u64 = 3_600_000_000_000_000;
+        let t = PipelineTelemetry::new_tx();
+        t.record_codec_in(Some(0));
+        std::thread::sleep(Duration::from_millis(2));
+        t.record_codec_out(Some(SHIFT_1000H_NS));
+
+        // Second frame with a skipped intermediate frame still matches exact shifted PTS.
+        t.record_codec_in(Some(16_666_666));
+        t.record_codec_in(Some(33_333_333));
+        std::thread::sleep(Duration::from_millis(2));
+        t.record_codec_out(Some(SHIFT_1000H_NS + 33_333_333));
+
+        let stats = t.snapshot_and_reset(1000);
+        assert!(stats.codec_avg_ms_x10 >= 10);
+        assert!(stats.codec_max_ms_x10 >= stats.codec_avg_ms_x10);
+    }
+
+    #[test]
+    fn hw_rate_control_and_bitrate_configure_nvenc_properties_when_available() {
+        gst::init().unwrap();
+        let Ok(enc) = gst::ElementFactory::make("nvd3d11h265enc").build() else {
+            return;
+        };
+        let rc = configure_hw_rate_control(&enc, 60);
+        assert_eq!(rc, "vbr");
+        assert!(enc.property::<bool>("zerolatency"));
+        assert!(enc.property::<bool>("repeat-sequence-header"));
+        assert_eq!(enc.property::<i32>("gop-size"), 120);
+
+        let plan = BitratePlan {
+            target_kbps: 22_600,
+            max_kbps: 28_300,
+        };
+        assert!(apply_encoder_bitrate(&enc, plan, false));
+        assert_eq!(enc.property::<u32>("bitrate"), 22_600);
+        assert_eq!(enc.property::<u32>("max-bitrate"), 28_300);
+        assert_eq!(enc.property::<u32>("vbv-buffer-size"), 22_600 / 6);
+
+        // PLAYING-mutable update should also succeed cleanly.
+        let low_plan = BitratePlan {
+            target_kbps: 11_300,
+            max_kbps: 14_100,
+        };
+        assert!(apply_encoder_bitrate(&enc, low_plan, true));
+        assert_eq!(enc.property::<u32>("bitrate"), 11_300);
+        assert_eq!(enc.property::<u32>("max-bitrate"), 14_100);
+        assert_eq!(enc.property::<u32>("vbv-buffer-size"), 11_300 / 6);
     }
 }
