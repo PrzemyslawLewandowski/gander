@@ -36,8 +36,10 @@ pub struct VideoConfig {
     pub sw_fps: u32,
     /// Maximum vertical resolution in software fallback mode (e.g., 1080p).
     pub sw_max_height: u32,
-    /// Maximum encoder/decoder CPU threads in software fallback mode.
+    /// Maximum encoder CPU threads in software fallback mode.
     pub sw_threads: u32,
+    /// Software decoder CPU threads (`0` = auto: half of logical cores, clamped to 4..=8).
+    pub sw_decode_threads: u32,
     /// Optional codec override (`"auto"`, `"av1"`, `"hevc"`, `"h264"`, `"h264-sw"`).
     pub force_codec: ForceCodec,
 }
@@ -50,9 +52,28 @@ impl Default for VideoConfig {
             sw_fps: 24,
             sw_max_height: 1080,
             sw_threads: 2,
+            sw_decode_threads: 0,
             force_codec: ForceCodec::Auto,
         }
     }
+}
+
+impl VideoConfig {
+    pub fn effective_sw_decode_threads(&self) -> u32 {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4);
+        resolve_sw_decode_threads(self.sw_decode_threads, cores)
+    }
+}
+
+/// Resolve software decoder thread count from config (`0` = auto: half logical cores, 4..=8).
+pub fn resolve_sw_decode_threads(configured: u32, logical_cores: u32) -> u32 {
+    if configured > 0 {
+        return configured;
+    }
+    let cores = logical_cores.max(1);
+    (cores / 2).max(4).min(cores).clamp(1, 8)
 }
 
 /// A saved P2P contact entry in `config.toml`.
@@ -97,6 +118,8 @@ allow_sw_fallback = true
 sw_fps = 24
 sw_max_height = 1080
 sw_threads = 2
+# 0 = auto (half logical cores, 4..=8)
+sw_decode_threads = 0
 force_codec = "auto"
 "#;
 

@@ -1,10 +1,11 @@
 use crate::common::{
-    AdaptiveBitrateController, PipelineRunOpts, PipelineStopReason, PipelineTelemetry, WorkerArgs,
-    WorkerMode, attach_appsink_counted_telemetry, attach_appsink_telemetry, attach_rx_probes,
-    attach_tx_probes, configure_hw_rate_control, get_appsrc, parser_element,
-    run_ipc_pipeline_loop_with_telemetry, run_pipeline_on_ipc, set_i32_prop_if_matching,
-    sw_decoder_element, sw_encoder_element,
+    AdaptiveBitrateController, PipelineRunOpts, PipelineStopReason, PipelineTelemetry,
+    TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode, attach_appsink_counted_telemetry,
+    attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
+    get_appsrc, parser_element, run_ipc_pipeline_loop_with_telemetry, run_pipeline_on_ipc,
+    set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element,
 };
+use crate::probe::{has_element, pick_linux_hw_decoder, pick_linux_hw_encoder};
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
@@ -65,21 +66,80 @@ async fn sleep_or_stop(
     }
 }
 
+fn format_linux_hw_tx_pipeline(
+    fd: i32,
+    node_id: u32,
+    enc: &str,
+    parse: &str,
+    fps: u32,
+    max_height: u32,
+    has_cuda_convertscale: bool,
+) -> String {
+    let pre_enc = if enc.starts_with("va") {
+        if max_height > 0 {
+            format!(
+                "vapostproc ! video/x-raw(ANY),height=[1,{max_height}],pixel-aspect-ratio=1/1"
+            )
+        } else {
+            "vapostproc".to_string()
+        }
+    } else if has_cuda_convertscale {
+        if max_height > 0 {
+            format!(
+                "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,height=[1,{max_height}],pixel-aspect-ratio=1/1"
+            )
+        } else {
+            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12".to_string()
+        }
+    } else if max_height > 0 {
+        format!(
+            "videoscale ! video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1 ! videoconvert"
+        )
+    } else {
+        "videoconvert".to_string()
+    };
+
+    format!(
+        "pipewiresrc name=pwsrc fd={fd} path={node_id} always-copy=true do-timestamp=true ! \
+         video/x-raw,max-framerate={fps}/1 ! {pre_enc} ! {TX_PRE_ENC_QUEUE} ! \
+         {enc} name=enc ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8"
+    )
+}
+
 async fn run_tx(args: WorkerArgs) -> Result<()> {
     let mut current_path = args.transport_path;
     let mut current_quality = args.quality;
 
     if std::env::var_os("GANDER_FAKE_VIDEO").is_some() {
         let parse = parser_element(args.choice.codec);
-        let enc = match args.choice.codec {
-            Codec::Av1 => "vaav1enc",
-            Codec::Hevc => "vah265enc",
-            Codec::H264 => "vah264enc",
+        let (pre_enc, enc_part) = if args.choice.tx_hw {
+            let enc = pick_linux_hw_encoder(args.choice.codec).ok_or_else(|| {
+                anyhow::anyhow!("no Linux HW encoder found for {}", args.choice.codec)
+            })?;
+            let pre = if enc.starts_with("va") {
+                "vapostproc"
+            } else {
+                "videoconvert"
+            };
+            (pre, format!("{enc} name=enc"))
+        } else {
+            let initial_plan = compute_bitrate(BitrateInput {
+                width: 1280,
+                height: 720,
+                fps: args.fps,
+                codec: args.choice,
+                path: current_path,
+                quality: current_quality,
+            });
+            (
+                "videoconvert",
+                sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?,
+            )
         };
         let pipeline_str = format!(
             "videotestsrc name=capsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate={}/1 ! \
-             vapostproc ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-             {enc} name=enc ! {parse} name=parse ! \
+             {pre_enc} ! {TX_PRE_ENC_QUEUE} ! \
+             {enc_part} ! {parse} name=parse ! \
              appsink name=sink sync=false drop=true max-buffers=8",
             args.fps
         );
@@ -196,20 +256,29 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         let (reader, writer) = ipc_pair.as_mut().expect("ipc_pair initialized above");
 
         let parse = parser_element(args.choice.codec);
-        let pipeline_str = if args.choice.hw {
-            let enc = match args.choice.codec {
-                Codec::Av1 => "vaav1enc",
-                Codec::Hevc => "vah265enc",
-                Codec::H264 => "vah264enc",
+        let pipeline_str = if args.choice.tx_hw {
+            let enc = pick_linux_hw_encoder(args.choice.codec).ok_or_else(|| {
+                anyhow::anyhow!("no Linux HW encoder found for {}", args.choice.codec)
+            })?;
+            let effective_max_height = if !args.choice.rx_hw {
+                if args.max_height > 0 {
+                    args.max_height
+                } else {
+                    1080
+                }
+            } else {
+                args.max_height
             };
-            format!(
-                "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
-                 video/x-raw,max-framerate={}/1 ! vapostproc ! \
-                 queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-                 {enc} name=enc ! \
-                 {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8",
+            let has_cuda_convertscale =
+                has_element("cudaupload") && has_element("cudaconvertscale");
+            format_linux_hw_tx_pipeline(
                 pw_fd.as_raw_fd(),
-                args.fps
+                node_id,
+                enc,
+                parse,
+                args.fps,
+                effective_max_height,
+                has_cuda_convertscale,
             )
         } else {
             let initial_plan = compute_bitrate(BitrateInput {
@@ -220,17 +289,21 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                 path: current_path,
                 quality: current_quality,
             });
+            let sw_max_height = if args.max_height > 0 {
+                args.max_height
+            } else {
+                1080
+            };
             let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
             format!(
                 "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
                  video/x-raw,max-framerate={}/1 ! videoscale ! \
-                 video/x-raw,height=[1,{}] ! videoconvert ! \
-                 queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+                 video/x-raw,height=[1,{sw_max_height}],pixel-aspect-ratio=1/1 ! videoconvert ! \
+                 {TX_PRE_ENC_QUEUE} ! \
                  {enc} ! \
                  {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
                 pw_fd.as_raw_fd(),
-                args.fps,
-                args.max_height
+                args.fps
             )
         };
 
@@ -347,7 +420,7 @@ fn build_tx_pipeline(
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
-    let rate_control = if args.choice.hw {
+    let rate_control = if args.choice.tx_hw {
         pipeline
             .by_name("enc")
             .map(|enc_el| configure_hw_rate_control(&enc_el, args.fps))
@@ -381,12 +454,10 @@ pub(crate) fn is_wayland_window_closed_error(err: &str) -> bool {
 
 async fn run_rx(args: WorkerArgs) -> Result<()> {
     let parse = parser_element(args.choice.codec);
-    let dec = if args.choice.hw {
-        match args.choice.codec {
-            Codec::Av1 => "vaav1dec".to_string(),
-            Codec::Hevc => "vah265dec".to_string(),
-            Codec::H264 => "vah264dec".to_string(),
-        }
+    let dec = if args.choice.rx_hw {
+        pick_linux_hw_decoder(args.choice.codec)
+            .ok_or_else(|| anyhow::anyhow!("no Linux HW decoder found for {}", args.choice.codec))?
+            .to_string()
     } else {
         if args.choice.codec != Codec::H264 {
             bail!("software RX fallback only supports H.264");
@@ -517,5 +588,39 @@ mod tests {
         assert!(sink.try_pull_sample(gst::ClockTime::from_mseconds(50)).is_none());
 
         let _ = pipeline.set_state(gst::State::Null);
+    }
+
+    #[test]
+    fn hw_tx_pipeline_formats_vaapi_and_nvidia_paths() {
+        let va_native = format_linux_hw_tx_pipeline(7, 42, "vah264enc", "h264parse", 60, 0, true);
+        assert!(va_native.contains("vapostproc ! queue max-size-buffers=2"));
+        assert!(!va_native.contains("height=[1,"));
+
+        let va_downscale =
+            format_linux_hw_tx_pipeline(7, 42, "vah265enc", "h265parse", 60, 1080, true);
+        assert!(
+            va_downscale
+                .contains("vapostproc ! video/x-raw(ANY),height=[1,1080],pixel-aspect-ratio=1/1 !")
+        );
+
+        let nv_cuda_native =
+            format_linux_hw_tx_pipeline(7, 42, "nvh264enc", "h264parse", 60, 0, true);
+        assert!(nv_cuda_native.contains(
+            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12 !"
+        ));
+        assert!(!nv_cuda_native.contains("height=[1,"));
+
+        let nv_cuda_downscale =
+            format_linux_hw_tx_pipeline(7, 42, "nvautogpuh265enc", "h265parse", 60, 1080, true);
+        assert!(nv_cuda_downscale.contains(
+            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
+        ));
+
+        let nv_cpu_fallback =
+            format_linux_hw_tx_pipeline(7, 42, "nvh264enc", "h264parse", 30, 1080, false);
+        assert!(nv_cpu_fallback.contains(
+            "videoscale ! video/x-raw,height=[1,1080],pixel-aspect-ratio=1/1 ! videoconvert !"
+        ));
+        assert!(!nv_cpu_fallback.contains("cudaupload"));
     }
 }

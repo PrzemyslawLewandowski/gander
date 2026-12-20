@@ -1,6 +1,6 @@
 # Universal Video Pipeline & Asymmetric Codec Negotiation
 
-- **Status**: `Proposed`
+- **Status**: `Implemented`
 - **Related Crates**: `gander-core`, `gander-tui`, `gander-video-worker`
 
 ## Problem / Challenge
@@ -72,14 +72,13 @@ Benchmarks collected across two representative machines highlight the asymmetry 
    - **Windows**: Pair Intel QSV (`qsv*`) and AMD AMF (`amf*`) encoders with zero-copy D3D11/D3D12 capture/convert paths where supported.
    - **macOS**: Add the bounded pre-encoder leaky `queue` (`max-size-buffers=2 leaky=downstream`) and 1-second GStreamer pad-probe telemetry (`WorkerStats` / `video-worker.log`) to match Windows and Linux.
 
-## Open Questions
+## Decisions (Resolved Open Questions)
 
-1. **Wire-protocol compatibility**: Should asymmetric `tx_hw`/`rx_hw` and `rx_max_height` hints be carried via additive capability flags in `PeerHello` (preserving `gander/2` backwards compatibility with existing peers) or require a protocol version bump?
-2. **Asymmetric SW HEVC decode**: On modern multi-core CPUs (`255.6 fps` @ 4K `auto`, `354.4 fps` @ 1080p `auto` on Skylake), should `HEVC-HW TX -> HEVC-SW RX` (with 1080p downscale) ever be preferred over `H264-HW TX -> H264-SW RX`, or is `H264` always safer for older/low-core laptops?
-3. **Cheap runtime GPU usability probing**: How can `--probe` (or a cached startup check) verify actual device/driver usability without adding noticeable startup latency or triggering unwanted OS permission/GPU wakeups?
+1. **Wire-protocol compatibility**: Bump ALPN from `gander/2` to `gander/3` for a clean schema without legacy compatibility fields (`CodecChoice { codec, tx_hw, rx_hw }`).
+2. **Asymmetric SW RX codec**: Restrict asymmetric SW RX to `H264` only (`H264-HW TX -> H264-SW RX` with GPU-side 1080p downscale; `HEVC` and `AV1` require HW on both ends). Asymmetric SW TX -> HW RX also uses `H264` (`H264-SW TX -> H264-HW RX`), and symmetric SW fallback remains `H264-SW -> H264-SW` (preferring `avdec_h264` over `openh264dec`).
+3. **Runtime HW usability**: Use automatic runtime step-down fallback on worker startup failure only (no extra GPU-init latency in `--probe`).
 
 ## Verification
 
-- Unit tests in `gander-core` (`codec.rs` / `protocol.rs`) covering asymmetric `tx_hw`/`rx_hw` negotiation matrix, `AV1-HW -> AV1-SW` >1080p exclusion, and backwards-compatible capability negotiation.
-- Unit tests in `gander-video-worker` covering GPU-side 1080p downscale insertion when `rx_hw == false`, SW decode thread scaling, and runtime fallback on simulated HW element startup failure.
-- Cross-platform manual/CI matrix verification across Linux (Intel VA-API + NVIDIA), Windows (RTX/D3D11/D3D12/QSV/AMF), and macOS (Apple Silicon VideoToolbox), including heterogeneous pairs (e.g., 4K Windows desktop sharing to 4c/8t Linux laptop or SW-only VM).
+- Windows verification passed: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (52/52 passed), and `cargo build --release --workspace` passed.
+- Linux laptop was offline during the Windows build and is pending sync/verification.

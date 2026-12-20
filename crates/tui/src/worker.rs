@@ -146,6 +146,7 @@ pub async fn probe_capabilities() -> Capabilities {
 pub struct VideoWorkerManager {
     paths: AppPaths,
     mode: ShareMode,
+    active_choice: Option<CodecChoice>,
     active_gen: u64,
     socket_path: Option<PathBuf>,
     child: Option<Child>,
@@ -161,6 +162,7 @@ impl VideoWorkerManager {
             Self {
                 paths,
                 mode: ShareMode::Idle,
+                active_choice: None,
                 active_gen: 0,
                 socket_path: None,
                 child: None,
@@ -174,6 +176,10 @@ impl VideoWorkerManager {
 
     pub fn mode(&self) -> ShareMode {
         self.mode
+    }
+
+    pub fn active_choice(&self) -> Option<CodecChoice> {
+        self.active_choice
     }
 
     #[cfg(test)]
@@ -234,11 +240,21 @@ impl VideoWorkerManager {
             ShareMode::Idle => unreachable!(),
         };
 
-        let fps = fps_override.unwrap_or(if choice.hw {
+        let fps = fps_override.unwrap_or(if choice.tx_hw {
             video_cfg.fps
         } else {
             video_cfg.sw_fps
         });
+        let max_height = if !choice.tx_hw || !choice.rx_hw {
+            video_cfg.sw_max_height
+        } else {
+            0
+        };
+        let threads = if mode == ShareMode::Viewing {
+            video_cfg.effective_sw_decode_threads()
+        } else {
+            video_cfg.sw_threads
+        };
 
         let bin = resolve_worker_binary();
         let worker_stderr = std::fs::OpenOptions::new()
@@ -248,14 +264,17 @@ impl VideoWorkerManager {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
         tracing::info!(
-            "spawning {} --mode {} --codec {} --hw {} --fps {} --path {} --quality {}",
+            "spawning {} --mode {} --codec {} --tx-hw {} --rx-hw {} --fps {} --path {} --quality {} --max-height {} --threads {}",
             bin.display(),
             mode_arg,
             choice.codec.as_str(),
-            choice.hw,
+            choice.tx_hw,
+            choice.rx_hw,
             fps,
             path,
-            quality
+            quality,
+            max_height,
+            threads
         );
         let mut cmd = Command::new(&bin);
         cmd.args([
@@ -263,8 +282,10 @@ impl VideoWorkerManager {
                 mode_arg,
                 "--codec",
                 choice.codec.as_str(),
-                "--hw",
-                if choice.hw { "true" } else { "false" },
+                "--tx-hw",
+                if choice.tx_hw { "true" } else { "false" },
+                "--rx-hw",
+                if choice.rx_hw { "true" } else { "false" },
                 "--socket",
                 &sock_path.to_string_lossy(),
                 "--fps",
@@ -274,9 +295,9 @@ impl VideoWorkerManager {
                 "--quality",
                 quality.as_str(),
                 "--max-height",
-                &video_cfg.sw_max_height.to_string(),
+                &max_height.to_string(),
                 "--threads",
-                &video_cfg.sw_threads.to_string(),
+                &threads.to_string(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -339,6 +360,7 @@ impl VideoWorkerManager {
         });
 
         self.mode = mode;
+        self.active_choice = Some(choice);
         self.active_gen = worker_gen;
         self.socket_path = Some(sock_path);
         self.child = Some(child);
@@ -409,6 +431,7 @@ impl VideoWorkerManager {
             let _ = path;
         }
         self.mode = ShareMode::Idle;
+        self.active_choice = None;
     }
 }
 

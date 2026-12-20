@@ -15,9 +15,6 @@ pub enum Codec {
 /// Priority list for hardware codec negotiation.
 pub const CODEC_PRIORITY: [Codec; 3] = [Codec::Av1, Codec::Hevc, Codec::H264];
 
-/// Priority list when falling back to software codecs (H.264 first for lowest CPU usage).
-pub const SW_FALLBACK_PRIORITY: [Codec; 3] = [Codec::H264, Codec::Hevc, Codec::Av1];
-
 impl Codec {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -55,27 +52,48 @@ impl FromStr for Codec {
     }
 }
 
-/// A selected codec along with whether both ends use hardware acceleration (`hw = true`)
-/// or software fallback (`hw = false`).
+/// A selected codec along with independent hardware/software flags for TX and RX.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CodecChoice {
     pub codec: Codec,
-    pub hw: bool,
+    pub tx_hw: bool,
+    pub rx_hw: bool,
 }
 
 impl CodecChoice {
+    pub const fn new(codec: Codec, tx_hw: bool, rx_hw: bool) -> Self {
+        Self {
+            codec,
+            tx_hw,
+            rx_hw,
+        }
+    }
+
     pub const fn hw(codec: Codec) -> Self {
-        Self { codec, hw: true }
+        Self::new(codec, true, true)
     }
 
     pub const fn sw(codec: Codec) -> Self {
-        Self { codec, hw: false }
+        Self::new(codec, false, false)
+    }
+
+    pub const fn is_symmetric_hw(self) -> bool {
+        self.tx_hw && self.rx_hw
+    }
+
+    pub const fn is_symmetric_sw(self) -> bool {
+        !self.tx_hw && !self.rx_hw
     }
 }
 
 impl fmt::Display for CodecChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let suffix = if self.hw { "HW" } else { "SW" };
+        let suffix = match (self.tx_hw, self.rx_hw) {
+            (true, true) => "HW",
+            (false, false) => "SW",
+            (true, false) => "HW->SW",
+            (false, true) => "SW->HW",
+        };
         write!(f, "{}-{suffix}", self.codec.upper_name())
     }
 }
@@ -96,6 +114,18 @@ pub struct Capabilities {
 impl Capabilities {
     pub fn has_any_hw(&self) -> bool {
         !self.hw_encoders.is_empty() && !self.hw_decoders.is_empty()
+    }
+
+    pub fn without_hw_encoders(&self, failed: &[Codec]) -> Self {
+        let mut next = self.clone();
+        next.hw_encoders.retain(|c| !failed.contains(c));
+        next
+    }
+
+    pub fn without_hw_decoders(&self, failed: &[Codec]) -> Self {
+        let mut next = self.clone();
+        next.hw_decoders.retain(|c| !failed.contains(c));
+        next
     }
 }
 
@@ -143,6 +173,21 @@ pub fn negotiate(
     NegotiatedCodecs { tx, rx }
 }
 
+/// Return the ordered list of compatible TX codec choices from `local` to `remote`.
+pub fn negotiate_tx_candidates(
+    local: &Capabilities,
+    remote: &Capabilities,
+    video: &VideoConfig,
+) -> Vec<CodecChoice> {
+    select_direction_candidates(
+        &local.hw_encoders,
+        &local.sw_encoders,
+        &remote.hw_decoders,
+        &remote.sw_decoders,
+        video,
+    )
+}
+
 fn select_direction(
     sender_hw: &[Codec],
     sender_sw: &[Codec],
@@ -150,55 +195,71 @@ fn select_direction(
     receiver_sw: &[Codec],
     video: &VideoConfig,
 ) -> Option<CodecChoice> {
+    select_direction_candidates(sender_hw, sender_sw, receiver_hw, receiver_sw, video)
+        .into_iter()
+        .next()
+}
+
+fn select_direction_candidates(
+    sender_hw: &[Codec],
+    sender_sw: &[Codec],
+    receiver_hw: &[Codec],
+    receiver_sw: &[Codec],
+    video: &VideoConfig,
+) -> Vec<CodecChoice> {
     match video.force_codec {
         ForceCodec::Av1 => {
             if sender_hw.contains(&Codec::Av1) && receiver_hw.contains(&Codec::Av1) {
-                return Some(CodecChoice::hw(Codec::Av1));
+                return vec![CodecChoice::hw(Codec::Av1)];
             }
-            return None;
+            return Vec::new();
         }
         ForceCodec::Hevc => {
             if sender_hw.contains(&Codec::Hevc) && receiver_hw.contains(&Codec::Hevc) {
-                return Some(CodecChoice::hw(Codec::Hevc));
+                return vec![CodecChoice::hw(Codec::Hevc)];
             }
-            return None;
+            return Vec::new();
         }
         ForceCodec::H264 => {
             if sender_hw.contains(&Codec::H264) && receiver_hw.contains(&Codec::H264) {
-                return Some(CodecChoice::hw(Codec::H264));
+                return vec![CodecChoice::hw(Codec::H264)];
             }
-            return None;
+            return Vec::new();
         }
         ForceCodec::H264Sw => {
             let can_enc = sender_sw.contains(&Codec::H264) || sender_hw.contains(&Codec::H264);
             let can_dec = receiver_sw.contains(&Codec::H264) || receiver_hw.contains(&Codec::H264);
             if can_enc && can_dec {
-                return Some(CodecChoice::sw(Codec::H264));
+                return vec![CodecChoice::sw(Codec::H264)];
             }
-            return None;
+            return Vec::new();
         }
         ForceCodec::Auto => {}
     }
 
+    let mut out = Vec::new();
+
     // Pass 1: Hardware-to-hardware according to strict priority [AV1, HEVC, H264].
     for codec in CODEC_PRIORITY {
         if sender_hw.contains(&codec) && receiver_hw.contains(&codec) {
-            return Some(CodecChoice::hw(codec));
+            out.push(CodecChoice::hw(codec));
         }
     }
 
-    // Pass 2: Software fallback if enabled (H.264 prioritized for minimal CPU overhead).
+    // Pass 2 & 3: Software fallback if enabled (H.264 only — never auto-select asymmetric AV1/HEVC).
     if video.allow_sw_fallback {
-        for codec in SW_FALLBACK_PRIORITY {
-            let can_enc = sender_hw.contains(&codec) || sender_sw.contains(&codec);
-            let can_dec = receiver_hw.contains(&codec) || receiver_sw.contains(&codec);
-            if can_enc && can_dec {
-                return Some(CodecChoice::sw(codec));
-            }
+        if sender_hw.contains(&Codec::H264) && receiver_sw.contains(&Codec::H264) {
+            out.push(CodecChoice::new(Codec::H264, true, false));
+        }
+        if sender_sw.contains(&Codec::H264) && receiver_hw.contains(&Codec::H264) {
+            out.push(CodecChoice::new(Codec::H264, false, true));
+        }
+        if sender_sw.contains(&Codec::H264) && receiver_sw.contains(&Codec::H264) {
+            out.push(CodecChoice::sw(Codec::H264));
         }
     }
 
-    None
+    out
 }
 
 /// Produce a startup warning message whenever hardware encoders or decoders are missing locally.

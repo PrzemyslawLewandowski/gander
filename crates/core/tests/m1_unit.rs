@@ -4,12 +4,15 @@ use gander_core::bitrate::{
 };
 use gander_core::codec::{
     Capabilities, Codec, CodecChoice, NegotiatedCodecs, missing_hw_warning, negotiate,
+    negotiate_tx_candidates,
 };
-use gander_core::config::{AppConfig, ForceCodec, VideoConfig, load_or_create_secret_key};
+use gander_core::config::{
+    AppConfig, ForceCodec, VideoConfig, load_or_create_secret_key, resolve_sw_decode_threads,
+};
 use gander_core::ipc::{IpcMessage, StreamInfo, WorkerStats, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::AppPaths;
 use gander_core::protocol::{
-    ControlMessage, FRAME_FLAG_KEYFRAME, PeerHello, VideoFrame, read_control_msg,
+    ALPN, ControlMessage, FRAME_FLAG_KEYFRAME, PeerHello, VideoFrame, read_control_msg,
     read_control_msg_bounded, read_video_frame, write_control_msg, write_video_frame,
 };
 use gander_core::storage::{ChatStore, Sender, delete_peer_history};
@@ -163,7 +166,7 @@ fn directional_codec_negotiation_hw_and_sw_fallback() {
     assert_eq!(intel_m1.status_label(), "TX: HEVC-HW | RX: HEVC-HW");
 
     let intel_sw = negotiate(&intel, &sw_only, &cfg);
-    assert_eq!(intel_sw.status_label(), "TX: H264-SW | RX: H264-SW");
+    assert_eq!(intel_sw.status_label(), "TX: H264-HW->SW | RX: H264-SW->HW");
 
     let no_sw_cfg = VideoConfig {
         allow_sw_fallback: false,
@@ -187,6 +190,160 @@ fn directional_codec_negotiation_hw_and_sw_fallback() {
     let warn = missing_hw_warning(&sw_only).expect("should warn when HW missing");
     assert!(warn.contains("WARNING"));
     assert!(warn.contains("Software H.264 fallback"));
+}
+
+#[test]
+fn asymmetric_codec_negotiation_matrix_candidates_and_stripping() {
+    let all_hw = Capabilities {
+        hw_encoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
+        hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
+        sw_encoders: vec![Codec::H264],
+        sw_decoders: vec![Codec::H264],
+    };
+    let sw_only = Capabilities {
+        hw_encoders: vec![],
+        hw_decoders: vec![],
+        sw_encoders: vec![Codec::H264],
+        sw_decoders: vec![Codec::H264],
+    };
+    let av1_hevc_hw_only = Capabilities {
+        hw_encoders: vec![Codec::Av1, Codec::Hevc],
+        hw_decoders: vec![Codec::Av1, Codec::Hevc],
+        sw_encoders: vec![],
+        sw_decoders: vec![],
+    };
+    let av1_hevc_sw_only = Capabilities {
+        hw_encoders: vec![],
+        hw_decoders: vec![],
+        sw_encoders: vec![Codec::Av1, Codec::Hevc],
+        sw_decoders: vec![Codec::Av1, Codec::Hevc],
+    };
+
+    let cfg = VideoConfig::default();
+
+    // HW-HW
+    let hh = negotiate(&all_hw, &all_hw, &cfg);
+    assert_eq!(hh.tx, Some(CodecChoice::hw(Codec::Av1)));
+    assert!(hh.tx.unwrap().is_symmetric_hw());
+    assert!(!hh.tx.unwrap().is_symmetric_sw());
+    assert_eq!(hh.tx.unwrap().to_string(), "AV1-HW");
+
+    // HW-SW and SW-HW (asymmetric H.264)
+    let hs = negotiate(&all_hw, &sw_only, &cfg);
+    assert_eq!(hs.tx, Some(CodecChoice::new(Codec::H264, true, false)));
+    assert_eq!(hs.rx, Some(CodecChoice::new(Codec::H264, false, true)));
+    assert_eq!(hs.tx.unwrap().to_string(), "H264-HW->SW");
+    assert_eq!(hs.rx.unwrap().to_string(), "H264-SW->HW");
+    assert!(!hs.tx.unwrap().is_symmetric_hw());
+    assert!(!hs.tx.unwrap().is_symmetric_sw());
+
+    // SW-SW
+    let ss = negotiate(&sw_only, &sw_only, &cfg);
+    assert_eq!(ss.tx, Some(CodecChoice::sw(Codec::H264)));
+    assert!(ss.tx.unwrap().is_symmetric_sw());
+    assert_eq!(ss.tx.unwrap().to_string(), "H264-SW");
+
+    // AV1-HW -> AV1-SW and HEVC-HW -> HEVC-SW must NEVER be auto-selected.
+    let no_asym_av1_hevc = negotiate(&av1_hevc_hw_only, &av1_hevc_sw_only, &cfg);
+    assert_eq!(no_asym_av1_hevc, NegotiatedCodecs { tx: None, rx: None });
+
+    // allow_sw_fallback = false disables asymmetric and SW-SW fallback.
+    let no_sw_cfg = VideoConfig {
+        allow_sw_fallback: false,
+        ..VideoConfig::default()
+    };
+    assert_eq!(
+        negotiate(&all_hw, &sw_only, &no_sw_cfg),
+        NegotiatedCodecs { tx: None, rx: None }
+    );
+
+    // ForceCodec::Av1 / Hevc / H264 / H264Sw
+    assert_eq!(
+        negotiate(
+            &all_hw,
+            &all_hw,
+            &VideoConfig {
+                force_codec: ForceCodec::Av1,
+                ..VideoConfig::default()
+            }
+        )
+        .tx,
+        Some(CodecChoice::hw(Codec::Av1))
+    );
+    assert_eq!(
+        negotiate(
+            &all_hw,
+            &all_hw,
+            &VideoConfig {
+                force_codec: ForceCodec::Hevc,
+                ..VideoConfig::default()
+            }
+        )
+        .tx,
+        Some(CodecChoice::hw(Codec::Hevc))
+    );
+    assert_eq!(
+        negotiate(
+            &all_hw,
+            &all_hw,
+            &VideoConfig {
+                force_codec: ForceCodec::H264,
+                ..VideoConfig::default()
+            }
+        )
+        .tx,
+        Some(CodecChoice::hw(Codec::H264))
+    );
+    assert_eq!(
+        negotiate(
+            &all_hw,
+            &all_hw,
+            &VideoConfig {
+                force_codec: ForceCodec::H264Sw,
+                ..VideoConfig::default()
+            }
+        )
+        .tx,
+        Some(CodecChoice::sw(Codec::H264))
+    );
+
+    // negotiate_tx_candidates ordering: HW-HW [AV1, HEVC, H264], then HW->SW, SW->HW, SW-SW.
+    let candidates = negotiate_tx_candidates(&all_hw, &all_hw, &cfg);
+    assert_eq!(
+        candidates,
+        vec![
+            CodecChoice::hw(Codec::Av1),
+            CodecChoice::hw(Codec::Hevc),
+            CodecChoice::hw(Codec::H264),
+            CodecChoice::new(Codec::H264, true, false),
+            CodecChoice::new(Codec::H264, false, true),
+            CodecChoice::sw(Codec::H264),
+        ]
+    );
+
+    // Capabilities::without_hw_encoders / without_hw_decoders
+    let stripped_enc = all_hw.without_hw_encoders(&[Codec::Av1, Codec::Hevc]);
+    assert_eq!(stripped_enc.hw_encoders, vec![Codec::H264]);
+    assert_eq!(stripped_enc.hw_decoders, all_hw.hw_decoders);
+    let stripped_dec = all_hw.without_hw_decoders(&[Codec::Av1]);
+    assert_eq!(stripped_dec.hw_decoders, vec![Codec::Hevc, Codec::H264]);
+    assert_eq!(
+        negotiate_tx_candidates(&stripped_enc, &stripped_dec, &cfg)[0],
+        CodecChoice::hw(Codec::H264)
+    );
+}
+
+#[test]
+fn sw_decode_threads_resolution() {
+    assert_eq!(resolve_sw_decode_threads(0, 1), 1);
+    assert_eq!(resolve_sw_decode_threads(0, 2), 2);
+    assert_eq!(resolve_sw_decode_threads(0, 4), 4);
+    assert_eq!(resolve_sw_decode_threads(0, 8), 4);
+    assert_eq!(resolve_sw_decode_threads(0, 12), 6);
+    assert_eq!(resolve_sw_decode_threads(0, 16), 8);
+    assert_eq!(resolve_sw_decode_threads(0, 20), 8);
+    assert_eq!(resolve_sw_decode_threads(3, 16), 3);
+    assert_eq!(resolve_sw_decode_threads(12, 4), 12);
 }
 
 #[test]
@@ -296,6 +453,13 @@ bitrate_kbps = 4000
 
 #[tokio::test]
 async fn protocol_and_ipc_framing_roundtrips() {
+    assert_eq!(ALPN, b"gander/3");
+
+    let asym = CodecChoice::new(Codec::H264, true, false);
+    let asym_json = serde_json::to_string(&asym).unwrap();
+    let asym_roundtrip: CodecChoice = serde_json::from_str(&asym_json).unwrap();
+    assert_eq!(asym_roundtrip, asym);
+
     // 1. Control messages over duplex stream (including PeerHello + call-style share messages).
     let (mut client, mut server) = tokio::io::duplex(8192);
     let messages = vec![
@@ -338,6 +502,9 @@ async fn protocol_and_ipc_framing_roundtrips() {
         ControlMessage::ShareTuning {
             quality: None,
             fps: Some(0),
+        },
+        ControlMessage::RxCodecFailed {
+            codec: CodecChoice::hw(Codec::Av1),
         },
         ControlMessage::StopShare,
     ];
@@ -603,6 +770,26 @@ fn adaptive_bitrate_scaling_caps_and_presets() {
     });
     assert_eq!(sw_p2p.target_kbps, 4_000);
     assert_eq!(sw_relay.target_kbps, 3_000);
+
+    // Asymmetric bitrate uses tx_hw (HW TX -> SW RX uses HW profile; SW TX -> HW RX uses SW profile).
+    let asym_hw_tx = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: CodecChoice::new(Codec::H264, true, false),
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    let asym_sw_tx = compute_bitrate(BitrateInput {
+        width: 1920,
+        height: 1080,
+        fps: 24,
+        codec: CodecChoice::new(Codec::H264, false, true),
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+    });
+    assert_eq!(asym_hw_tx, h264_1080);
+    assert_eq!(asym_sw_tx, sw_p2p);
 
     assert_eq!(gop_size_for_fps(24), 48);
     assert_eq!(gop_size_for_fps(30), 60);

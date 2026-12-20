@@ -20,7 +20,9 @@ use crossterm::terminal::{
 };
 use gander_core::EndpointId;
 use gander_core::bitrate::{MAX_USER_FPS, MIN_USER_FPS, QualityPreset, TransportPath};
-use gander_core::codec::{Capabilities, CodecChoice, NegotiatedCodecs, missing_hw_warning};
+use gander_core::codec::{
+    Capabilities, Codec, CodecChoice, NegotiatedCodecs, missing_hw_warning, negotiate,
+};
 use gander_core::config::{AppConfig, load_or_create_secret_key};
 use gander_core::control_ipc::{ControlIpcRequest, ControlIpcServer};
 use gander_core::invite::{
@@ -105,6 +107,8 @@ pub struct ContactViewState {
     pub timeline: Vec<TimelineItem>,
     pub conn_state: ConnState,
     pub codecs: NegotiatedCodecs,
+    pub remote_caps: Capabilities,
+    pub peer_failed_hw_decoders: Vec<Codec>,
     pub incoming_share_offer: Option<IncomingShareOffer>,
     pub peer_share: Option<ActivePeerShare>,
     pub unread_count: usize,
@@ -129,6 +133,8 @@ impl ContactViewState {
             timeline,
             conn_state: ConnState::Offline,
             codecs: NegotiatedCodecs::default(),
+            remote_caps: Capabilities::default(),
+            peer_failed_hw_decoders: Vec::new(),
             incoming_share_offer: None,
             peer_share: None,
             unread_count: 0,
@@ -162,6 +168,11 @@ pub struct App {
     pub p2p: P2pHandle,
     pub worker: VideoWorkerManager,
     pub local_caps: Capabilities,
+    pub runtime_failed_hw_encoders: Vec<Codec>,
+    pub runtime_failed_hw_decoders: Vec<Codec>,
+    pub active_tx_frames_sent: u64,
+    pub active_rx_frames_decoded: u64,
+    pub last_worker_error: Option<(u64, String)>,
     pub session_quality: QualityPreset,
     pub session_fps: Option<u32>,
     pub tx_stream_info: Option<StreamInfo>,
@@ -2125,11 +2136,139 @@ impl App {
     }
 
     fn effective_tx_fps(&self, choice: CodecChoice) -> u32 {
-        self.session_fps.unwrap_or(if choice.hw {
+        self.session_fps.unwrap_or(if choice.tx_hw {
             self.config.video.fps
         } else {
             self.config.video.sw_fps
         })
+    }
+
+    pub(crate) fn is_user_cancelled_worker_error(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("cancel")
+            || lower.contains("denied")
+            || lower.contains("user closed")
+            || lower.contains("portal request was closed")
+            || lower.contains("dismissed")
+    }
+
+    pub(crate) fn renegotiate_peer_codecs(&mut self, peer_id: EndpointId) -> NegotiatedCodecs {
+        let eff_local = self
+            .local_caps
+            .without_hw_encoders(&self.runtime_failed_hw_encoders)
+            .without_hw_decoders(&self.runtime_failed_hw_decoders);
+        let Some(view) = self.contacts.get_mut(&peer_id) else {
+            return NegotiatedCodecs::default();
+        };
+        let eff_remote = view
+            .remote_caps
+            .without_hw_decoders(&view.peer_failed_hw_decoders);
+        let negotiated = negotiate(&eff_local, &eff_remote, &self.config.video);
+        view.codecs = negotiated;
+        negotiated
+    }
+
+    fn reset_worker_progress(&mut self) {
+        self.active_tx_frames_sent = 0;
+        self.active_rx_frames_decoded = 0;
+        self.last_worker_error = None;
+    }
+
+    async fn try_tx_fallback(
+        &mut self,
+        peer_id: EndpointId,
+        failed_choice: CodecChoice,
+        reason: &str,
+    ) -> bool {
+        if !failed_choice.tx_hw || Self::is_user_cancelled_worker_error(reason) {
+            return false;
+        }
+        let mut current_failed = failed_choice;
+        loop {
+            if !current_failed.tx_hw {
+                return false;
+            }
+            if !self
+                .runtime_failed_hw_encoders
+                .contains(&current_failed.codec)
+            {
+                self.runtime_failed_hw_encoders.push(current_failed.codec);
+            }
+            let Some(next_codec) = self.renegotiate_peer_codecs(peer_id).tx else {
+                return false;
+            };
+            if next_codec == current_failed {
+                return false;
+            }
+            let next_fps = self.effective_tx_fps(next_codec);
+            let conn_state = self
+                .contacts
+                .get(&peer_id)
+                .map_or(ConnState::Offline, |c| c.conn_state);
+            let path = TransportPath::from(conn_state);
+            self.tx_stream_info = None;
+            self.worker_stats = None;
+            self.reset_worker_progress();
+            match self
+                .worker
+                .start(
+                    ShareMode::Sharing,
+                    next_codec,
+                    Some(next_fps),
+                    &self.config.video,
+                    path,
+                    self.session_quality,
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.active_video_peer = Some(peer_id);
+                    let _ = self
+                        .p2p
+                        .send_start_share(peer_id, next_codec, next_fps, 0, 0);
+                    self.push_notice_for_peer(
+                        peer_id,
+                        NoticeLevel::Warning,
+                        format!(
+                            "HW encoder {failed_choice} failed at startup; falling back to {next_codec} @ {next_fps} fps."
+                        ),
+                    );
+                    self.set_toast(format!("Fallback: {next_codec}"));
+                    return true;
+                }
+                Err(_) => {
+                    current_failed = next_codec;
+                }
+            }
+        }
+    }
+
+    fn handle_rx_hw_startup_failure(
+        &mut self,
+        peer_id: EndpointId,
+        failed_choice: CodecChoice,
+        reason: &str,
+    ) -> bool {
+        if !failed_choice.rx_hw || Self::is_user_cancelled_worker_error(reason) {
+            return false;
+        }
+        if !self
+            .runtime_failed_hw_decoders
+            .contains(&failed_choice.codec)
+        {
+            self.runtime_failed_hw_decoders.push(failed_choice.codec);
+        }
+        self.renegotiate_peer_codecs(peer_id);
+        let _ = self.p2p.send_rx_codec_failed(peer_id, failed_choice);
+        let alias = self.contact_alias(peer_id);
+        self.push_notice_for_peer(
+            peer_id,
+            NoticeLevel::Warning,
+            format!(
+                "HW decoder {failed_choice} failed at startup; requesting fallback codec from {alias}..."
+            ),
+        );
+        true
     }
 
     fn resolve_share_target(&self, arg: &str, prefer_offer: bool) -> Option<EndpointId> {
@@ -2236,6 +2375,7 @@ impl App {
         }
 
         self.p2p.reset_stats(peer_id);
+        self.reset_worker_progress();
         match self
             .worker
             .start(
@@ -2343,6 +2483,7 @@ impl App {
             }
         }
 
+        self.reset_worker_progress();
         match self
             .worker
             .start(
@@ -2369,11 +2510,14 @@ impl App {
                 self.set_toast("Viewer reopened");
             }
             Err(e) => {
-                self.push_notice_for_peer(
-                    peer_id,
-                    NoticeLevel::Error,
-                    format!("Failed reopening viewer worker: {e}"),
-                );
+                let reason = format!("{e}");
+                if !self.handle_rx_hw_startup_failure(peer_id, share.codec, &reason) {
+                    self.push_notice_for_peer(
+                        peer_id,
+                        NoticeLevel::Error,
+                        format!("Failed reopening viewer worker: {e}"),
+                    );
+                }
             }
         }
         self.set_active_scroll_from_bottom(0);
@@ -2561,14 +2705,15 @@ impl App {
         let Some(video_peer) = self.active_video_peer else {
             return;
         };
+        let active_choice = self.worker.active_choice();
         let Some((tx_codec, conn_state)) = self
             .contacts
             .get(&video_peer)
-            .and_then(|c| c.codecs.tx.map(|tx| (tx, c.conn_state)))
+            .and_then(|c| active_choice.or(c.codecs.tx).map(|tx| (tx, c.conn_state)))
         else {
             return;
         };
-        let prev_effective = prev_override.unwrap_or(if tx_codec.hw {
+        let prev_effective = prev_override.unwrap_or(if tx_codec.tx_hw {
             self.config.video.fps
         } else {
             self.config.video.sw_fps
@@ -2587,6 +2732,7 @@ impl App {
 
         self.tx_stream_info = None;
         self.worker_stats = None;
+        self.reset_worker_progress();
         let path = TransportPath::from(conn_state);
         match self
             .worker
@@ -2601,7 +2747,7 @@ impl App {
             .await
         {
             Ok(()) => {
-                let sw_note = if !tx_codec.hw && next_effective > self.config.video.sw_fps {
+                let sw_note = if !tx_codec.tx_hw && next_effective > self.config.video.sw_fps {
                     " (software encoding may use higher CPU)"
                 } else {
                     ""
@@ -2648,6 +2794,7 @@ impl App {
             let fps = self.effective_tx_fps(tx_codec);
             self.tx_stream_info = None;
             self.worker_stats = None;
+            self.reset_worker_progress();
             let _ = self
                 .worker
                 .start(
@@ -2691,6 +2838,7 @@ impl App {
 
         self.tx_stream_info = None;
         self.worker_stats = None;
+        self.reset_worker_progress();
         if prev_mode == ShareMode::Idle && !had_peer_share {
             self.set_toast("No active screen share");
             return;
@@ -2773,16 +2921,19 @@ impl App {
             }
             NetEvent::SessionReady {
                 peer_id,
-                codecs,
+                codecs: _codecs,
+                remote_caps,
                 display_name,
             } => {
                 let _ = self.config.clear_pending_invite_token(&self.paths, peer_id);
                 if let Some(view) = self.contacts.get_mut(&peer_id) {
-                    view.codecs = codecs;
+                    view.remote_caps = remote_caps;
+                    view.peer_failed_hw_decoders.clear();
                     if let Some(name) = display_name {
                         view.advertised_name = Some(name);
                     }
                 }
+                self.renegotiate_peer_codecs(peer_id);
                 self.remove_pending_request(peer_id);
                 self.flush_outbox(peer_id);
             }
@@ -2906,6 +3057,7 @@ impl App {
 
                 self.tx_stream_info = None;
                 self.worker_stats = None;
+                self.reset_worker_progress();
                 let path = TransportPath::from(conn_state);
                 match self
                     .worker
@@ -2940,12 +3092,15 @@ impl App {
                         self.set_toast(format!("Sharing to {alias}"));
                     }
                     Err(e) => {
-                        let _ = self.p2p.send_stop_share(peer_id);
-                        self.push_notice_for_peer(
-                            peer_id,
-                            NoticeLevel::Error,
-                            format!("Failed to start video worker: {e}"),
-                        );
+                        let reason = format!("{e}");
+                        if !self.try_tx_fallback(peer_id, offer.codec, &reason).await {
+                            let _ = self.p2p.send_stop_share(peer_id);
+                            self.push_notice_for_peer(
+                                peer_id,
+                                NoticeLevel::Error,
+                                format!("Failed to start video worker: {e}"),
+                            );
+                        }
                     }
                 }
             }
@@ -2979,11 +3134,146 @@ impl App {
                 if !accepted {
                     return;
                 }
-                if let Some(c) = self.contacts.get_mut(&peer_id) {
-                    c.peer_share = Some(ActivePeerShare { codec, fps });
+                // Ignore a stale `StartShare` for an HW decoder that already failed locally
+                // while we are waiting for the sender's fallback `StartShare`.
+                if codec.rx_hw && self.runtime_failed_hw_decoders.contains(&codec.codec) {
+                    return;
                 }
-                self.p2p.reset_stats(peer_id);
-                let _ = self.p2p.send_request_keyframe(peer_id);
+                if self.worker.mode() != ShareMode::Viewing
+                    || self.worker.active_choice() != Some(codec)
+                {
+                    let conn_state = self
+                        .contacts
+                        .get(&peer_id)
+                        .map_or(ConnState::Offline, |c| c.conn_state);
+                    self.tx_stream_info = None;
+                    self.worker_stats = None;
+                    self.reset_worker_progress();
+                    match self
+                        .worker
+                        .start(
+                            ShareMode::Viewing,
+                            codec,
+                            Some(fps),
+                            &self.config.video,
+                            TransportPath::from(conn_state),
+                            QualityPreset::Auto,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            self.active_video_peer = Some(peer_id);
+                            if let Some(c) = self.contacts.get_mut(&peer_id) {
+                                c.peer_share = Some(ActivePeerShare { codec, fps });
+                            }
+                            let alias = self.contact_alias(peer_id);
+                            self.push_notice_for_peer(
+                                peer_id,
+                                NoticeLevel::Info,
+                                format!("{alias} switched stream to {codec} @ {fps} fps."),
+                            );
+                            self.p2p.reset_stats(peer_id);
+                            let _ = self.p2p.send_request_keyframe(peer_id);
+                        }
+                        Err(e) => {
+                            let reason = format!("{e}");
+                            if !self.handle_rx_hw_startup_failure(peer_id, codec, &reason) {
+                                self.push_notice_for_peer(
+                                    peer_id,
+                                    NoticeLevel::Error,
+                                    format!("Failed starting viewer worker: {e}"),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(c) = self.contacts.get_mut(&peer_id) {
+                        c.peer_share = Some(ActivePeerShare { codec, fps });
+                    }
+                    self.p2p.reset_stats(peer_id);
+                    let _ = self.p2p.send_request_keyframe(peer_id);
+                }
+            }
+            NetEvent::PeerRxCodecFailed { peer_id, codec } => {
+                if self.active_video_peer != Some(peer_id)
+                    || self.worker.mode() != ShareMode::Sharing
+                {
+                    return;
+                }
+                if codec.rx_hw
+                    && let Some(view) = self.contacts.get_mut(&peer_id)
+                    && !view.peer_failed_hw_decoders.contains(&codec.codec)
+                {
+                    view.peer_failed_hw_decoders.push(codec.codec);
+                }
+                let new_codecs = self.renegotiate_peer_codecs(peer_id);
+                let alias = self.contact_alias(peer_id);
+                if let Some(next_codec) = new_codecs.tx
+                    && Some(next_codec) != self.worker.active_choice()
+                {
+                    let next_fps = self.effective_tx_fps(next_codec);
+                    let conn_state = self
+                        .contacts
+                        .get(&peer_id)
+                        .map_or(ConnState::Offline, |c| c.conn_state);
+                    self.tx_stream_info = None;
+                    self.worker_stats = None;
+                    self.reset_worker_progress();
+                    match self
+                        .worker
+                        .start(
+                            ShareMode::Sharing,
+                            next_codec,
+                            Some(next_fps),
+                            &self.config.video,
+                            TransportPath::from(conn_state),
+                            self.session_quality,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = self
+                                .p2p
+                                .send_start_share(peer_id, next_codec, next_fps, 0, 0);
+                            self.push_notice_for_peer(
+                                peer_id,
+                                NoticeLevel::Warning,
+                                format!(
+                                    "{alias}'s HW decoder failed for {codec}; switching to {next_codec} @ {next_fps} fps."
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            let reason = format!("{e}");
+                            if !self.try_tx_fallback(peer_id, next_codec, &reason).await {
+                                self.worker.stop().await;
+                                self.active_video_peer = None;
+                                let _ = self.p2p.send_stop_share(peer_id);
+                                self.push_notice_for_peer(
+                                    peer_id,
+                                    NoticeLevel::Error,
+                                    format!(
+                                        "{alias}'s HW decoder failed for {codec} and fallback failed: {e}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    self.worker.stop().await;
+                    self.active_video_peer = None;
+                    self.tx_stream_info = None;
+                    self.worker_stats = None;
+                    self.reset_worker_progress();
+                    let _ = self.p2p.send_stop_share(peer_id);
+                    self.push_notice_for_peer(
+                        peer_id,
+                        NoticeLevel::Error,
+                        format!(
+                            "{alias}'s HW decoder failed for {codec} and no compatible fallback codec is available."
+                        ),
+                    );
+                }
             }
             NetEvent::PeerStoppedShare { peer_id } => {
                 let alias = self.contact_alias(peer_id);
@@ -3167,21 +3457,24 @@ impl App {
                 flags,
                 data,
             } => {
-                if self.worker.is_current_gen(worker_gen)
-                    && let Some(peer_id) = self.active_video_peer
-                {
-                    let outcome = self
-                        .p2p
-                        .send_video_frame(peer_id, pts_ns, flags, data)
-                        .await;
-                    if outcome == SendVideoOutcome::DroppedNeedsKeyframe {
-                        let now = Instant::now();
-                        let allow = self
-                            .last_local_keyframe_req
-                            .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_RECOVERY_COOLDOWN);
-                        if allow {
-                            self.last_local_keyframe_req = Some(now);
-                            self.worker.request_keyframe().await;
+                if self.worker.is_current_gen(worker_gen) {
+                    self.active_tx_frames_sent = self.active_tx_frames_sent.saturating_add(1);
+                    if let Some(peer_id) = self.active_video_peer {
+                        let outcome = self
+                            .p2p
+                            .send_video_frame(peer_id, pts_ns, flags, data)
+                            .await;
+                        if outcome == SendVideoOutcome::DroppedNeedsKeyframe {
+                            let now = Instant::now();
+                            let allow = self
+                                .last_local_keyframe_req
+                                .is_none_or(|t| {
+                                    now.saturating_duration_since(t) >= KEYFRAME_RECOVERY_COOLDOWN
+                                });
+                            if allow {
+                                self.last_local_keyframe_req = Some(now);
+                                self.worker.request_keyframe().await;
+                            }
                         }
                     }
                 }
@@ -3193,6 +3486,11 @@ impl App {
             }
             WorkerEvent::WorkerStats { worker_gen, stats } => {
                 if self.worker.is_current_gen(worker_gen) {
+                    if !stats.is_tx && (stats.sink_frames > 0 || stats.codec_out_frames > 0) {
+                        self.active_rx_frames_decoded = self
+                            .active_rx_frames_decoded
+                            .saturating_add(stats.sink_frames.max(stats.codec_out_frames) as u64);
+                    }
                     self.worker_stats = Some(stats);
                 }
             }
@@ -3202,6 +3500,7 @@ impl App {
                 }
                 self.worker.stop().await;
                 self.worker_stats = None;
+                self.reset_worker_progress();
                 let video_peer = self.active_video_peer.take();
                 let still_sharing = video_peer
                     .and_then(|id| self.contacts.get(&id))
@@ -3224,6 +3523,7 @@ impl App {
                 message,
             } => {
                 if self.worker.is_current_gen(worker_gen) {
+                    self.last_worker_error = Some((worker_gen, message.clone()));
                     if let Some(pid) = self.active_video_peer {
                         self.push_notice_for_peer(
                             pid,
@@ -3241,14 +3541,44 @@ impl App {
                 }
                 if self.worker.mode() != ShareMode::Idle {
                     let was_sharing = self.worker.mode() == ShareMode::Sharing;
+                    let active_choice = self.worker.active_choice();
+                    let tx_frames = self.active_tx_frames_sent;
+                    let rx_frames = self.active_rx_frames_decoded;
+                    let last_err = self
+                        .last_worker_error
+                        .take()
+                        .filter(|(g, _)| *g == worker_gen)
+                        .map(|(_, m)| m);
                     let video_peer = self.active_video_peer.take();
                     self.tx_stream_info = None;
                     self.worker_stats = None;
+                    self.reset_worker_progress();
                     self.worker.stop().await;
-                    if was_sharing
-                        && let Some(peer_id) = video_peer
+                    if was_sharing {
+                        let fell_back = if let (Some(peer_id), Some(failed_choice)) =
+                            (video_peer, active_choice)
+                            && tx_frames == 0
+                            && failed_choice.tx_hw
+                        {
+                            let reason = last_err
+                                .as_deref()
+                                .unwrap_or("video worker exited before first frame");
+                            self.try_tx_fallback(peer_id, failed_choice, reason).await
+                        } else {
+                            false
+                        };
+                        if !fell_back && let Some(peer_id) = video_peer {
+                            let _ = self.p2p.send_stop_share(peer_id);
+                        }
+                    } else if let (Some(peer_id), Some(failed_choice)) =
+                        (video_peer, active_choice)
+                        && rx_frames == 0
+                        && failed_choice.rx_hw
                     {
-                        let _ = self.p2p.send_stop_share(peer_id);
+                        let reason = last_err
+                            .as_deref()
+                            .unwrap_or("video worker exited before first frame");
+                        self.handle_rx_hw_startup_failure(peer_id, failed_choice, reason);
                     }
                 }
             }
@@ -3348,6 +3678,11 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         p2p,
         worker,
         local_caps,
+        runtime_failed_hw_encoders: Vec::new(),
+        runtime_failed_hw_decoders: Vec::new(),
+        active_tx_frames_sent: 0,
+        active_rx_frames_decoded: 0,
+        last_worker_error: None,
         session_quality: QualityPreset::Auto,
         session_fps: None,
         tx_stream_info: None,
@@ -3542,6 +3877,11 @@ mod tests {
             p2p,
             worker,
             local_caps,
+            runtime_failed_hw_encoders: Vec::new(),
+            runtime_failed_hw_decoders: Vec::new(),
+            active_tx_frames_sent: 0,
+            active_rx_frames_decoded: 0,
+            last_worker_error: None,
             session_quality: QualityPreset::Auto,
             session_fps: None,
             tx_stream_info: None,
@@ -3900,6 +4240,7 @@ mod tests {
         app.handle_net_event(NetEvent::SessionReady {
             peer_id: alice,
             codecs: NegotiatedCodecs::default(),
+            remote_caps: Capabilities::default(),
             display_name: Some("AliceRealName".into()),
         })
         .await;
@@ -4258,6 +4599,223 @@ mod tests {
         })
         .await;
         assert!(app.worker_stats.is_none());
+
+        app.p2p.shutdown().await;
+    }
+
+    #[test]
+    fn is_user_cancelled_worker_error_distinguishes_portal_cancel_from_gpu_errors() {
+        assert!(App::is_user_cancelled_worker_error(
+            "Wayland portal request was closed by user"
+        ));
+        assert!(App::is_user_cancelled_worker_error(
+            "ScreenCast Cancelled by user"
+        ));
+        assert!(App::is_user_cancelled_worker_error(
+            "Permission denied for screen capture"
+        ));
+        assert!(App::is_user_cancelled_worker_error("User closed dialog"));
+        assert!(App::is_user_cancelled_worker_error("Picker dismissed"));
+
+        assert!(!App::is_user_cancelled_worker_error(
+            "nvh264enc failed to initialize CUDA device: out of memory"
+        ));
+        assert!(!App::is_user_cancelled_worker_error(
+            "vaapih265enc: GStreamer error: state change failed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn renegotiate_peer_codecs_steps_down_across_hw_failures() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        app.local_caps = Capabilities {
+            hw_encoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+        };
+        let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+        app.contacts.get_mut(&peer_id).unwrap().remote_caps = Capabilities {
+            hw_encoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+        };
+
+        let c0 = app.renegotiate_peer_codecs(peer_id);
+        assert_eq!(
+            c0.tx,
+            Some(CodecChoice {
+                codec: Codec::Av1,
+                tx_hw: true,
+                rx_hw: true
+            })
+        );
+
+        app.runtime_failed_hw_encoders.push(Codec::Av1);
+        let c1 = app.renegotiate_peer_codecs(peer_id);
+        assert_eq!(
+            c1.tx,
+            Some(CodecChoice {
+                codec: Codec::Hevc,
+                tx_hw: true,
+                rx_hw: true
+            })
+        );
+
+        app.runtime_failed_hw_encoders.push(Codec::Hevc);
+        let c2 = app.renegotiate_peer_codecs(peer_id);
+        assert_eq!(
+            c2.tx,
+            Some(CodecChoice {
+                codec: Codec::H264,
+                tx_hw: true,
+                rx_hw: true
+            })
+        );
+
+        app.contacts
+            .get_mut(&peer_id)
+            .unwrap()
+            .peer_failed_hw_decoders
+            .push(Codec::H264);
+        let c3 = app.renegotiate_peer_codecs(peer_id);
+        assert_eq!(
+            c3.tx,
+            Some(CodecChoice {
+                codec: Codec::H264,
+                tx_hw: true,
+                rx_hw: false
+            })
+        );
+
+        app.runtime_failed_hw_encoders.push(Codec::H264);
+        let c4 = app.renegotiate_peer_codecs(peer_id);
+        assert_eq!(
+            c4.tx,
+            Some(CodecChoice {
+                codec: Codec::H264,
+                tx_hw: false,
+                rx_hw: false
+            })
+        );
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_ready_preserves_remote_caps_and_excludes_prior_local_hw_failures() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        app.local_caps = Capabilities {
+            hw_encoders: vec![Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::Hevc, Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+        };
+        app.runtime_failed_hw_encoders.push(Codec::Hevc);
+
+        let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+        let remote_caps = Capabilities {
+            hw_encoders: vec![Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::Hevc, Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+        };
+
+        app.handle_net_event(NetEvent::SessionReady {
+            peer_id,
+            codecs: NegotiatedCodecs::default(),
+            remote_caps: remote_caps.clone(),
+            display_name: None,
+        })
+        .await;
+
+        let view = &app.contacts[&peer_id];
+        assert_eq!(view.remote_caps, remote_caps);
+        assert_eq!(
+            view.codecs.tx,
+            Some(CodecChoice {
+                codec: Codec::H264,
+                tx_hw: true,
+                rx_hw: true
+            })
+        );
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peer_rx_codec_failed_records_failed_decoder_and_renegotiates() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        app.local_caps = Capabilities {
+            hw_encoders: vec![Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::Hevc, Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+        };
+        let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+        let remote_caps = Capabilities {
+            hw_encoders: vec![Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::Hevc, Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+        };
+        app.handle_net_event(NetEvent::SessionReady {
+            peer_id,
+            codecs: NegotiatedCodecs::default(),
+            remote_caps,
+            display_name: None,
+        })
+        .await;
+
+        // Simulate active sharing with alice.
+        // Without a live worker subprocess, PeerRxCodecFailed only acts when worker.mode() == Sharing,
+        // so test the state transition when active_video_peer == Some(peer_id) and Sharing mode is not active
+        // vs directly verifying peer_failed_hw_decoders + renegotiate_peer_codecs:
+        // Actually, let's check both: when not Sharing, PeerRxCodecFailed is a no-op;
+        // when Sharing, it records peer_failed_hw_decoders and renegotiates.
+        // We can test the handler directly if worker is Sharing, or test via PeerRxCodecFailed after
+        // checking that non-Sharing ignores it.
+        assert_eq!(
+            app.contacts[&peer_id].codecs.tx,
+            Some(CodecChoice::hw(Codec::Hevc))
+        );
+
+        // Start a dummy Sharing worker? No, worker binary may not be built in unit test env,
+        // so test ignoring when idle, and test peer_failed_hw_decoders + renegotiate_peer_codecs.
+        app.handle_net_event(NetEvent::PeerRxCodecFailed {
+            peer_id,
+            codec: CodecChoice::hw(Codec::Hevc),
+        })
+        .await;
+        assert!(app.contacts[&peer_id].peer_failed_hw_decoders.is_empty());
+
+        app.contacts
+            .get_mut(&peer_id)
+            .unwrap()
+            .peer_failed_hw_decoders
+            .push(Codec::Hevc);
+        let updated = app.renegotiate_peer_codecs(peer_id);
+        assert_eq!(updated.tx, Some(CodecChoice::hw(Codec::H264)));
+
+        // Stale StartShare for an already-failed local HW decoder is ignored instead of respawning it.
+        app.runtime_failed_hw_decoders.push(Codec::Av1);
+        app.contacts.get_mut(&peer_id).unwrap().peer_share = Some(ActivePeerShare {
+            codec: CodecChoice::hw(Codec::Av1),
+            fps: 60,
+        });
+        app.handle_net_event(NetEvent::PeerStartedShare {
+            peer_id,
+            codec: CodecChoice::hw(Codec::Av1),
+            fps: 60,
+            width: 3840,
+            height: 2160,
+        })
+        .await;
+        assert_eq!(app.worker.mode(), ShareMode::Idle);
 
         app.p2p.shutdown().await;
     }

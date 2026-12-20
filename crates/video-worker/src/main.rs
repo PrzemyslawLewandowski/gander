@@ -119,15 +119,25 @@ fn main() -> Result<()> {
     res
 }
 
+fn parse_bool_flag(flag: &str, val: &str) -> Result<bool> {
+    match val {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        other => bail!("invalid {flag} '{other}' (expected true or false)"),
+    }
+}
+
 fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
     let mut mode: Option<WorkerMode> = None;
     let mut codec: Option<Codec> = None;
-    let mut hw: bool = true;
+    let mut hw: Option<bool> = None;
+    let mut tx_hw: Option<bool> = None;
+    let mut rx_hw: Option<bool> = None;
     let mut socket: Option<PathBuf> = None;
     let mut fps: u32 = 30;
     let mut transport_path = TransportPath::DirectP2p;
     let mut quality = QualityPreset::Auto;
-    let mut max_height: u32 = 1080;
+    let mut max_height: Option<u32> = None;
     let mut threads: u32 = 2;
 
     let mut i = 0;
@@ -145,30 +155,27 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
                 });
             }
             "--codec" => codec = Some(Codec::from_str(next)?),
-            "--hw" => {
-                hw = match next.as_str() {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    other => bail!("invalid --hw '{other}' (expected true or false)"),
-                };
-            }
+            "--hw" => hw = Some(parse_bool_flag(flag, next)?),
+            "--tx-hw" => tx_hw = Some(parse_bool_flag(flag, next)?),
+            "--rx-hw" => rx_hw = Some(parse_bool_flag(flag, next)?),
             "--socket" => socket = Some(PathBuf::from(next)),
             "--fps" => fps = next.parse().context("invalid --fps")?,
             "--path" => transport_path = TransportPath::from_str(next)?,
             "--quality" => quality = QualityPreset::from_str(next)?,
-            "--max-height" => max_height = next.parse().context("invalid --max-height")?,
+            "--max-height" => max_height = Some(next.parse().context("invalid --max-height")?),
             "--threads" => threads = next.parse().context("invalid --threads")?,
             other => bail!("unknown argument '{other}'"),
         }
         i += 2;
     }
 
+    let tx_hw = tx_hw.or(hw).unwrap_or(true);
+    let rx_hw = rx_hw.or(hw).unwrap_or(true);
+    let max_height = max_height.unwrap_or(if !tx_hw || !rx_hw { 1080 } else { 0 });
+
     Ok(WorkerArgs {
         mode: mode.context("--mode is required")?,
-        choice: CodecChoice {
-            codec: codec.context("--codec is required")?,
-            hw,
-        },
+        choice: CodecChoice::new(codec.context("--codec is required")?, tx_hw, rx_hw),
         socket: socket.context("--socket is required")?,
         fps,
         transport_path,
@@ -176,4 +183,40 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
         max_height,
         threads,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_supports_asymmetric_tx_rx_hw_and_max_height_defaults() {
+        let a = parse_worker_args(&s(&[
+            "--mode", "tx", "--codec", "h264", "--tx-hw", "true", "--rx-hw", "false", "--socket", "s",
+        ]))
+        .unwrap();
+        assert!(a.choice.tx_hw);
+        assert!(!a.choice.rx_hw);
+        assert_eq!(a.max_height, 1080);
+
+        let b = parse_worker_args(&s(&[
+            "--mode", "tx", "--codec", "av1", "--hw", "true", "--socket", "s",
+        ]))
+        .unwrap();
+        assert!(b.choice.tx_hw);
+        assert!(b.choice.rx_hw);
+        assert_eq!(b.max_height, 0);
+
+        let c = parse_worker_args(&s(&[
+            "--mode", "tx", "--codec", "h264", "--hw", "false", "--max-height", "0", "--socket", "s",
+        ]))
+        .unwrap();
+        assert!(!c.choice.tx_hw);
+        assert!(!c.choice.rx_hw);
+        assert_eq!(c.max_height, 0);
+    }
 }

@@ -1,6 +1,7 @@
 use crate::common::{
-    AdaptiveBitrateController, WorkerArgs, WorkerMode, attach_appsink, configure_hw_rate_control,
-    get_appsrc, parser_element, run_ipc_pipeline_loop, set_i32_prop_if_matching,
+    AdaptiveBitrateController, PipelineTelemetry, TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode,
+    attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
+    get_appsrc, parser_element, run_ipc_pipeline_loop_with_telemetry, set_i32_prop_if_matching,
     sw_decoder_element, sw_encoder_element,
 };
 use anyhow::{Result, bail};
@@ -19,6 +20,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSRect};
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub fn run_macos(args: WorkerArgs) -> Result<()> {
@@ -36,6 +38,19 @@ pub fn run_macos(args: WorkerArgs) -> Result<()> {
     }
 }
 
+fn format_macos_hw_tx_pipeline(enc: &str, parse: &str, fps: u32, max_height: u32) -> String {
+    let scale = if max_height > 0 {
+        format!("videoscale ! video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1 ! ")
+    } else {
+        String::new()
+    };
+    format!(
+        "macosscreencapturesrc name=capsrc ! video/x-raw,framerate={fps}/1 ! \
+         {scale}videoconvert ! {TX_PRE_ENC_QUEUE} ! \
+         {enc} ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=4"
+    )
+}
+
 async fn run_tx(args: WorkerArgs) -> Result<()> {
     let parse = parser_element(args.choice.codec);
     let initial_plan = compute_bitrate(BitrateInput {
@@ -46,24 +61,34 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         path: args.transport_path,
         quality: args.quality,
     });
-    let pipeline_str = if args.choice.hw {
+    let pipeline_str = if args.choice.tx_hw {
         let enc = match args.choice.codec {
             Codec::Hevc => "vtenc_h265 name=enc realtime=true allow-frame-reordering=false",
             Codec::H264 => "vtenc_h264 name=enc realtime=true allow-frame-reordering=false",
             Codec::Av1 => bail!("Apple Silicon M1-M4 lack hardware AV1 encoders"),
         };
-        format!(
-            "macosscreencapturesrc ! video/x-raw,framerate={}/1 ! videoconvert ! \
-             {enc} ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
-            args.fps
-        )
+        let effective_max_height = if !args.choice.rx_hw {
+            if args.max_height > 0 {
+                args.max_height
+            } else {
+                1080
+            }
+        } else {
+            args.max_height
+        };
+        format_macos_hw_tx_pipeline(enc, parse, args.fps, effective_max_height)
     } else {
+        let sw_max_height = if args.max_height > 0 {
+            args.max_height
+        } else {
+            1080
+        };
         let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
         format!(
-            "macosscreencapturesrc ! video/x-raw,framerate={}/1 ! videoscale ! \
-             video/x-raw,height=[1,{}] ! videoconvert ! {enc} ! \
+            "macosscreencapturesrc name=capsrc ! video/x-raw,framerate={}/1 ! videoscale ! \
+             video/x-raw,height=[1,{sw_max_height}],pixel-aspect-ratio=1/1 ! videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! \
              {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
-            args.fps, args.max_height
+            args.fps
         )
     };
 
@@ -72,7 +97,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
-    let rate_control = if args.choice.hw {
+    let rate_control = if args.choice.tx_hw {
         pipeline
             .by_name("enc")
             .map(|enc_el| configure_hw_rate_control(&enc_el, args.fps))
@@ -96,9 +121,11 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
     .map(|(c, rx)| (Some(c), Some(rx)))
     .unwrap_or((None, None));
 
-    let (tx, rx) = mpsc::channel(8);
-    let appsink = attach_appsink(&pipeline, tx)?;
-    run_ipc_pipeline_loop(
+    let telemetry = Arc::new(PipelineTelemetry::new_tx());
+    attach_tx_probes(&pipeline, &telemetry);
+    let (tx, rx) = mpsc::channel(32);
+    let appsink = attach_appsink_telemetry(&pipeline, tx, Arc::clone(&telemetry))?;
+    run_ipc_pipeline_loop_with_telemetry(
         &args.socket,
         pipeline,
         Some(appsink),
@@ -107,6 +134,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         None,
         controller,
         info_rx,
+        Some(telemetry),
     )
     .await
 }
@@ -171,7 +199,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
     let parse = parser_element(args.choice.codec);
-    let dec = if args.choice.hw {
+    let dec = if args.choice.rx_hw {
         "vtdec_hw".to_string()
     } else {
         if args.choice.codec != Codec::H264 {
@@ -181,12 +209,14 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     };
 
     let pipeline_str = format!(
-        "appsrc name=src ! {parse} ! {dec} ! osxvideosink name=vsink sync=false"
+        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! osxvideosink name=vsink sync=false"
     );
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
+    let telemetry = Arc::new(PipelineTelemetry::new_rx());
+    attach_rx_probes(&pipeline, &telemetry);
     let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
     let (close_tx, close_rx) = mpsc::unbounded_channel::<()>();
 
@@ -225,7 +255,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let (_tx, rx) = mpsc::channel(1);
-        let _ = rt.block_on(run_ipc_pipeline_loop(
+        let _ = rt.block_on(run_ipc_pipeline_loop_with_telemetry(
             &args.socket,
             pipeline,
             None,
@@ -234,6 +264,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
             Some(close_rx),
             None,
             None,
+            Some(telemetry),
         ));
         std::process::exit(0);
     });

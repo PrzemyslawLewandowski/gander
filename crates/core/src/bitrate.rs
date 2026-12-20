@@ -183,7 +183,7 @@ pub fn compute_bitrate(input: BitrateInput) -> BitratePlan {
     let pixel_scale = (pixels / REF_PIXELS_1080P).powf(0.75);
     let q_mult = input.quality.multiplier();
 
-    if input.codec.hw {
+    if input.codec.tx_hw {
         let fps = input.fps.clamp(1, 240) as f64;
         let fps_scale = (fps / 60.0).powf(0.5);
         let codec_factor = match input.codec.codec {

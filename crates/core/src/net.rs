@@ -537,6 +537,7 @@ pub enum NetEvent {
     SessionReady {
         peer_id: EndpointId,
         codecs: NegotiatedCodecs,
+        remote_caps: Capabilities,
         display_name: Option<String>,
     },
     IncomingChat {
@@ -580,6 +581,11 @@ pub enum NetEvent {
         peer_id: EndpointId,
         quality: Option<QualityPreset>,
         fps: Option<u32>,
+    },
+    /// Remote receiver's hardware decoder failed at startup so the local sender can step down.
+    PeerRxCodecFailed {
+        peer_id: EndpointId,
+        codec: CodecChoice,
     },
     IncomingVideoFrame {
         peer_id: EndpointId,
@@ -750,6 +756,14 @@ impl P2pHandle {
         let _ = self.cmd_tx.send(SessionCommand::Control {
             peer_id,
             msg: ControlMessage::RequestKeyframe,
+        });
+        Ok(())
+    }
+
+    pub fn send_rx_codec_failed(&self, peer_id: EndpointId, codec: CodecChoice) -> Result<()> {
+        let _ = self.cmd_tx.send(SessionCommand::Control {
+            peer_id,
+            msg: ControlMessage::RxCodecFailed { codec },
         });
         Ok(())
     }
@@ -1790,6 +1804,7 @@ async fn run_session(
     let _ = event_tx.send(NetEvent::SessionReady {
         peer_id,
         codecs: negotiated,
+        remote_caps: remote_hello.caps.clone(),
         display_name: remote_hello.display_name,
     });
 
@@ -1884,6 +1899,9 @@ async fn run_session(
                             quality,
                             fps,
                         });
+                    }
+                    ControlMessage::RxCodecFailed { codec } => {
+                        let _ = event_tx.send(NetEvent::PeerRxCodecFailed { peer_id, codec });
                     }
                 }
             }

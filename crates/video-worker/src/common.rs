@@ -53,6 +53,9 @@ pub struct WorkerArgs {
     pub threads: u32,
 }
 
+pub const TX_PRE_ENC_QUEUE: &str =
+    "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream";
+
 pub fn parser_element(codec: Codec) -> &'static str {
     match codec {
         Codec::Av1 => "av1parse",
@@ -445,10 +448,17 @@ impl AdaptiveBitrateController {
     }
 }
 
+pub fn format_sw_decoder_element(factory: &str, threads: u32) -> String {
+    if factory == "avdec_h264" {
+        format!("avdec_h264 max-threads={threads}")
+    } else {
+        "openh264dec".to_string()
+    }
+}
+
 pub fn sw_decoder_element(threads: u32) -> Result<String> {
     match pick_sw_h264_decoder() {
-        Some("avdec_h264") => Ok(format!("avdec_h264 max-threads={threads}")),
-        Some("openh264dec") => Ok("openh264dec".to_string()),
+        Some(factory) => Ok(format_sw_decoder_element(factory, threads)),
         _ => bail!("no software H.264 decoder (avdec_h264 or openh264dec) installed"),
     }
 }
@@ -1799,5 +1809,23 @@ mod tests {
         assert_eq!(enc.property::<u32>("bitrate"), 11_300);
         assert_eq!(enc.property::<u32>("max-bitrate"), 14_100);
         assert_eq!(enc.property::<u32>("vbv-buffer-size"), 11_300 / 6);
+    }
+
+    #[test]
+    fn sw_decoder_element_formats_avdec_with_threads_and_prefers_it() {
+        assert_eq!(
+            format_sw_decoder_element("avdec_h264", 4),
+            "avdec_h264 max-threads=4"
+        );
+        assert_eq!(
+            format_sw_decoder_element("avdec_h264", 8),
+            "avdec_h264 max-threads=8"
+        );
+        assert_eq!(format_sw_decoder_element("openh264dec", 8), "openh264dec");
+        gst::init().unwrap();
+        if crate::probe::has_element("avdec_h264") {
+            assert_eq!(pick_sw_h264_decoder(), Some("avdec_h264"));
+            assert_eq!(sw_decoder_element(4).unwrap(), "avdec_h264 max-threads=4");
+        }
     }
 }

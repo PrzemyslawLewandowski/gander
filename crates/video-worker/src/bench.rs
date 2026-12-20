@@ -67,7 +67,7 @@ pub fn run_bench(duration_secs: u64) -> Result<()> {
 }
 
 fn bench_one(choice: CodecChoice, duration_secs: u64) -> Result<BenchResult> {
-    let fps = if choice.hw { 30u64 } else { 24u64 };
+    let fps = if choice.tx_hw { 30u64 } else { 24u64 };
     let num_buffers = fps * duration_secs;
     let plan = compute_bitrate(BitrateInput {
         width: 1920,
@@ -79,7 +79,7 @@ fn bench_one(choice: CodecChoice, duration_secs: u64) -> Result<BenchResult> {
     });
 
     let (enc, parse, dec) = build_elements_desc(choice, plan.target_kbps, fps as u32)?;
-    let pre = if choice.hw && cfg!(target_os = "linux") {
+    let pre = if choice.tx_hw && cfg!(target_os = "linux") {
         "vapostproc"
     } else {
         "videoconvert"
@@ -96,7 +96,7 @@ fn bench_one(choice: CodecChoice, duration_secs: u64) -> Result<BenchResult> {
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
     if let Some(enc_el) = pipeline.by_name("enc") {
-        if choice.hw {
+        if choice.tx_hw {
             let _ = configure_hw_rate_control(&enc_el, fps as u32);
         }
         let _ = apply_encoder_bitrate(&enc_el, plan, false);
@@ -165,7 +165,7 @@ fn build_elements_desc(
     target_kbps: u32,
     fps: u32,
 ) -> Result<(String, &'static str, String)> {
-    match (choice.codec, choice.hw) {
+    match (choice.codec, choice.tx_hw) {
         #[cfg(target_os = "linux")]
         (Codec::Av1, true) => Ok(("vaav1enc name=enc".into(), "av1parse", "vaav1dec".into())),
         #[cfg(target_os = "linux")]

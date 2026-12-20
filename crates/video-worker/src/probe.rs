@@ -25,6 +25,47 @@ pub fn pick_sw_h264_decoder() -> Option<&'static str> {
     }
 }
 
+pub fn win_encoder_uses_d3d11_zero_copy(enc: &str) -> bool {
+    enc.starts_with("nvd3d11")
+        || enc.starts_with("d3d11")
+        || enc.starts_with("qsv")
+        || enc.starts_with("amf")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn linux_hw_encoder_candidates(codec: Codec) -> &'static [&'static str] {
+    match codec {
+        Codec::Av1 => &["vaav1enc", "nvautogpuav1enc", "nvav1enc"],
+        Codec::Hevc => &["vah265enc", "nvautogpuh265enc", "nvh265enc"],
+        Codec::H264 => &["vah264enc", "nvautogpuh264enc", "nvh264enc"],
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn linux_hw_decoder_candidates(codec: Codec) -> &'static [&'static str] {
+    match codec {
+        Codec::Av1 => &["vaav1dec", "nvav1dec"],
+        Codec::Hevc => &["vah265dec", "nvh265dec"],
+        Codec::H264 => &["vah264dec", "nvh264dec"],
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn pick_linux_hw_encoder(codec: Codec) -> Option<&'static str> {
+    linux_hw_encoder_candidates(codec)
+        .iter()
+        .copied()
+        .find(|name| has_element(name))
+}
+
+#[cfg(target_os = "linux")]
+pub fn pick_linux_hw_decoder(codec: Codec) -> Option<&'static str> {
+    linux_hw_decoder_candidates(codec)
+        .iter()
+        .copied()
+        .find(|name| has_element(name))
+}
+
 #[cfg(target_os = "windows")]
 pub fn pick_win_hw_encoder(codec: Codec) -> Option<&'static str> {
     let candidates: &[&str] = match codec {
@@ -68,9 +109,7 @@ pub fn pick_win_hw_decoder(codec: Codec) -> Option<&'static str> {
 
 #[cfg(target_os = "windows")]
 pub fn pick_win_capture_src_for_encoder(enc: Option<&str>) -> Option<&'static str> {
-    let prefer_d3d11 = enc
-        .map(|name| name.starts_with("nvd3d11") || name.starts_with("d3d11"))
-        .unwrap_or(false);
+    let prefer_d3d11 = enc.map(win_encoder_uses_d3d11_zero_copy).unwrap_or(false);
     let candidates: [&str; 2] = if prefer_d3d11 {
         ["d3d11screencapturesrc", "d3d12screencapturesrc"]
     } else {
@@ -98,21 +137,11 @@ pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
 
     #[cfg(target_os = "linux")]
     {
-        for (factory, codec) in [
-            ("vaav1enc", Codec::Av1),
-            ("vah265enc", Codec::Hevc),
-            ("vah264enc", Codec::H264),
-        ] {
-            if has_element(factory) {
+        for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+            if pick_linux_hw_encoder(codec).is_some() {
                 hw_encoders.push(codec);
             }
-        }
-        for (factory, codec) in [
-            ("vaav1dec", Codec::Av1),
-            ("vah265dec", Codec::Hevc),
-            ("vah264dec", Codec::H264),
-        ] {
-            if has_element(factory) {
+            if pick_linux_hw_decoder(codec).is_some() {
                 hw_decoders.push(codec);
             }
         }
@@ -171,4 +200,43 @@ pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
         sw_encoders,
         sw_decoders,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_encoder_d3d11_zero_copy_matches_expected_families() {
+        for enc in [
+            "nvd3d11h264enc",
+            "nvd3d11h265enc",
+            "nvd3d11av1enc",
+            "d3d11h264enc",
+            "qsvh264enc",
+            "qsvh265enc",
+            "qsvav1enc",
+            "amfh264enc",
+            "amfh265enc",
+            "amfav1enc",
+        ] {
+            assert!(win_encoder_uses_d3d11_zero_copy(enc), "{enc} should use D3D11 zero-copy");
+        }
+        for enc in ["d3d12h264enc", "d3d12av1enc", "mfh265enc", "nvh264enc", "nvav1enc"] {
+            assert!(!win_encoder_uses_d3d11_zero_copy(enc), "{enc} should not use D3D11 zero-copy");
+        }
+    }
+
+    #[test]
+    fn linux_hw_candidates_include_vaapi_and_nvidia() {
+        for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+            let encs = linux_hw_encoder_candidates(codec);
+            assert!(encs.iter().any(|e| e.starts_with("va")), "missing VA-API encoder for {codec}");
+            assert!(encs.iter().any(|e| e.starts_with("nv")), "missing NVIDIA encoder for {codec}");
+
+            let decs = linux_hw_decoder_candidates(codec);
+            assert!(decs.iter().any(|d| d.starts_with("va")), "missing VA-API decoder for {codec}");
+            assert!(decs.iter().any(|d| d.starts_with("nv")), "missing NVIDIA decoder for {codec}");
+        }
+    }
 }

@@ -1,12 +1,12 @@
 use crate::common::{
-    AdaptiveBitrateController, PipelineTelemetry, WorkerArgs, WorkerMode, attach_appsink_telemetry,
-    attach_rx_probes, attach_tx_probes, configure_hw_rate_control, get_appsrc, parser_element,
-    run_ipc_pipeline_loop_with_telemetry, set_bool_prop_if_matching, set_i32_prop_if_matching,
-    sw_decoder_element, sw_encoder_element,
+    AdaptiveBitrateController, PipelineTelemetry, TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode,
+    attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
+    get_appsrc, parser_element, run_ipc_pipeline_loop_with_telemetry, set_bool_prop_if_matching,
+    set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element,
 };
 use crate::probe::{
     has_element, pick_win_capture_src_for_encoder, pick_win_hw_decoder, pick_win_hw_encoder,
-    pick_win_video_sink,
+    pick_win_video_sink, win_encoder_uses_d3d11_zero_copy,
 };
 use anyhow::{Context, Result, bail};
 use gander_core::bitrate::{BitrateInput, compute_bitrate};
@@ -48,33 +48,43 @@ pub fn run_windows(args: WorkerArgs) -> Result<()> {
     }
 }
 
-const TX_PRE_ENC_QUEUE: &str =
-    "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream";
-
 #[allow(clippy::too_many_arguments)]
 fn format_win_hw_tx_pipeline(
     cap_src: &str,
     enc: &str,
     parse: &str,
     fps: u32,
+    max_height: u32,
     has_d3d12convert: bool,
     has_d3d11convert: bool,
     has_d3d12download: bool,
     has_d3d11download: bool,
 ) -> String {
     if cap_src == "d3d12screencapturesrc" && enc.starts_with("d3d12") && has_d3d12convert {
+        let scale_caps = if max_height > 0 {
+            format!("video/x-raw(memory:D3D12Memory),height=[1,{max_height}],pixel-aspect-ratio=1/1 ! ")
+        } else {
+            String::new()
+        };
         format!(
             "{cap_src} name=capsrc ! video/x-raw(memory:D3D12Memory),framerate={fps}/1 ! \
-             d3d12convert ! {TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
+             d3d12convert ! {scale_caps}{TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
              appsink name=sink sync=false drop=true max-buffers=4"
         )
     } else if cap_src == "d3d11screencapturesrc"
-        && (enc.starts_with("nvd3d11") || enc.starts_with("d3d11"))
+        && win_encoder_uses_d3d11_zero_copy(enc)
         && has_d3d11convert
     {
+        let nv12_caps = if max_height > 0 {
+            format!(
+                "video/x-raw(memory:D3D11Memory),format=NV12,height=[1,{max_height}],pixel-aspect-ratio=1/1"
+            )
+        } else {
+            "video/x-raw(memory:D3D11Memory),format=NV12".to_string()
+        };
         format!(
             "{cap_src} name=capsrc ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 ! \
-             d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12 ! \
+             d3d11convert ! {nv12_caps} ! \
              {TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
              appsink name=sink sync=false drop=true max-buffers=4"
         )
@@ -86,9 +96,14 @@ fn format_win_hw_tx_pipeline(
         } else {
             "videoconvert"
         };
+        let scale = if max_height > 0 {
+            format!("videoscale ! video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1 ! ")
+        } else {
+            String::new()
+        };
         format!(
             "{cap_src} name=capsrc ! {download} ! video/x-raw,framerate={fps}/1 ! \
-             videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
+             {scale}videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
              appsink name=sink sync=false drop=true max-buffers=4"
         )
     }
@@ -106,7 +121,7 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
     });
 
     if std::env::var_os("GANDER_FAKE_VIDEO").is_some() {
-        let enc = if args.choice.hw {
+        let enc = if args.choice.tx_hw {
             let hw_enc = pick_win_hw_encoder(args.choice.codec)
                 .ok_or_else(|| anyhow::anyhow!("no Windows HW encoder for {}", args.choice.codec))?;
             format!("{hw_enc} name=enc")
@@ -121,7 +136,7 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
         ));
     }
 
-    if args.choice.hw {
+    if args.choice.tx_hw {
         let enc = pick_win_hw_encoder(args.choice.codec).ok_or_else(|| {
             anyhow::anyhow!("no Windows HW encoder found for {}", args.choice.codec)
         })?;
@@ -130,11 +145,21 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
                 "no Windows screen capture element found (install GStreamer d3d12 or d3d11 plugins)"
             )
         })?;
+        let effective_max_height = if !args.choice.rx_hw {
+            if args.max_height > 0 {
+                args.max_height
+            } else {
+                1080
+            }
+        } else {
+            args.max_height
+        };
         Ok(format_win_hw_tx_pipeline(
             cap_src,
             enc,
             parse,
             args.fps,
+            effective_max_height,
             has_element("d3d12convert"),
             has_element("d3d11convert"),
             has_element("d3d12download"),
@@ -153,12 +178,17 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
         } else {
             "videoconvert"
         };
+        let sw_max_height = if args.max_height > 0 {
+            args.max_height
+        } else {
+            1080
+        };
         let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
         Ok(format!(
             "{cap_src} name=capsrc ! {download} ! video/x-raw,framerate={}/1 ! \
-             videoscale ! video/x-raw,height=[1,{}] ! videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! \
+             videoscale ! video/x-raw,height=[1,{sw_max_height}],pixel-aspect-ratio=1/1 ! videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! \
              {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
-            args.fps, args.max_height
+            args.fps
         ))
     }
 }
@@ -174,7 +204,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         set_bool_prop_if_matching(&cap_el, "show-cursor", true);
     }
 
-    let rate_control = if args.choice.hw {
+    let rate_control = if args.choice.tx_hw {
         pipeline
             .by_name("enc")
             .map(|enc_el| configure_hw_rate_control(&enc_el, args.fps))
@@ -341,7 +371,7 @@ unsafe extern "system" fn viewer_wnd_proc(
 
 fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     let parse = parser_element(args.choice.codec);
-    let dec = if args.choice.hw {
+    let dec = if args.choice.rx_hw {
         pick_win_hw_decoder(args.choice.codec)
             .ok_or_else(|| {
                 anyhow::anyhow!("no Windows HW decoder found for {}", args.choice.codec)
@@ -478,60 +508,123 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hw_tx_pipeline_uses_zero_copy_d3d11_nv12_and_queue_for_nvd3d11() {
-        let p = format_win_hw_tx_pipeline(
-            "d3d11screencapturesrc",
-            "nvd3d11h265enc",
-            "h265parse",
-            60,
-            true,
-            true,
-            true,
-            true,
-        );
-        assert!(p.contains("d3d11screencapturesrc name=capsrc"));
-        assert!(p.contains("video/x-raw(memory:D3D11Memory),framerate=60/1"));
-        assert!(p.contains("d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12"));
-        assert!(p.contains("queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream"));
-        assert!(p.contains("nvd3d11h265enc name=enc"));
-        assert!(!p.contains("d3d12download"));
-        assert!(!p.contains("videoconvert"));
+    fn hw_tx_pipeline_uses_zero_copy_d3d11_nv12_and_queue_for_d3d11_encoders() {
+        for (enc, parse) in [
+            ("nvd3d11h265enc", "h265parse"),
+            ("qsvh264enc", "h264parse"),
+            ("amfh264enc", "h264parse"),
+        ] {
+            let native = format_win_hw_tx_pipeline(
+                "d3d11screencapturesrc",
+                enc,
+                parse,
+                60,
+                0,
+                true,
+                true,
+                true,
+                true,
+            );
+            assert!(native.contains("d3d11screencapturesrc name=capsrc"));
+            assert!(native.contains("video/x-raw(memory:D3D11Memory),framerate=60/1"));
+            assert!(native.contains("d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12 !"));
+            assert!(native.contains(TX_PRE_ENC_QUEUE));
+            assert!(native.contains(&format!("{enc} name=enc")));
+            assert!(!native.contains("height=[1,"));
+            assert!(!native.contains("d3d12download"));
+            assert!(!native.contains("videoconvert"));
+
+            let downscale = format_win_hw_tx_pipeline(
+                "d3d11screencapturesrc",
+                enc,
+                parse,
+                60,
+                1080,
+                true,
+                true,
+                true,
+                true,
+            );
+            assert!(downscale.contains(
+                "d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
+            ));
+            assert!(downscale.contains(TX_PRE_ENC_QUEUE));
+            assert!(!downscale.contains("videoscale"));
+        }
     }
 
     #[test]
     fn hw_tx_pipeline_uses_zero_copy_d3d12_and_queue_for_d3d12enc() {
-        let p = format_win_hw_tx_pipeline(
+        let native = format_win_hw_tx_pipeline(
             "d3d12screencapturesrc",
             "d3d12h264enc",
             "h264parse",
             60,
+            0,
             true,
             true,
             true,
             true,
         );
-        assert!(p.contains("d3d12screencapturesrc name=capsrc"));
-        assert!(p.contains("video/x-raw(memory:D3D12Memory),framerate=60/1"));
-        assert!(p.contains("d3d12convert"));
-        assert!(p.contains("queue max-size-buffers=2"));
-        assert!(!p.contains("d3d12download"));
+        assert!(native.contains("d3d12screencapturesrc name=capsrc"));
+        assert!(native.contains("video/x-raw(memory:D3D12Memory),framerate=60/1"));
+        assert!(native.contains(&format!("d3d12convert ! {TX_PRE_ENC_QUEUE}")));
+        assert!(!native.contains("height=[1,"));
+        assert!(!native.contains("d3d12download"));
+
+        let downscale = format_win_hw_tx_pipeline(
+            "d3d12screencapturesrc",
+            "d3d12h264enc",
+            "h264parse",
+            60,
+            1080,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(downscale.contains(
+            "d3d12convert ! video/x-raw(memory:D3D12Memory),height=[1,1080],pixel-aspect-ratio=1/1 !"
+        ));
+        assert!(downscale.contains(TX_PRE_ENC_QUEUE));
+        assert!(!downscale.contains("videoscale"));
     }
 
     #[test]
     fn hw_tx_pipeline_falls_back_cleanly_for_non_d3d_encoders() {
-        let p = format_win_hw_tx_pipeline(
+        let native = format_win_hw_tx_pipeline(
             "d3d12screencapturesrc",
             "mfh265enc",
             "h265parse",
             30,
+            0,
             true,
             true,
             true,
             true,
         );
-        assert!(p.contains("d3d12download"));
-        assert!(p.contains("videoconvert"));
-        assert!(p.contains("queue max-size-buffers=2"));
-        assert!(p.contains("mfh265enc name=enc"));
+        assert!(native.contains("d3d12download"));
+        assert!(native.contains("videoconvert"));
+        assert!(native.contains(TX_PRE_ENC_QUEUE));
+        assert!(native.contains("mfh265enc name=enc"));
+        assert!(!native.contains("videoscale"));
+        assert!(!native.contains("height=[1,"));
+
+        let downscale = format_win_hw_tx_pipeline(
+            "d3d12screencapturesrc",
+            "mfh265enc",
+            "h265parse",
+            30,
+            1080,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(downscale.contains("d3d12download"));
+        assert!(downscale.contains(
+            "videoscale ! video/x-raw,height=[1,1080],pixel-aspect-ratio=1/1 ! videoconvert"
+        ));
+        assert!(downscale.contains("mfh265enc name=enc"));
     }
 }

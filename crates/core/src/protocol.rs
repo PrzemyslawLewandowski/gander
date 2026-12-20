@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 /// Application-Layer Protocol Negotiation identifier for gander over iroh QUIC.
-pub const ALPN: &[u8] = b"gander/2";
+pub const ALPN: &[u8] = b"gander/3";
 
 /// Leading byte written on each opened bi-stream to identify its purpose.
 pub const STREAM_CONTROL: u8 = 0x01;
@@ -36,6 +36,7 @@ const TAG_SHARE_TUNING: u8 = 0x07;
 const TAG_OFFER_SHARE: u8 = 0x08;
 const TAG_ACCEPT_SHARE: u8 = 0x09;
 const TAG_DECLINE_SHARE: u8 = 0x0A;
+const TAG_RX_CODEC_FAILED: u8 = 0x0B;
 
 /// Initial handshake payload exchanged on `STREAM_CONTROL` before opening `STREAM_VIDEO`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +86,11 @@ pub enum ControlMessage {
         quality: Option<QualityPreset>,
         fps: Option<u32>,
     },
+    /// Receiver's hardware decoder failed at startup so the sender can step down to the next
+    /// compatible codec (or SW RX + 1080p downscale).
+    RxCodecFailed {
+        codec: CodecChoice,
+    },
 }
 
 impl ControlMessage {
@@ -100,6 +106,7 @@ impl ControlMessage {
             Self::OfferShare { .. } => TAG_OFFER_SHARE,
             Self::AcceptShare => TAG_ACCEPT_SHARE,
             Self::DeclineShare => TAG_DECLINE_SHARE,
+            Self::RxCodecFailed { .. } => TAG_RX_CODEC_FAILED,
         }
     }
 }
@@ -139,6 +146,11 @@ struct ShareTuningPayload {
     fps: Option<u32>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct RxCodecFailedPayload {
+    codec: CodecChoice,
+}
+
 /// Write a framed `ControlMessage` as `[u8 tag][u32 be len][payload]`.
 pub async fn write_control_msg<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -175,6 +187,9 @@ pub async fn write_control_msg<W: AsyncWrite + Unpin>(
             quality: *quality,
             fps: *fps,
         })?,
+        ControlMessage::RxCodecFailed { codec } => {
+            serde_json::to_vec(&RxCodecFailedPayload { codec: *codec })?
+        }
     };
 
     if payload.len() > MAX_CONTROL_LEN {
@@ -270,6 +285,10 @@ pub async fn read_control_msg_bounded<R: AsyncRead + Unpin>(
                 quality: p.quality,
                 fps: p.fps,
             }
+        }
+        TAG_RX_CODEC_FAILED => {
+            let p: RxCodecFailedPayload = serde_json::from_slice(&payload)?;
+            ControlMessage::RxCodecFailed { codec: p.codec }
         }
         other => bail!("unknown control message tag 0x{other:02x}"),
     };

@@ -170,6 +170,7 @@ async fn multi_peer_concurrent_sessions_outbox_and_call_share_signaling() {
             NetEvent::SessionReady {
                 peer_id,
                 codecs,
+                remote_caps: _,
                 display_name,
             } => Some((peer_id, codecs, display_name)),
             _ => None,
@@ -185,7 +186,7 @@ async fn multi_peer_concurrent_sessions_outbox_and_call_share_signaling() {
     let (codecs_ac, name_c) = ready_c.unwrap();
     assert_eq!(codecs_ab.status_label(), "TX: AV1-HW | RX: HEVC-HW");
     assert_eq!(name_b.as_deref(), Some("Bob"));
-    assert_eq!(codecs_ac.status_label(), "TX: H264-SW | RX: H264-SW");
+    assert_eq!(codecs_ac.status_label(), "TX: H264-HW->SW | RX: H264-SW->HW");
     assert_eq!(name_c.as_deref(), Some("Carol"));
 
     let name_a_on_b = recv_until(&mut rx_b, 10, |ev| match ev {

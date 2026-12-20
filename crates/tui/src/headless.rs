@@ -116,6 +116,7 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
                     NetEvent::SessionReady {
                         peer_id,
                         codecs,
+                        remote_caps: _,
                         display_name,
                     } => {
                         let _ = config.clear_pending_invite_token(&paths, peer_id);
@@ -230,6 +231,7 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
                             "peer_id": peer_id.to_string(),
                         }));
                     }
+                    NetEvent::PeerRxCodecFailed { .. } => {}
                     NetEvent::KeyframeRequested { peer_id } => {
                         emit(json!({
                             "event": "keyframe_requested",
