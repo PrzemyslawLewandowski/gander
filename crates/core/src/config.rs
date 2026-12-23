@@ -88,6 +88,82 @@ pub struct ContactEntry {
     pub pending_invite_token: Option<String>,
 }
 
+/// Configured TUI color theme persisted under `[tui]` in `config.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeName {
+    /// Automatically choose `nordic-dark` on truecolor terminals and `ansi` otherwise.
+    #[default]
+    Auto,
+    NordicDark,
+    NordicLight,
+    Ansi,
+    HighContrast,
+}
+
+impl ThemeName {
+    pub const ALL: &'static [ThemeName] = &[
+        ThemeName::Auto,
+        ThemeName::NordicDark,
+        ThemeName::NordicLight,
+        ThemeName::Ansi,
+        ThemeName::HighContrast,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeName::Auto => "auto",
+            ThemeName::NordicDark => "nordic-dark",
+            ThemeName::NordicLight => "nordic-light",
+            ThemeName::Ansi => "ansi",
+            ThemeName::HighContrast => "high-contrast",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ThemeName::Auto => "nordic-dark on truecolor terminals, ansi fallback otherwise",
+            ThemeName::NordicDark => "curated low-glare dark RGB palette",
+            ThemeName::NordicLight => "high-readability light RGB palette",
+            ThemeName::Ansi => "16-color native palette (inherits your terminal theme)",
+            ThemeName::HighContrast => "maximum contrast with bold focus cues",
+        }
+    }
+}
+
+impl std::fmt::Display for ThemeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThemeName {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Ok(ThemeName::Auto),
+            "nordic-dark" | "dark" | "nordic" => Ok(ThemeName::NordicDark),
+            "nordic-light" | "light" => Ok(ThemeName::NordicLight),
+            "ansi" | "ansi16" | "16" => Ok(ThemeName::Ansi),
+            "high-contrast" | "hc" | "contrast" => Ok(ThemeName::HighContrast),
+            other => bail!(
+                "invalid theme '{other}' (expected auto, nordic-dark, nordic-light, ansi, or high-contrast)"
+            ),
+        }
+    }
+}
+
+/// TUI appearance and ergonomics settings stored under `[tui]` in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuiConfig {
+    /// Active color theme (`"auto"`, `"nordic-dark"`, `"nordic-light"`, `"ansi"`, `"high-contrast"`).
+    pub theme: ThemeName,
+    /// Show rolling 1s TX/RX bitrate inside the top status bar media badge while sharing/viewing.
+    pub show_live_bitrate: bool,
+}
+
 /// User configuration persisted in `~/.config/gander/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,6 +178,8 @@ pub struct AppConfig {
     pub contacts: Vec<ContactEntry>,
     #[serde(default)]
     pub video: VideoConfig,
+    #[serde(default)]
+    pub tui: TuiConfig,
 }
 
 const DEFAULT_CONFIG_TEMPLATE: &str = r#"# gander configuration (~/.config/gander/config.toml)
@@ -121,6 +199,11 @@ sw_threads = 2
 # 0 = auto (half logical cores, 4..=8)
 sw_decode_threads = 0
 force_codec = "auto"
+
+[tui]
+# auto (nordic-dark on truecolor, ansi fallback) | nordic-dark | nordic-light | ansi | high-contrast
+theme = "auto"
+show_live_bitrate = false
 "#;
 
 impl AppConfig {

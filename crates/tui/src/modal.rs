@@ -1,5 +1,19 @@
+use crate::ds::ControlOutcome;
+use crate::ds::chrome::ModalIntent;
+use crate::ds::confirm::{ConfirmDialogState, ConfirmItem};
+use crate::ds::form::FormModalState;
+use crate::ds::list::SelectableListState;
+use crate::ds::option_picker::OptionPickerState;
+use crate::ds::text_input::TextInputState;
+use crate::ds::theme::Theme;
+use crate::ds::toggle_list::ToggleListState;
+use crossterm::event::KeyEvent;
 use gander_core::EndpointId;
+use gander_core::bitrate::QualityPreset;
+use gander_core::config::ThemeName;
 use gander_core::net::ConnState;
+use ratatui::Frame;
+use ratatui::layout::Rect;
 
 /// Sort tier for urgency-ordered contact switching in `/to`.
 /// Lower numbers appear higher in the list.
@@ -27,16 +41,6 @@ impl PickerPurpose {
             Self::RejectRequest => " Reject request (/reject) > ",
             Self::RemoveContact => " Remove contact (/remove) > ",
             Self::UnblockPeer => " Unblock peer (/unblock) > ",
-        }
-    }
-
-    pub fn footer_hint(&self) -> &'static str {
-        match self {
-            Self::SwitchChat => " ↑↓ select · Enter switch · type to filter · Esc cancel",
-            Self::AcceptRequest { .. } => " ↑↓ select · Enter accept · type to filter · Esc cancel",
-            Self::RejectRequest => " ↑↓ select · Enter reject · type to filter · Esc cancel",
-            Self::RemoveContact => " ↑↓ select · Enter remove · type to filter · Esc cancel",
-            Self::UnblockPeer => " ↑↓ select · Enter unblock · type to filter · Esc cancel",
         }
     }
 }
@@ -235,9 +239,8 @@ pub fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
 #[derive(Debug, Clone)]
 pub struct ContactPickerState {
     pub purpose: PickerPurpose,
-    pub query: String,
-    pub cursor: usize,
-    pub selected: usize,
+    pub query: TextInputState,
+    pub list: SelectableListState,
     pub entries: Vec<PickerEntry>,
 }
 
@@ -248,27 +251,25 @@ impl ContactPickerState {
         initial_query: impl Into<String>,
     ) -> Self {
         entries.sort_by_key(PickerEntry::sort_key);
-        let query = initial_query.into();
-        let cursor = query.len();
-        let mut state = Self {
+        let query = TextInputState::with_value(initial_query);
+        let mut list = SelectableListState::new(0);
+        if purpose == PickerPurpose::SwitchChat
+            && query.is_empty()
+            && let Some(idx) = entries.iter().position(|e| !e.is_active())
+        {
+            list.selected = idx;
+        }
+        Self {
             purpose,
             query,
-            cursor,
-            selected: 0,
+            list,
             entries,
-        };
-        if state.purpose == PickerPurpose::SwitchChat
-            && state.query.is_empty()
-            && let Some(idx) = state.entries.iter().position(|e| !e.is_active())
-        {
-            state.selected = idx;
         }
-        state
     }
 
     /// Return indices into `self.entries` matching `self.query`, ordered by fuzzy score then urgency.
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.query.trim();
+        let q = self.query.value().trim();
         if q.is_empty() {
             return (0..self.entries.len()).collect();
         }
@@ -282,6 +283,7 @@ impl ContactPickerState {
         scored.into_iter().map(|(_, idx)| idx).collect()
     }
 
+    #[cfg(test)]
     pub fn filtered_entries(&self) -> Vec<&PickerEntry> {
         self.filtered_indices()
             .into_iter()
@@ -291,65 +293,29 @@ impl ContactPickerState {
 
     pub fn selected_entry(&self) -> Option<&PickerEntry> {
         let indices = self.filtered_indices();
-        let idx = *indices.get(self.selected)?;
+        let idx = *indices.get(self.list.selected)?;
         self.entries.get(idx)
     }
 
     pub fn move_up(&mut self) {
         let len = self.filtered_indices().len();
-        if len == 0 {
-            self.selected = 0;
-        } else if self.selected == 0 {
-            self.selected = len - 1;
-        } else {
-            self.selected -= 1;
-        }
+        self.list.move_up(len);
     }
 
     pub fn move_down(&mut self) {
         let len = self.filtered_indices().len();
-        if len == 0 {
-            self.selected = 0;
-        } else {
-            self.selected = (self.selected + 1) % len;
+        self.list.move_down(len);
+    }
+
+    /// Delegate editing/navigation keys (`Ctrl+W`, `Ctrl+U`, `Home`, `End`, word nav, chars) to `TextInputState`.
+    pub fn handle_input_key(&mut self, key: KeyEvent) -> bool {
+        let prev_val_len = self.query.value().len();
+        let handled = self.query.handle_key(key);
+        if handled && self.query.value().len() != prev_val_len {
+            self.list.selected = 0;
+            self.list.scroll_offset = 0;
         }
-    }
-
-    pub fn insert_char(&mut self, c: char) {
-        self.query.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-        self.selected = 0;
-    }
-
-    pub fn backspace(&mut self) {
-        if self.cursor > 0 {
-            let prev = prev_char_boundary(&self.query, self.cursor);
-            self.query.drain(prev..self.cursor);
-            self.cursor = prev;
-            self.selected = 0;
-        }
-    }
-
-    pub fn delete(&mut self) {
-        if self.cursor < self.query.len() {
-            let next = next_char_boundary(&self.query, self.cursor);
-            self.query.drain(self.cursor..next);
-            self.selected = 0;
-        }
-    }
-
-    pub fn move_left(&mut self) {
-        self.cursor = prev_char_boundary(&self.query, self.cursor);
-    }
-
-    pub fn move_right(&mut self) {
-        self.cursor = next_char_boundary(&self.query, self.cursor);
-    }
-
-    pub fn clear_query(&mut self) {
-        self.query.clear();
-        self.cursor = 0;
-        self.selected = 0;
+        handled
     }
 }
 
@@ -380,13 +346,10 @@ pub struct ConfirmOption {
     pub action: ConfirmAction,
 }
 
-/// Reusable `agy`-style bottom-anchored confirmation / action selector.
+/// Reusable `agy`-style bottom-anchored confirmation / action selector backed by [`ConfirmDialogState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmModalState {
-    pub title: String,
-    pub detail: Option<String>,
-    pub options: Vec<ConfirmOption>,
-    pub selected: usize,
+    pub dialog: ConfirmDialogState<ConfirmAction>,
 }
 
 impl ConfirmModalState {
@@ -395,35 +358,71 @@ impl ConfirmModalState {
         detail: Option<String>,
         options: Vec<ConfirmOption>,
     ) -> Self {
+        let items = options
+            .into_iter()
+            .map(|o| {
+                let destructive = matches!(
+                    o.action,
+                    ConfirmAction::RemoveContact {
+                        delete_history: true,
+                        ..
+                    }
+                );
+                ConfirmItem {
+                    label: o.label,
+                    action: o.action,
+                    destructive,
+                }
+            })
+            .collect();
         Self {
-            title: title.into(),
-            detail,
-            options,
-            selected: 0,
+            dialog: ConfirmDialogState::new(title, detail, ModalIntent::Caution, items),
         }
     }
 
-    pub fn move_up(&mut self) {
-        if self.options.is_empty() {
-            return;
-        }
-        if self.selected == 0 {
-            self.selected = self.options.len() - 1;
-        } else {
-            self.selected -= 1;
+    pub fn handle_key(&mut self, key: KeyEvent) -> ControlOutcome<ConfirmAction> {
+        match self.dialog.handle_key(key) {
+            ControlOutcome::Consumed => ControlOutcome::Consumed,
+            ControlOutcome::Cancelled => ControlOutcome::Cancelled,
+            ControlOutcome::Submitted(idx) => {
+                if let Some(item) = self.dialog.options.get(idx) {
+                    ControlOutcome::Submitted(item.action.clone())
+                } else {
+                    ControlOutcome::Cancelled
+                }
+            }
         }
     }
 
-    pub fn move_down(&mut self) {
-        if self.options.is_empty() {
-            return;
-        }
-        self.selected = (self.selected + 1) % self.options.len();
+    pub fn render(&mut self, frame: &mut Frame, viewport: Rect, theme: &Theme) {
+        self.dialog.render(frame, viewport, theme);
     }
+}
 
-    pub fn selected_action(&self) -> Option<ConfirmAction> {
-        self.options.get(self.selected).map(|o| o.action.clone())
-    }
+/// Single-select option picker variants for slash commands without arguments.
+#[derive(Debug, Clone)]
+pub enum DomainOptionPicker {
+    Quality(OptionPickerState<QualityPreset>),
+    Fps(OptionPickerState<Option<u32>>),
+    Theme {
+        original: ThemeName,
+        state: OptionPickerState<ThemeName>,
+    },
+}
+
+/// Purpose of an open multi-field [`DomainFormModal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormPurpose {
+    AddContact,
+    RenameContact { peer_id: EndpointId },
+    Invite,
+}
+
+/// Multi-field inline form modal paired with its domain purpose.
+#[derive(Debug, Clone)]
+pub struct DomainFormModal {
+    pub purpose: FormPurpose,
+    pub state: FormModalState,
 }
 
 /// Active bottom-anchored modal overlay in the TUI.
@@ -433,6 +432,9 @@ pub enum ActiveModal {
     None,
     ContactPicker(ContactPickerState),
     Confirm(ConfirmModalState),
+    OptionPicker(DomainOptionPicker),
+    Settings(ToggleListState),
+    Form(DomainFormModal),
 }
 
 impl ActiveModal {
@@ -443,28 +445,6 @@ impl ActiveModal {
     pub fn is_open(&self) -> bool {
         !self.is_none()
     }
-}
-
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    if idx == 0 {
-        return 0;
-    }
-    let mut i = idx - 1;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    let mut i = idx + 1;
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 #[cfg(test)]
@@ -558,7 +538,7 @@ mod tests {
             order,
             vec!["caller-carol", "?req", "unread-bob", "active", "offline-dan"]
         );
-        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.list.selected, 0);
 
         let mut active_caller = make_contact("active-caller", ConnState::DirectP2p);
         if let PickerEntry::Contact {
@@ -573,6 +553,6 @@ mod tests {
         let other = make_contact("bob", ConnState::DirectP2p);
         let picker2 =
             ContactPickerState::new(PickerPurpose::SwitchChat, vec![other, active_caller], "");
-        assert_eq!(picker2.selected, 1);
+        assert_eq!(picker2.list.selected, 1);
     }
 }

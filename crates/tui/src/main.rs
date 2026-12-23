@@ -1,5 +1,6 @@
 mod app;
 mod commands;
+mod ds;
 mod headless;
 mod modal;
 mod platform;
@@ -68,7 +69,7 @@ fn print_help() {
          \n\
          TUI SHORTCUTS:\n\
            Enter      Send message / execute command\n\
-           /          Open live slash-command matcher (/to, /unread, /add, /invite, /join, /name, /rename, /accept, /reject, /block, /unblock, /remove, /share, /view, /decline, /stop, /id, /copy, /stats, /help, /quit)\n\
+           /          Open live slash-command matcher (/to, /unread, /add, /invite, /join, /name, /rename, /accept, /reject, /block, /unblock, /remove, /share, /view, /decline, /stop, /quality, /fps, /theme, /settings, /id, /copy, /stats, /help, /quit)\n\
            Ctrl+S     Offer or stop screen sharing\n\
            Ctrl+Y     Copy latest message (or URL within it) to clipboard\n\
            Ctrl+Q     Quit"
@@ -304,15 +305,17 @@ mod tests {
     fn slash_command_matching_and_parsing() {
         // Bare `/` returns all commands.
         let all = matching_commands("/");
-        assert_eq!(all.len(), 27);
+        assert_eq!(all.len(), 29);
 
         let t_matches: Vec<&str> = matching_commands("/t").into_iter().map(|c| c.name).collect();
         assert_eq!(
             t_matches,
             vec![
                 "/to",
+                "/theme",
                 "/stop",
                 "/quality",
+                "/settings",
                 "/invite",
                 "/register-handler",
                 "/unregister-handler",
@@ -345,6 +348,7 @@ mod tests {
             vec![
                 "/share",
                 "/stop",
+                "/settings",
                 "/stats",
                 "/pick-screen",
                 "/fps",
@@ -373,6 +377,9 @@ mod tests {
         assert_eq!(parse_command("/quality"), Some(ParsedCommand::Quality("")));
         assert_eq!(parse_command("/fps 60"), Some(ParsedCommand::Fps("60")));
         assert_eq!(parse_command("/fps auto"), Some(ParsedCommand::Fps("auto")));
+        assert_eq!(parse_command("/theme"), Some(ParsedCommand::Theme("")));
+        assert_eq!(parse_command("/theme ansi"), Some(ParsedCommand::Theme("ansi")));
+        assert_eq!(parse_command("/settings"), Some(ParsedCommand::Settings));
         assert_eq!(parse_command("/id"), Some(ParsedCommand::Id));
         assert_eq!(
             parse_command("/add  xyz123 alice "),

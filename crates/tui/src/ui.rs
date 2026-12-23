@@ -1,6 +1,12 @@
 use crate::app::{App, NoticeLevel, TimelineItem};
 use crate::commands::SlashCommand;
-use crate::modal::{ActiveModal, ConfirmModalState, ContactPickerState, PickerEntry};
+use crate::ds::badge::{BadgeIntent, badge_span, status_dot};
+use crate::ds::chrome::{
+    KEY_ARROWS, KEY_ENTER, KEY_ESC, KEY_TAB, KeyHint, ModalFrame, ModalIntent,
+};
+use crate::ds::list::{SelectableListState, row_marker};
+use crate::ds::theme::Theme;
+use crate::modal::{ActiveModal, ContactPickerState, DomainOptionPicker, PickerEntry};
 use crate::platform::format_local_hhmm;
 use crate::worker::ShareMode;
 use gander_core::config::AppConfig;
@@ -8,13 +14,47 @@ use gander_core::net::ConnState;
 use gander_core::storage::Sender;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 const MAX_PICKER_ROWS: usize = 10;
 
-pub fn draw(frame: &mut Frame, app: &App) {
+const COMMAND_HINTS: &[KeyHint] = &[
+    KeyHint {
+        key: KEY_ARROWS,
+        label: "select",
+    },
+    KeyHint {
+        key: KEY_TAB,
+        label: "complete",
+    },
+    KeyHint {
+        key: KEY_ENTER,
+        label: "run",
+    },
+    KeyHint {
+        key: KEY_ESC,
+        label: "dismiss",
+    },
+];
+
+const PICKER_HINTS: &[KeyHint] = &[
+    KeyHint {
+        key: KEY_ARROWS,
+        label: "select",
+    },
+    KeyHint {
+        key: KEY_ENTER,
+        label: "confirm",
+    },
+    KeyHint {
+        key: KEY_ESC,
+        label: "cancel",
+    },
+];
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -31,85 +71,101 @@ pub fn draw(frame: &mut Frame, app: &App) {
     render_separator(frame, chunks[2], app);
     render_input(frame, chunks[3], app);
 
-    match &app.modal {
+    let theme = app.theme.clone();
+    match &mut app.modal {
         ActiveModal::ContactPicker(picker) => {
-            render_contact_picker(frame, chunks[1], picker);
+            render_contact_picker(frame, chunks[1], picker, &theme);
         }
         ActiveModal::Confirm(confirm) => {
-            render_confirm_modal(frame, chunks[1], confirm);
+            confirm.render(frame, chunks[1], &theme);
+        }
+        ActiveModal::OptionPicker(picker) => match picker {
+            DomainOptionPicker::Quality(state) => state.render(frame, chunks[1], &theme),
+            DomainOptionPicker::Fps(state) => state.render(frame, chunks[1], &theme),
+            DomainOptionPicker::Theme { state, .. } => state.render(frame, chunks[1], &theme),
+        },
+        ActiveModal::Settings(settings) => {
+            settings.render(frame, chunks[1], &theme);
+        }
+        ActiveModal::Form(form) => {
+            if let Some((x, y)) = form.state.render(frame, chunks[1], &theme) {
+                frame.set_cursor_position(Position::new(x, y));
+            }
         }
         ActiveModal::None => {
             let matches = app.active_command_matches();
             if !matches.is_empty() {
-                render_command_popup(frame, chunks[1], &matches, app.cmd_selected);
+                render_command_popup(frame, chunks[1], &matches, app.cmd_selected, &theme);
             }
         }
     }
 }
 
-fn conn_indicator(state: ConnState) -> (&'static str, &'static str, Color) {
+fn conn_badge(state: ConnState) -> (bool, &'static str, BadgeIntent) {
     match state {
-        ConnState::DirectP2p => ("● ", "P2P", Color::Green),
-        ConnState::Relay => ("● ", "Relay", Color::Yellow),
-        ConnState::Offline => ("○ ", "Offline", Color::DarkGray),
+        ConnState::DirectP2p => (true, "P2P", BadgeIntent::Ok),
+        ConnState::Relay => (true, "Relay", BadgeIntent::Warn),
+        ConnState::Offline => (false, "Offline", BadgeIntent::Muted),
     }
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = &app.theme;
     let mut left_spans: Vec<Span<'static>> = Vec::new();
+    let sep = Span::styled(" │ ", theme.text_muted());
 
     if let Some(view) = app.active_view() {
-        let (dot, state_short, state_color) = conn_indicator(view.conn_state);
+        let (online, state_short, state_intent) = conn_badge(view.conn_state);
         let outbox = app.outbox_len();
         let outbox_style = if outbox > 0 {
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme.palette.warn)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            theme.text_secondary()
         };
 
-        left_spans.push(Span::styled(dot, Style::default().fg(state_color)));
+        left_spans.push(status_dot(online, state_intent, theme));
+        left_spans.push(Span::raw(" "));
         left_spans.push(Span::styled(
             view.alias.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            theme.text_primary().add_modifier(Modifier::BOLD),
         ));
-        left_spans.push(Span::styled(
-            format!(" ({state_short})"),
-            Style::default().fg(state_color),
-        ));
-        left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        left_spans.push(Span::raw(" "));
+        left_spans.push(badge_span(state_short, state_intent, theme));
+        left_spans.push(sep.clone());
         left_spans.push(Span::styled(format!("Outbox: {outbox}"), outbox_style));
     } else {
-        left_spans.push(Span::styled("○ ", Style::default().fg(Color::DarkGray)));
+        left_spans.push(status_dot(false, BadgeIntent::Muted, theme));
+        left_spans.push(Span::raw(" "));
         left_spans.push(Span::styled(
             "gander",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            theme.text_primary().add_modifier(Modifier::BOLD),
         ));
-        left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        left_spans.push(Span::styled(
-            "No contacts",
-            Style::default().fg(Color::DarkGray),
-        ));
+        left_spans.push(sep.clone());
+        left_spans.push(Span::styled("No contacts", theme.text_muted()));
     }
 
     // Active video / ring state badge.
+    let bitrate_suffix = if app.config.tui.show_live_bitrate {
+        app.active_live_bitrate_label()
+            .map(|b| format!(" · {b}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     match app.worker.mode() {
         ShareMode::Sharing => {
             let who = app
                 .active_video_peer
                 .map(|id| app.contact_alias(id))
                 .unwrap_or_else(|| "peer".into());
-            left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-            left_spans.push(Span::styled(
-                format!("[SHARING {who}]"),
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
+            left_spans.push(sep.clone());
+            left_spans.push(badge_span(
+                format!("SHARING {who}{bitrate_suffix}"),
+                BadgeIntent::Media,
+                theme,
             ));
         }
         ShareMode::Viewing => {
@@ -117,33 +173,30 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
                 .active_video_peer
                 .map(|id| app.contact_alias(id))
                 .unwrap_or_else(|| "peer".into());
-            left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-            left_spans.push(Span::styled(
-                format!("[VIEWING {who}]"),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+            left_spans.push(sep.clone());
+            left_spans.push(badge_span(
+                format!("VIEWING {who}{bitrate_suffix}"),
+                BadgeIntent::Media,
+                theme,
             ));
         }
         ShareMode::Idle => {
             if let Some(offer) = app.outgoing_share_offer {
                 let who = app.contact_alias(offer.peer_id);
-                left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-                left_spans.push(Span::styled(
-                    format!("[RINGING {who}]"),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
+                left_spans.push(sep.clone());
+                left_spans.push(badge_span(
+                    format!("RINGING {who}"),
+                    BadgeIntent::Warn,
+                    theme,
                 ));
             } else if let Some(view) = app.active_view()
                 && view.peer_share.is_some()
             {
-                left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-                left_spans.push(Span::styled(
-                    format!("[{} sharing: /view]", view.alias),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
+                left_spans.push(sep.clone());
+                left_spans.push(badge_span(
+                    format!("{} sharing: /view", view.alias),
+                    BadgeIntent::Warn,
+                    theme,
                 ));
             }
         }
@@ -157,12 +210,11 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             String::new()
         };
-        left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        left_spans.push(Span::styled(
-            format!("[CALL: {first_alias}{extra}]"),
-            Style::default()
-                .fg(Color::LightMagenta)
-                .add_modifier(Modifier::BOLD),
+        left_spans.push(sep.clone());
+        left_spans.push(badge_span(
+            format!("CALL: {first_alias}{extra}"),
+            BadgeIntent::Media,
+            theme,
         ));
     }
 
@@ -170,23 +222,21 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     if unread_total > 0
         && let Some(alias) = latest_unread
     {
-        left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        left_spans.push(Span::styled(
-            format!("[+{unread_total}: {alias}]"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+        left_spans.push(sep.clone());
+        left_spans.push(badge_span(
+            format!("+{unread_total}: {alias}"),
+            BadgeIntent::Warn,
+            theme,
         ));
     }
 
     let req_count = app.pending_request_count();
     if req_count > 0 {
-        left_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        left_spans.push(Span::styled(
-            format!("[? {req_count} req]"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+        left_spans.push(sep);
+        left_spans.push(badge_span(
+            format!("? {req_count} req"),
+            BadgeIntent::Warn,
+            theme,
         ));
     }
 
@@ -198,10 +248,13 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     if total_w > left_len + right_len + 2 {
         let pad = total_w.saturating_sub(left_len + right_len + 1);
         left_spans.push(Span::raw(" ".repeat(pad)));
-        left_spans.push(Span::styled(right_text, Style::default().fg(Color::Cyan)));
+        left_spans.push(Span::styled(
+            right_text,
+            Style::default().fg(theme.palette.accent),
+        ));
     }
 
-    let bar = Paragraph::new(Line::from(left_spans)).style(Style::default().bg(Color::Black));
+    let bar = Paragraph::new(Line::from(left_spans)).style(theme.bar());
     frame.render_widget(bar, area);
 }
 
@@ -219,6 +272,7 @@ fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
 }
 
 fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = &app.theme;
     let timeline = app.active_timeline();
     let messages = app.messages();
     let scroll_from_bottom = app.active_scroll_from_bottom();
@@ -244,39 +298,36 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
                     let hhmm = format_local_hhmm(msg.ts);
                     match msg.sender {
                         Sender::Me => {
-                            let (status_ch, status_color) = if msg.acked {
-                                (" ✓", Color::Green)
+                            let (status_glyph, status_color) = if msg.acked {
+                                (theme.glyphs.ack_ok, theme.palette.ok)
                             } else {
-                                (" …", Color::Yellow)
+                                (theme.glyphs.ack_pending, theme.palette.warn)
                             };
                             lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("{hhmm} "),
-                                    Style::default().fg(Color::DarkGray),
-                                ),
+                                Span::styled(format!("{hhmm} "), theme.text_muted()),
                                 Span::styled(
                                     me_col.clone(),
                                     Style::default()
-                                        .fg(Color::Cyan)
+                                        .fg(theme.palette.accent)
                                         .add_modifier(Modifier::BOLD),
                                 ),
-                                Span::raw(msg.body.clone()),
-                                Span::styled(status_ch, Style::default().fg(status_color)),
+                                Span::styled(msg.body.clone(), theme.text_primary()),
+                                Span::styled(
+                                    format!(" {status_glyph}"),
+                                    Style::default().fg(status_color),
+                                ),
                             ]));
                         }
                         Sender::Peer => {
                             lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("{hhmm} "),
-                                    Style::default().fg(Color::DarkGray),
-                                ),
+                                Span::styled(format!("{hhmm} "), theme.text_muted()),
                                 Span::styled(
                                     peer_col.clone(),
                                     Style::default()
-                                        .fg(Color::Green)
+                                        .fg(theme.palette.ok)
                                         .add_modifier(Modifier::BOLD),
                                 ),
-                                Span::raw(msg.body.clone()),
+                                Span::styled(msg.body.clone(), theme.text_primary()),
                             ]));
                         }
                     }
@@ -284,14 +335,19 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
             }
             TimelineItem::Notice { level, text, .. } => {
                 let (prefix, style) = match level {
-                    NoticeLevel::Info => ("· ", Style::default().fg(Color::DarkGray)),
+                    NoticeLevel::Info => ("· ", theme.text_muted()),
                     NoticeLevel::Warning => (
                         "! ",
                         Style::default()
-                            .fg(Color::Yellow)
+                            .fg(theme.palette.warn)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    NoticeLevel::Error => ("✗ ", Style::default().fg(Color::Red)),
+                    NoticeLevel::Error => (
+                        "✗ ",
+                        Style::default()
+                            .fg(theme.palette.danger)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                 };
                 for subline in text.lines() {
                     lines.push(Line::from(vec![
@@ -316,75 +372,80 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     let scroll_y = max_scroll.saturating_sub(scroll_from_bottom) as u16;
 
     let para = Paragraph::new(lines)
+        .style(theme.base())
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0));
     frame.render_widget(para, area);
 }
 
 fn render_separator(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = &app.theme;
     let w = area.width as usize;
     let line = if let Some(toast) = app.active_toast() {
-        let label = format!(" {toast} ");
+        let label = format!(" {} {toast} ", theme.glyphs.ack_ok);
         let label_len = label.chars().count();
         let left_rule = w.saturating_sub(label_len);
         Line::from(vec![
             Span::styled(
-                "─".repeat(left_rule),
-                Style::default().fg(Color::DarkGray),
+                theme.glyphs.rule_h.repeat(left_rule),
+                Style::default().fg(theme.palette.border_subtle),
             ),
-            Span::styled(label, Style::default().fg(Color::Cyan)),
+            Span::styled(label, Style::default().fg(theme.palette.accent)),
         ])
     } else {
         Line::from(Span::styled(
-            "─".repeat(w),
-            Style::default().fg(Color::DarkGray),
+            theme.glyphs.rule_h.repeat(w),
+            Style::default().fg(theme.palette.border_subtle),
         ))
     };
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(Paragraph::new(line).style(theme.base()), area);
 }
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = &app.theme;
     let (prompt_spans, prompt_char_len) = if let Some(alias) = app.active_alias() {
-        let (dot, _, color) = conn_indicator(app.active_conn_state());
+        let (online, _, intent) = conn_badge(app.active_conn_state());
         let short_alias = truncate_ellipsis(alias, 16);
-        let len = dot.chars().count() + short_alias.chars().count() + 3; // " > "
+        let sep = format!(" {} ", theme.glyphs.prompt_sep);
+        let len = 2 + short_alias.chars().count() + sep.chars().count();
         (
             vec![
-                Span::styled(dot, Style::default().fg(color)),
-                Span::styled(
-                    short_alias,
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" > ", Style::default().fg(Color::Cyan)),
+                status_dot(online, intent, theme),
+                Span::raw(" "),
+                Span::styled(short_alias, theme.prompt()),
+                Span::styled(sep, theme.prompt()),
             ],
             len,
         )
     } else {
-        let prompt = "gander > ";
-        (
-            vec![Span::styled(prompt, Style::default().fg(Color::Cyan))],
-            prompt.chars().count(),
-        )
+        let sep = format!("gander {} ", theme.glyphs.prompt_sep);
+        let len = sep.chars().count();
+        (vec![Span::styled(sep, theme.prompt())], len)
     };
 
+    let avail_cols = (area.width as usize).saturating_sub(prompt_char_len).max(1);
     let mut spans = prompt_spans;
-    if app.input.is_empty() {
+    let cursor_offset = if app.input.is_empty() {
         let hint = if app.active_alias().is_some() {
-            "Enter: send | /to: switch | /: commands | Ctrl+S: share | Ctrl+Q: quit"
+            app.input.placeholder.as_str()
         } else {
-            "Type /add <id> [alias] or /id to get started | /: commands"
+            "Type /add or /id to get started | /: commands"
         };
-        spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            truncate_ellipsis(hint, avail_cols),
+            theme.placeholder(),
+        ));
+        0
     } else {
-        spans.push(Span::raw(app.input.as_str()));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        let (visible, col) = app.input.visible_slice(avail_cols);
+        spans.push(Span::styled(visible.to_string(), theme.text_primary()));
+        col
+    };
+
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(theme.bar()), area);
 
     if app.modal.is_none() {
-        let cursor_chars = app.input[..app.cursor].chars().count() as u16;
-        let cursor_x = (area.x + prompt_char_len as u16 + cursor_chars)
+        let cursor_x = (area.x + prompt_char_len as u16 + cursor_offset as u16)
             .min(area.x + area.width.saturating_sub(1));
         frame.set_cursor_position(Position::new(cursor_x, area.y));
     }
@@ -395,127 +456,145 @@ fn render_command_popup(
     viewport: Rect,
     matches: &[&'static SlashCommand],
     selected: usize,
+    theme: &Theme,
 ) {
-    if viewport.height == 0 || matches.is_empty() {
+    if viewport.height < 3 || matches.is_empty() {
         return;
     }
 
-    let popup_h = (matches.len() as u16).min(viewport.height);
-    let popup_y = viewport.y + viewport.height - popup_h;
-    let popup_area = Rect::new(viewport.x, popup_y, viewport.width, popup_h);
+    let desired_rows = matches.len().clamp(1, MAX_PICKER_ROWS) as u16;
+    let modal = ModalFrame {
+        title: "Commands".into(),
+        meta: Some(format!("{} matches", matches.len())),
+        intent: ModalIntent::Navigation,
+        hints: COMMAND_HINTS,
+    };
+    let inner = modal.render(frame, viewport, desired_rows, theme);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
-    frame.render_widget(Clear, popup_area);
-
-    let lines: Vec<Line<'static>> = matches
+    let mut list_state = SelectableListState::new(selected);
+    let window = list_state.visible_window(matches.len(), inner.height as usize);
+    let usage_col = matches[window.clone()]
         .iter()
-        .take(popup_h as usize)
-        .enumerate()
-        .map(|(i, cmd)| {
-            let is_sel = i == selected;
+        .map(|c| c.usage.chars().count())
+        .max()
+        .unwrap_or(16)
+        .clamp(16, 30);
+
+    let lines: Vec<Line<'static>> = window
+        .map(|idx| {
+            let cmd = matches[idx];
+            let is_sel = idx == list_state.selected;
             let row_style = if is_sel {
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
+                theme.selected_row()
             } else {
-                Style::default().bg(Color::Black).fg(Color::Gray)
+                theme.unselected_row()
             };
-            let cmd_style = if is_sel {
-                row_style.fg(Color::Cyan)
-            } else {
-                Style::default().bg(Color::Black).fg(Color::Cyan)
-            };
+            let cmd_style = Style::default()
+                .fg(theme.palette.accent)
+                .add_modifier(if is_sel {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
             let desc_style = if is_sel {
                 row_style
             } else {
-                Style::default().bg(Color::Black).fg(Color::DarkGray)
+                theme.text_muted()
             };
 
-            let marker = if is_sel { "▸ " } else { "  " };
             Line::from(vec![
-                Span::styled(marker, cmd_style),
-                Span::styled(format!("{:<22}", cmd.usage), cmd_style),
+                row_marker(is_sel, ModalIntent::Navigation, theme),
+                Span::styled(
+                    format!("{:<width$}  ", cmd.usage, width = usage_col),
+                    cmd_style,
+                ),
                 Span::styled(cmd.description, desc_style),
             ])
             .style(row_style)
         })
         .collect();
 
-    frame.render_widget(Paragraph::new(lines), popup_area);
+    frame.render_widget(Paragraph::new(lines).style(theme.overlay()), inner);
 }
 
-fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPickerState) {
+fn render_contact_picker(
+    frame: &mut Frame,
+    viewport: Rect,
+    picker: &mut ContactPickerState,
+    theme: &Theme,
+) {
     if viewport.height < 3 {
         return;
     }
 
-    let filtered = picker.filtered_entries();
-    let max_rows = (viewport.height as usize).saturating_sub(3).min(MAX_PICKER_ROWS);
-    let visible_rows = filtered.len().clamp(1, max_rows.max(1));
-    // Layout: 1 top border + 1 filter header + visible_rows + 1 footer.
-    let modal_h = ((visible_rows + 3) as u16).min(viewport.height);
-    let modal_y = viewport.y + viewport.height - modal_h;
-    let modal_area = Rect::new(viewport.x, modal_y, viewport.width, modal_h);
+    let filtered_indices = picker.filtered_indices();
+    let max_list_rows = (viewport.height as usize)
+        .saturating_sub(3)
+        .clamp(1, MAX_PICKER_ROWS);
+    let list_rows = filtered_indices.len().clamp(1, max_list_rows);
+    let desired_body_rows = (1 + list_rows) as u16;
 
-    frame.render_widget(Clear, modal_area);
+    let modal = ModalFrame {
+        title: picker.purpose.header_prefix().trim().to_string(),
+        meta: Some(format!(
+            "[{}/{}]",
+            filtered_indices.len(),
+            picker.entries.len()
+        )),
+        intent: ModalIntent::Navigation,
+        hints: PICKER_HINTS,
+    };
+    let inner = modal.render(frame, viewport, desired_body_rows, theme);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
-    let w = modal_area.width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(modal_h as usize);
+    let w = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner.height as usize);
 
-    // Top rule.
-    lines.push(Line::from(Span::styled(
-        "─".repeat(w),
-        Style::default().fg(Color::Cyan),
-    )));
-
-    // Header / live fuzzy query line.
-    let prefix = picker.purpose.header_prefix();
-    let count_str = format!(" [{}/{}] ", filtered.len(), picker.entries.len());
-    let header_used = prefix.chars().count() + picker.query.chars().count() + count_str.chars().count();
-    let header_pad = w.saturating_sub(header_used);
-    lines.push(
+    // Filter row: `/ <visible_slice>`
+    let filter_prefix = "/ ";
+    let avail_query = w.saturating_sub(filter_prefix.len()).max(1);
+    let (visible_query, cursor_col) = picker.query.visible_slice(avail_query);
+    let query_line = if picker.query.is_empty() {
         Line::from(vec![
-            Span::styled(
-                prefix,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(picker.query.clone(), Style::default().fg(Color::White)),
-            Span::raw(" ".repeat(header_pad)),
-            Span::styled(count_str, Style::default().fg(Color::DarkGray)),
+            Span::styled(filter_prefix, theme.prompt()),
+            Span::styled("type to filter...", theme.placeholder()),
         ])
-        .style(Style::default().bg(Color::Black)),
-    );
-
-    if filtered.is_empty() {
-        lines.push(
-            Line::from(Span::styled(
-                "   No matching contacts.",
-                Style::default().fg(Color::DarkGray),
-            ))
-            .style(Style::default().bg(Color::Black)),
-        );
     } else {
-        // Scroll window around `picker.selected`.
-        let start = if picker.selected >= visible_rows {
-            picker.selected + 1 - visible_rows
-        } else {
-            0
-        };
-        for (offset, entry) in filtered.iter().skip(start).take(visible_rows).enumerate() {
-            let row_idx = start + offset;
-            let is_sel = row_idx == picker.selected;
-            let row_bg = if is_sel { Color::DarkGray } else { Color::Black };
+        Line::from(vec![
+            Span::styled(filter_prefix, theme.prompt()),
+            Span::styled(
+                visible_query.to_string(),
+                theme.input().add_modifier(Modifier::BOLD),
+            ),
+        ])
+    };
+    lines.push(query_line.style(theme.input()));
+
+    let avail_list_rows = (inner.height as usize).saturating_sub(1);
+    if filtered_indices.is_empty() {
+        if avail_list_rows > 0 {
+            lines.push(Line::from(Span::styled(
+                "  No matching contacts.",
+                theme.text_muted(),
+            )));
+        }
+    } else if avail_list_rows > 0 {
+        let window = picker
+            .list
+            .visible_window(filtered_indices.len(), avail_list_rows);
+        for pos in window {
+            let entry = &picker.entries[filtered_indices[pos]];
+            let is_sel = pos == picker.list.selected;
             let row_style = if is_sel {
-                Style::default()
-                    .bg(row_bg)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
+                theme.selected_row()
             } else {
-                Style::default().bg(row_bg).fg(Color::Gray)
+                theme.unselected_row()
             };
-            let marker = if is_sel { "▸ " } else { "  " };
 
             match entry {
                 PickerEntry::Contact {
@@ -531,10 +610,11 @@ fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPick
                     preview,
                     ..
                 } => {
-                    let (dot, path_lbl, dot_color) = conn_indicator(*conn_state);
+                    let (online, path_lbl, state_intent) = conn_badge(*conn_state);
                     let mut spans = vec![
-                        Span::styled(marker, Style::default().bg(row_bg).fg(Color::Cyan)),
-                        Span::styled(dot, Style::default().bg(row_bg).fg(dot_color)),
+                        row_marker(is_sel, ModalIntent::Navigation, theme),
+                        status_dot(online, state_intent, theme),
+                        Span::raw(" "),
                         Span::styled(
                             format!("{:<14}", truncate_ellipsis(alias, 14)),
                             row_style,
@@ -546,76 +626,59 @@ fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPick
                     {
                         spans.push(Span::styled(
                             format!("({}) ", truncate_ellipsis(adv, 12)),
-                            Style::default().bg(row_bg).fg(Color::DarkGray),
+                            theme.text_muted(),
                         ));
                     }
                     if *has_incoming_offer {
-                        spans.push(Span::styled(
-                            "[CALL] ",
-                            Style::default()
-                                .bg(row_bg)
-                                .fg(Color::LightMagenta)
-                                .add_modifier(Modifier::BOLD),
-                        ));
+                        spans.push(badge_span("CALL", BadgeIntent::Media, theme));
+                        spans.push(Span::raw(" "));
                     } else if *is_sharing_to_us {
-                        spans.push(Span::styled(
-                            "[SHARING] ",
-                            Style::default()
-                                .bg(row_bg)
-                                .fg(Color::Cyan)
-                                .add_modifier(Modifier::BOLD),
-                        ));
+                        spans.push(badge_span("SHARING", BadgeIntent::Media, theme));
+                        spans.push(Span::raw(" "));
                     }
                     if *unread_count > 0 {
-                        spans.push(Span::styled(
-                            format!("[+{unread_count}] "),
-                            Style::default()
-                                .bg(row_bg)
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
+                        spans.push(badge_span(
+                            format!("+{unread_count}"),
+                            BadgeIntent::Warn,
+                            theme,
                         ));
+                        spans.push(Span::raw(" "));
                     }
                     if *outbox_count > 0 {
-                        spans.push(Span::styled(
-                            format!("[…{outbox_count}] "),
-                            Style::default().bg(row_bg).fg(Color::Yellow),
+                        spans.push(badge_span(
+                            format!("…{outbox_count}"),
+                            BadgeIntent::Warn,
+                            theme,
                         ));
+                        spans.push(Span::raw(" "));
                     }
                     if *is_active {
                         spans.push(Span::styled(
                             "* ",
-                            Style::default().bg(row_bg).fg(Color::Cyan),
+                            Style::default().fg(theme.palette.accent),
                         ));
                     } else if *is_previous {
-                        spans.push(Span::styled(
-                            "↩ ",
-                            Style::default().bg(row_bg).fg(Color::DarkGray),
-                        ));
+                        spans.push(Span::styled("↩ ", theme.text_muted()));
                     }
 
                     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                    let right_part = format!(" {path_lbl} ");
-                    let right_w = right_part.chars().count();
+                    let path_badge = badge_span(path_lbl, state_intent, theme);
+                    let right_w = path_badge.content.chars().count() + 1;
                     let avail_preview = w.saturating_sub(used + right_w + 1);
                     if avail_preview >= 6
                         && let Some(text) = preview
                     {
                         let snippet = truncate_ellipsis(text, avail_preview);
                         let snip_len = snippet.chars().count();
-                        spans.push(Span::styled(
-                            snippet,
-                            Style::default().bg(row_bg).fg(Color::DarkGray),
-                        ));
+                        spans.push(Span::styled(snippet, theme.text_muted()));
                         let pad = w.saturating_sub(used + snip_len + right_w);
-                        spans.push(Span::styled(" ".repeat(pad), row_style));
+                        spans.push(Span::raw(" ".repeat(pad)));
                     } else {
                         let pad = w.saturating_sub(used + right_w);
-                        spans.push(Span::styled(" ".repeat(pad), row_style));
+                        spans.push(Span::raw(" ".repeat(pad)));
                     }
-                    spans.push(Span::styled(
-                        right_part,
-                        Style::default().bg(row_bg).fg(dot_color),
-                    ));
+                    spans.push(path_badge);
+                    spans.push(Span::raw(" "));
                     lines.push(Line::from(spans).style(row_style));
                 }
                 PickerEntry::PendingRequest {
@@ -630,25 +693,18 @@ fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPick
                         .unwrap_or_else(|| format!("{short_id}…"));
                     lines.push(
                         Line::from(vec![
-                            Span::styled(marker, Style::default().bg(row_bg).fg(Color::Yellow)),
+                            row_marker(is_sel, ModalIntent::Caution, theme),
                             Span::styled(
                                 "? ",
                                 Style::default()
-                                    .bg(row_bg)
-                                    .fg(Color::Yellow)
+                                    .fg(theme.palette.warn)
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
                                 format!("{:<24}", truncate_ellipsis(&label, 24)),
                                 row_style,
                             ),
-                            Span::styled(
-                                "[request]",
-                                Style::default()
-                                    .bg(row_bg)
-                                    .fg(Color::Yellow)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
+                            badge_span("request", BadgeIntent::Warn, theme),
                         ])
                         .style(row_style),
                     );
@@ -658,25 +714,18 @@ fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPick
                     let max_id = w.saturating_sub(16).max(8);
                     lines.push(
                         Line::from(vec![
-                            Span::styled(marker, Style::default().bg(row_bg).fg(Color::Red)),
+                            row_marker(is_sel, ModalIntent::Danger, theme),
                             Span::styled(
                                 "⊘ ",
                                 Style::default()
-                                    .bg(row_bg)
-                                    .fg(Color::Red)
+                                    .fg(theme.palette.danger)
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
                                 format!("{} ", truncate_ellipsis(&id_str, max_id)),
                                 row_style,
                             ),
-                            Span::styled(
-                                "[blocked]",
-                                Style::default()
-                                    .bg(row_bg)
-                                    .fg(Color::Red)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
+                            badge_span("blocked", BadgeIntent::Danger, theme),
                         ])
                         .style(row_style),
                     );
@@ -685,91 +734,9 @@ fn render_contact_picker(frame: &mut Frame, viewport: Rect, picker: &ContactPick
         }
     }
 
-    // Footer hint.
-    lines.push(
-        Line::from(Span::styled(
-            picker.purpose.footer_hint(),
-            Style::default().fg(Color::DarkGray),
-        ))
-        .style(Style::default().bg(Color::Black)),
-    );
+    frame.render_widget(Paragraph::new(lines).style(theme.overlay()), inner);
 
-    frame.render_widget(Paragraph::new(lines), modal_area);
-
-    // Position cursor inside the modal filter box.
-    let query_chars = picker.query[..picker.cursor].chars().count() as u16;
-    let cursor_x = (modal_area.x + prefix.chars().count() as u16 + query_chars)
-        .min(modal_area.x + modal_area.width.saturating_sub(1));
-    frame.set_cursor_position(Position::new(cursor_x, modal_area.y + 1));
-}
-
-fn render_confirm_modal(frame: &mut Frame, viewport: Rect, confirm: &ConfirmModalState) {
-    if viewport.height < 3 {
-        return;
-    }
-
-    let detail_lines = usize::from(confirm.detail.is_some());
-    let total_lines = 1 + 1 + detail_lines + confirm.options.len() + 1;
-    let modal_h = (total_lines as u16).min(viewport.height);
-    let modal_y = viewport.y + viewport.height - modal_h;
-    let modal_area = Rect::new(viewport.x, modal_y, viewport.width, modal_h);
-
-    frame.render_widget(Clear, modal_area);
-
-    let w = modal_area.width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(total_lines);
-
-    lines.push(Line::from(Span::styled(
-        "─".repeat(w),
-        Style::default().fg(Color::Yellow),
-    )));
-    lines.push(
-        Line::from(Span::styled(
-            format!(" {}", confirm.title),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default().bg(Color::Black)),
-    );
-    if let Some(detail) = &confirm.detail {
-        lines.push(
-            Line::from(Span::styled(
-                format!(" {detail}"),
-                Style::default().fg(Color::Gray),
-            ))
-            .style(Style::default().bg(Color::Black)),
-        );
-    }
-
-    for (i, opt) in confirm.options.iter().enumerate() {
-        let is_sel = i == confirm.selected;
-        let row_bg = if is_sel { Color::DarkGray } else { Color::Black };
-        let row_style = if is_sel {
-            Style::default()
-                .bg(row_bg)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().bg(row_bg).fg(Color::Gray)
-        };
-        let marker = if is_sel { " ▸ " } else { "   " };
-        lines.push(
-            Line::from(vec![
-                Span::styled(marker, Style::default().bg(row_bg).fg(Color::Cyan)),
-                Span::styled(opt.label.clone(), row_style),
-            ])
-            .style(row_style),
-        );
-    }
-
-    lines.push(
-        Line::from(Span::styled(
-            " ↑↓ select · Enter confirm · Esc cancel",
-            Style::default().fg(Color::DarkGray),
-        ))
-        .style(Style::default().bg(Color::Black)),
-    );
-
-    frame.render_widget(Paragraph::new(lines), modal_area);
+    let cursor_x = (inner.x + filter_prefix.len() as u16 + cursor_col as u16)
+        .min(inner.x + inner.width.saturating_sub(1));
+    frame.set_cursor_position(Position::new(cursor_x, inner.y));
 }

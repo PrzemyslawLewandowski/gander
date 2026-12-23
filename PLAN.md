@@ -70,15 +70,17 @@ flowchart LR
      - `/decline [alias]` — decline an incoming screen-share offer
      - `/stop` — cancel outgoing share ring, stop sharing, or end peer's screen share
      - `/pick-screen` — clear saved Wayland screen selection and re-prompt picker
-     - `/quality <low|auto|high>` — adjust share bitrate quality multiplier (`0.5×` / `1.0×` / `1.5×`, bidirectional)
-     - `/fps <15|30|60|auto>` — adjust share framerate for the session (bidirectional; seamless TX worker restart)
+     - `/quality [low|auto|high]` — adjust share bitrate quality multiplier (`0.5×` / `1.0×` / `1.5×`, bidirectional; opens interactive option picker with live bitrate estimates when omitted)
+     - `/fps [15|30|60|auto]` — adjust share framerate for the session (bidirectional; seamless TX worker restart; opens option picker when omitted)
+     - `/theme [auto|nordic-dark|nordic-light|ansi|high-contrast]` — switch color theme persisted under `[tui]` in `config.toml` (opens live-preview picker when omitted; `Esc` reverts)
+     - `/settings` — open interactive `[video]` & `[tui]` settings toggle/cycle modal (persists automatically to `config.toml`, including live status-bar bitrate toggle)
      - `/id` — display and copy local `EndpointId`
-     - `/add <id> [alias]` — add a contact by `EndpointId` and connect live
-     - `/invite [alias] [email]` / `/invite list` / `/invite revoke <id>` — mint single-use 7-day `gander://invite/...` tokens (BLAKE3 hashed on disk, 1-step auto-accept on sender, copies snippet to clipboard, opens `mailto:` draft if email provided)
+     - `/add [id] [alias]` — add a contact by `EndpointId` and connect live (opens inline validation form when omitted)
+     - `/invite [alias] [email]` / `/invite list` / `/invite revoke <id>` — mint single-use 7-day `gander://invite/...` tokens (BLAKE3 hashed on disk, 1-step auto-accept on sender, copies snippet to clipboard, opens `mailto:` draft if email provided; opens inline form when omitted)
      - `/join <gander://invite/...>` — join a peer via a single-use invite URI
      - `/register-handler` / `/unregister-handler` — register/remove the user-scoped OS `gander://` URI handler (clicked email links always prompt for confirmation in the TUI before adding)
      - `/name [your_name|clear]` — view, set, or clear your self-advertised display name
-     - `/rename [old] <new>` — rename active contact (or specify old & new alias); local alias always wins over peer-advertised names
+     - `/rename [old] [new]` — rename active contact (or specify old & new alias; opens inline form when omitted; local alias always wins over peer-advertised names)
      - `/accept [alias]` / `/reject` — accept or session-mute pending contact requests (bounded inbox of 20 surfaced at top of `/to` with interactive action modal)
      - `/block [contact|id]` / `/unblock [id]` / `/blocked` — manage persistent QUIC-level blocklist
      - `/remove [contact]` — remove a contact with an interactive bottom confirmation modal (`Keep history` / `Delete history` / `Cancel`)
@@ -110,7 +112,7 @@ flowchart LR
 ### `crates/core` (`gander-core`)
 - `src/bitrate.rs` — `TransportPath`, `QualityPreset`, `BitrateInput`, `BitratePlan`, `compute_bitrate`, `gop_size_for_fps`.
 - `src/paths.rs` — `~/.config/gander/...` & `~/.local/share/gander/chats/<endpoint_id>.jsonl` (Unix) or `%APPDATA%\gander` & `%LOCALAPPDATA%\gander\chats\<endpoint_id>.jsonl` (Windows), plus runtime UDS / Named Pipe path.
-- `src/config.rs` — Multi-contact `AppConfig` (`display_name`, `active_contact`, `blocked_peers`, `[[contacts]]`, drops & recreates fresh default template if missing/incompatible), `VideoConfig`, `secret.key` load/generate.
+- `src/config.rs` — Multi-contact `AppConfig` (`display_name`, `active_contact`, `blocked_peers`, `[[contacts]]`, drops & recreates fresh default template if missing/incompatible), `VideoConfig`, `TuiConfig` (`ThemeName`, `show_live_bitrate`), `secret.key` load/generate.
 - `src/codec.rs` — `Codec`, `CodecChoice`, `Capabilities`, directional `negotiate`, `missing_hw_warning`.
 - `src/storage.rs` — per-contact append-only JSONL `ChatStore::open_for_peer` + `delete_peer_history` + UUIDv7 + `Outbox` reconstruction + deduplication + `Ack`.
 - `src/protocol.rs` — `ALPN = b"gander/2"`, `PeerHello`, `ControlMessage` (including `OfferShare`/`AcceptShare`/`DeclineShare`), bounded unauthenticated hello reader, binary `VideoFrame` stream & datagram framing.
@@ -122,8 +124,9 @@ flowchart LR
 ### `crates/tui` (`gander-tui`, binary `gander`)
 - `src/main.rs` — CLI (`--id`, `--add`, `--contacts`, `--invite`, `--join`, `--register-handler`, `--unregister-handler`, positional `gander://invite/...` handoff, `--headless`) + TUI bootstrap.
 - `src/app.rs` — event loop (`crossterm` + `P2pNode` + `VideoWorkerManager` + `ControlIpcServer`), per-contact `ContactViewState` & drafts, `/to` & `/unread` switching, contact lifecycle, call-style screen-share state machine & `active_video_peer` isolation, `WorkerStats` / `/stats` reporting, invite commands & confirmation gate.
-- `src/modal.rs` — shared `agy`-style bottom-anchored modal primitives (`ContactPickerState` with fuzzy subsequence scoring & urgency sort, `ConfirmModalState`).
-- `src/ui.rs` — minimalist 4-row `ratatui` layout with zero-extra-row background badges, `● alias > ` prompt, padded alias columns, inline `/` matcher, and bottom modals.
+- `src/ds/` — TUI controls design system: semantic `Theme` presets (`NordicDark`, `NordicLight`, `Ansi` fallback, `HighContrast`), `TextInputState` (UTF-8 + word editing + horizontal scroll), responsive bottom-anchored rounded-card `ModalFrame` with symbol keycap hints, tinted `Badge` pills (with ANSI bracket fallback), `SelectableListState`, `OptionPickerState`, `ConfirmDialogState`, `ToggleListState`, and inline `FormModalState`.
+- `src/modal.rs` — domain modal wrappers (`ContactPickerState` with fuzzy subsequence scoring & urgency sort, `ConfirmModalState`, `DomainOptionPicker`, `DomainFormModal`, `ActiveModal`).
+- `src/ui.rs` — theme-driven 4-row `ratatui` layout with tinted pill badges (plus optional live 1s bitrate), `● alias › ` prompt, padded alias columns, rounded-card `/` matcher, and bottom-anchored modal controls.
 - `src/platform.rs` — clipboard (`wl-copy`/`pbcopy`/Win32), titled focus-aware notifications (`gander · <alias>`), RFC 6068 `mailto:` launcher, and Linux/macOS/Windows `gander://` URI handler registration.
 - `src/worker.rs` — `--probe` runner + single active `gander-video-worker` UDS/Named Pipe lifecycle manager.
 

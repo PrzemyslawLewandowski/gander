@@ -1,7 +1,14 @@
 use crate::commands::{ParsedCommand, SlashCommand, matching_commands, parse_command};
+use crate::ds::ControlOutcome;
+use crate::ds::chrome::ModalIntent;
+use crate::ds::form::{FormField, FormModalState};
+use crate::ds::option_picker::{OptionItem, OptionPickerState};
+use crate::ds::text_input::TextInputState;
+use crate::ds::theme::Theme;
+use crate::ds::toggle_list::{ToggleEvent, ToggleListState, ToggleRow, ToggleRowKind};
 use crate::modal::{
-    ActiveModal, ConfirmAction, ConfirmModalState, ConfirmOption, ContactPickerState, PickerEntry,
-    PickerPurpose, fuzzy_score,
+    ActiveModal, ConfirmAction, ConfirmModalState, ConfirmOption, ContactPickerState,
+    DomainFormModal, DomainOptionPicker, FormPurpose, PickerEntry, PickerPurpose, fuzzy_score,
 };
 use crate::platform::{
     build_invite_snippet, copy_to_clipboard, extract_copy_target, open_mailto,
@@ -19,11 +26,13 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use gander_core::EndpointId;
-use gander_core::bitrate::{MAX_USER_FPS, MIN_USER_FPS, QualityPreset, TransportPath};
+use gander_core::bitrate::{
+    BitrateInput, MAX_USER_FPS, MIN_USER_FPS, QualityPreset, TransportPath, compute_bitrate,
+};
 use gander_core::codec::{
     Capabilities, Codec, CodecChoice, NegotiatedCodecs, missing_hw_warning, negotiate,
 };
-use gander_core::config::{AppConfig, load_or_create_secret_key};
+use gander_core::config::{AppConfig, ThemeName, load_or_create_secret_key};
 use gander_core::control_ipc::{ControlIpcRequest, ControlIpcServer};
 use gander_core::invite::{
     DEFAULT_INVITE_TTL_SECS, SharedInviteStore, decode_invite_uri, drain_pending_uri_invites,
@@ -182,8 +191,8 @@ pub struct App {
     pub pending_requests: Vec<PendingRequest>,
     pub session_rejected: HashSet<EndpointId>,
     pub modal: ActiveModal,
-    pub input: String,
-    pub cursor: usize,
+    pub input: TextInputState,
+    pub theme: Theme,
     pub terminal_focused: bool,
     pub cmd_selected: usize,
     pub cmd_popup_dismissed: bool,
@@ -293,7 +302,24 @@ impl App {
         if self.modal.is_open() || self.cmd_popup_dismissed {
             return Vec::new();
         }
-        matching_commands(&self.input)
+        matching_commands(self.input.value())
+    }
+
+    pub fn active_live_bitrate_label(&self) -> Option<String> {
+        let pid = self.active_video_peer?;
+        let stats = self.p2p.stats(pid);
+        let kbps = match self.worker.mode() {
+            ShareMode::Sharing => stats.tx_kbps,
+            ShareMode::Viewing => stats.rx_kbps,
+            ShareMode::Idle => return None,
+        };
+        if kbps >= 1000.0 {
+            Some(format!("{:.1} Mb/s", kbps / 1000.0))
+        } else if kbps > 0.0 {
+            Some(format!("{kbps:.0} kbps"))
+        } else {
+            None
+        }
     }
 
     pub fn active_toast(&self) -> Option<&str> {
@@ -388,19 +414,18 @@ impl App {
         // Stash current unsent draft on the outgoing contact.
         if let Some(prev_id) = self.active_contact {
             if let Some(prev) = self.contacts.get_mut(&prev_id) {
-                prev.draft = std::mem::take(&mut self.input);
-                prev.draft_cursor = self.cursor;
+                prev.draft = std::mem::take(&mut self.input.value);
+                prev.draft_cursor = self.input.cursor();
             }
             self.previous_contact = Some(prev_id);
-        } else {
-            self.input.clear();
         }
-        self.cursor = 0;
+        self.input.clear();
 
         self.active_contact = Some(peer_id);
         if let Some(next) = self.contacts.get_mut(&peer_id) {
-            self.input = std::mem::take(&mut next.draft);
-            self.cursor = next.draft_cursor.min(self.input.len());
+            let draft = std::mem::take(&mut next.draft);
+            let draft_cursor = next.draft_cursor;
+            self.input.set_value_and_cursor(draft, draft_cursor);
             next.draft_cursor = 0;
             next.unread_count = 0;
         }
@@ -756,7 +781,6 @@ impl App {
         if self.active_contact == Some(peer_id) {
             self.active_contact = None;
             self.input.clear();
-            self.cursor = 0;
             if let Some(next_id) = self
                 .config
                 .active_contact_id()
@@ -835,7 +859,6 @@ impl App {
         if self.active_contact == Some(peer_id) {
             self.active_contact = None;
             self.input.clear();
-            self.cursor = 0;
             if let Some(next_id) = self
                 .config
                 .active_contact_id()
@@ -925,7 +948,6 @@ impl App {
                 }
                 KeyCode::Char('u') => {
                     self.input.clear();
-                    self.cursor = 0;
                     self.cmd_popup_dismissed = false;
                     self.cmd_selected = 0;
                     return;
@@ -943,7 +965,6 @@ impl App {
                     self.cmd_popup_dismissed = true;
                 } else if !self.input.is_empty() {
                     self.input.clear();
-                    self.cursor = 0;
                 }
             }
             KeyCode::Up => {
@@ -976,12 +997,12 @@ impl App {
             }
             KeyCode::Tab if popup_open => {
                 if let Some(cmd) = matches.get(self.cmd_selected) {
-                    self.input = if cmd.needs_arg {
+                    let text = if cmd.needs_arg {
                         format!("{} ", cmd.name)
                     } else {
                         cmd.name.to_string()
                     };
-                    self.cursor = self.input.len();
+                    self.input.set_value(text);
                     self.cmd_selected = 0;
                     self.cmd_popup_dismissed = !cmd.needs_arg;
                 }
@@ -991,155 +1012,179 @@ impl App {
                     && let Some(cmd) = matches.get(self.cmd_selected)
                 {
                     if cmd.needs_arg {
-                        self.input = format!("{} ", cmd.name);
-                        self.cursor = self.input.len();
+                        self.input.set_value(format!("{} ", cmd.name));
                         self.cmd_selected = 0;
                         return;
                     }
                     let cmd_str = cmd.name.to_string();
                     self.input.clear();
-                    self.cursor = 0;
                     self.cmd_selected = 0;
                     self.cmd_popup_dismissed = false;
                     self.execute_input(&cmd_str).await;
                     return;
                 }
 
-                let line = std::mem::take(&mut self.input);
-                self.cursor = 0;
+                let line = std::mem::take(&mut self.input.value);
+                self.input.cursor = 0;
                 self.cmd_selected = 0;
                 self.cmd_popup_dismissed = false;
                 self.execute_input(&line).await;
             }
-            KeyCode::Backspace => {
-                if self.cursor > 0 {
-                    let prev = prev_char_boundary(&self.input, self.cursor);
-                    self.input.drain(prev..self.cursor);
-                    self.cursor = prev;
+            _ => {
+                if self.input.handle_key(key) {
                     self.on_input_changed();
                 }
             }
-            KeyCode::Delete => {
-                if self.cursor < self.input.len() {
-                    let next = next_char_boundary(&self.input, self.cursor);
-                    self.input.drain(self.cursor..next);
-                    self.on_input_changed();
-                }
-            }
-            KeyCode::Left => {
-                self.cursor = prev_char_boundary(&self.input, self.cursor);
-            }
-            KeyCode::Right => {
-                self.cursor = next_char_boundary(&self.input, self.cursor);
-            }
-            KeyCode::Home => {
-                self.cursor = 0;
-            }
-            KeyCode::End => {
-                self.cursor = self.input.len();
-            }
-            KeyCode::Char(c) => {
-                self.input.insert(self.cursor, c);
-                self.cursor += c.len_utf8();
-                self.on_input_changed();
-            }
-            _ => {}
         }
     }
 
     async fn handle_modal_key(&mut self, key: KeyEvent) {
         match &mut self.modal {
             ActiveModal::None => {}
-            ActiveModal::ContactPicker(picker) => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
-                    picker.clear_query();
-                    return;
-                }
-                match key.code {
-                    KeyCode::Esc => {
-                        self.modal = ActiveModal::None;
-                    }
-                    KeyCode::Up => picker.move_up(),
-                    KeyCode::Down => picker.move_down(),
-                    KeyCode::Left => picker.move_left(),
-                    KeyCode::Right => picker.move_right(),
-                    KeyCode::Backspace => picker.backspace(),
-                    KeyCode::Delete => picker.delete(),
-                    KeyCode::Enter => {
-                        let purpose = picker.purpose.clone();
-                        let chosen = picker.selected_entry().cloned();
-                        self.modal = ActiveModal::None;
-                        if let Some(entry) = chosen {
-                            match (purpose, entry) {
-                                (
-                                    PickerPurpose::SwitchChat,
-                                    PickerEntry::Contact { peer_id, .. },
-                                ) => {
-                                    self.switch_to_contact(peer_id);
-                                }
-                                (
-                                    PickerPurpose::SwitchChat,
-                                    PickerEntry::PendingRequest {
-                                        peer_id,
-                                        advertised_name,
-                                        ..
-                                    },
-                                ) => {
-                                    self.open_request_action_modal(peer_id, advertised_name);
-                                }
-                                (
-                                    PickerPurpose::AcceptRequest { preferred_alias },
-                                    PickerEntry::PendingRequest {
-                                        peer_id,
-                                        advertised_name,
-                                        ..
-                                    },
-                                ) => {
-                                    let alias = preferred_alias
-                                        .as_deref()
-                                        .or(advertised_name.as_deref());
-                                    self.pair_peer(peer_id, alias);
-                                }
-                                (
-                                    PickerPurpose::RejectRequest,
-                                    PickerEntry::PendingRequest { peer_id, .. },
-                                ) => {
-                                    self.reject_pending_request(peer_id);
-                                }
-                                (
-                                    PickerPurpose::RemoveContact,
-                                    PickerEntry::Contact { peer_id, .. },
-                                ) => {
-                                    self.open_remove_confirm_modal(peer_id);
-                                }
-                                (
-                                    PickerPurpose::UnblockPeer,
-                                    PickerEntry::BlockedPeer { peer_id },
-                                ) => {
-                                    self.unblock_peer_now(peer_id);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    KeyCode::Char(c) => picker.insert_char(c),
-                    _ => {}
-                }
-            }
-            ActiveModal::Confirm(confirm) => match key.code {
+            ActiveModal::ContactPicker(picker) => match key.code {
                 KeyCode::Esc => {
                     self.modal = ActiveModal::None;
                 }
-                KeyCode::Up => confirm.move_up(),
-                KeyCode::Down => confirm.move_down(),
+                KeyCode::Up => picker.move_up(),
+                KeyCode::Down => picker.move_down(),
                 KeyCode::Enter => {
-                    let action = confirm.selected_action();
+                    let purpose = picker.purpose.clone();
+                    let chosen = picker.selected_entry().cloned();
                     self.modal = ActiveModal::None;
-                    if let Some(act) = action {
-                        self.execute_confirm_action(act).await;
+                    if let Some(entry) = chosen {
+                        match (purpose, entry) {
+                            (
+                                PickerPurpose::SwitchChat,
+                                PickerEntry::Contact { peer_id, .. },
+                            ) => {
+                                self.switch_to_contact(peer_id);
+                            }
+                            (
+                                PickerPurpose::SwitchChat,
+                                PickerEntry::PendingRequest {
+                                    peer_id,
+                                    advertised_name,
+                                    ..
+                                },
+                            ) => {
+                                self.open_request_action_modal(peer_id, advertised_name);
+                            }
+                            (
+                                PickerPurpose::AcceptRequest { preferred_alias },
+                                PickerEntry::PendingRequest {
+                                    peer_id,
+                                    advertised_name,
+                                    ..
+                                },
+                            ) => {
+                                let alias = preferred_alias
+                                    .as_deref()
+                                    .or(advertised_name.as_deref());
+                                self.pair_peer(peer_id, alias);
+                            }
+                            (
+                                PickerPurpose::RejectRequest,
+                                PickerEntry::PendingRequest { peer_id, .. },
+                            ) => {
+                                self.reject_pending_request(peer_id);
+                            }
+                            (
+                                PickerPurpose::RemoveContact,
+                                PickerEntry::Contact { peer_id, .. },
+                            ) => {
+                                self.open_remove_confirm_modal(peer_id);
+                            }
+                            (
+                                PickerPurpose::UnblockPeer,
+                                PickerEntry::BlockedPeer { peer_id },
+                            ) => {
+                                self.unblock_peer_now(peer_id);
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                _ => {}
+                _ => {
+                    picker.handle_input_key(key);
+                }
+            },
+            ActiveModal::Confirm(confirm) => match confirm.handle_key(key) {
+                ControlOutcome::Consumed => {}
+                ControlOutcome::Cancelled => {
+                    self.modal = ActiveModal::None;
+                }
+                ControlOutcome::Submitted(act) => {
+                    self.modal = ActiveModal::None;
+                    self.execute_confirm_action(act).await;
+                }
+            },
+            ActiveModal::OptionPicker(opt) => match opt {
+                DomainOptionPicker::Quality(state) => match state.handle_key(key) {
+                    ControlOutcome::Consumed => {}
+                    ControlOutcome::Cancelled => {
+                        self.modal = ActiveModal::None;
+                    }
+                    ControlOutcome::Submitted(idx) => {
+                        let preset = state.items.get(idx).map(|it| it.value);
+                        self.modal = ActiveModal::None;
+                        if let Some(p) = preset {
+                            self.handle_quality_command(p.as_str()).await;
+                        }
+                    }
+                },
+                DomainOptionPicker::Fps(state) => match state.handle_key(key) {
+                    ControlOutcome::Consumed => {}
+                    ControlOutcome::Cancelled => {
+                        self.modal = ActiveModal::None;
+                    }
+                    ControlOutcome::Submitted(idx) => {
+                        let fps_opt = state.items.get(idx).map(|it| it.value);
+                        self.modal = ActiveModal::None;
+                        if let Some(fps) = fps_opt {
+                            let arg = fps
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "auto".to_string());
+                            self.handle_fps_command(&arg).await;
+                        }
+                    }
+                },
+                DomainOptionPicker::Theme { original, state } => match state.handle_key(key) {
+                    ControlOutcome::Consumed => {
+                        if let Some(item) = state.selected_item() {
+                            self.theme = Theme::from_config(item.value);
+                        }
+                    }
+                    ControlOutcome::Cancelled => {
+                        let orig = *original;
+                        self.modal = ActiveModal::None;
+                        self.theme = Theme::from_config(orig);
+                    }
+                    ControlOutcome::Submitted(idx) => {
+                        let chosen = state.items.get(idx).map(|it| it.value);
+                        self.modal = ActiveModal::None;
+                        if let Some(name) = chosen {
+                            self.apply_theme_choice(name);
+                        }
+                    }
+                },
+            },
+            ActiveModal::Settings(settings) => match settings.handle_key(key) {
+                ToggleEvent::Consumed => {}
+                ToggleEvent::Closed => {
+                    self.modal = ActiveModal::None;
+                }
+                ToggleEvent::Changed(id) => {
+                    self.apply_settings_change(id);
+                }
+            },
+            ActiveModal::Form(form) => match form.state.handle_key(key) {
+                ControlOutcome::Consumed => {}
+                ControlOutcome::Cancelled => {
+                    self.modal = ActiveModal::None;
+                }
+                ControlOutcome::Submitted(values) => {
+                    self.submit_domain_form(values).await;
+                }
             },
         }
     }
@@ -1180,7 +1225,7 @@ impl App {
 
     fn on_input_changed(&mut self) {
         self.cmd_popup_dismissed = false;
-        let len = matching_commands(&self.input).len();
+        let len = matching_commands(self.input.value()).len();
         if len == 0 || self.cmd_selected >= len {
             self.cmd_selected = 0;
         }
@@ -1203,6 +1248,8 @@ impl App {
                 ParsedCommand::PickScreen => self.pick_screen().await,
                 ParsedCommand::Quality(arg) => self.handle_quality_command(arg).await,
                 ParsedCommand::Fps(arg) => self.handle_fps_command(arg).await,
+                ParsedCommand::Theme(arg) => self.handle_theme_command(arg),
+                ParsedCommand::Settings => self.open_settings_modal(),
                 ParsedCommand::Id => {
                     let id = self.p2p.local_id().to_string();
                     self.push_notice(NoticeLevel::Info, format!("Local EndpointId: {id}"));
@@ -1212,9 +1259,13 @@ impl App {
                     self.set_active_scroll_from_bottom(0);
                 }
                 ParsedCommand::Add(arg) => {
+                    if arg.is_empty() {
+                        self.open_add_form();
+                        return;
+                    }
                     let mut tokens = arg.split_whitespace();
                     let Some(id_str) = tokens.next() else {
-                        self.push_notice(NoticeLevel::Error, "Usage: /add <endpoint_id> [alias]");
+                        self.open_add_form();
                         return;
                     };
                     let alias = tokens.next();
@@ -1229,7 +1280,13 @@ impl App {
                     }
                     self.set_active_scroll_from_bottom(0);
                 }
-                ParsedCommand::Invite(arg) => self.handle_invite_command(arg).await,
+                ParsedCommand::Invite(arg) => {
+                    if arg.is_empty() {
+                        self.open_invite_form();
+                    } else {
+                        self.handle_invite_command(arg).await;
+                    }
+                }
                 ParsedCommand::Join(arg) => {
                     if arg.is_empty() {
                         self.push_notice(
@@ -1423,7 +1480,7 @@ impl App {
                 ParsedCommand::Help => {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "Commands: /to [name|-], /unread, /add <id> [alias], /invite [alias] [email] | list | revoke <id>, /join <uri>, /register-handler, /unregister-handler, /name [name|clear], /rename [old] <new>, /accept [alias], /reject, /block [contact|id], /unblock [id], /blocked, /remove [contact], /share, /view [alias], /decline [alias], /stop, /pick-screen, /quality <low|auto|high>, /fps <15|30|60|auto>, /id, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
+                        "Commands: /to [name|-], /unread, /add [id] [alias], /invite [alias] [email] | list | revoke <id>, /join <uri>, /register-handler, /unregister-handler, /name [name|clear], /rename [old] [new], /accept [alias], /reject, /block [contact|id], /unblock [id], /blocked, /remove [contact], /share, /view [alias], /decline [alias], /stop, /pick-screen, /quality [low|auto|high], /fps [15|30|60|auto], /theme [auto|nordic-dark|nordic-light|ansi|high-contrast], /settings, /id, /copy, /stats, /help, /quit\nShortcuts: Enter (send) | Ctrl+S (share) | Ctrl+Y (copy latest/URL) | Up/Down/PgUp/PgDn (scroll) | Ctrl+Q (quit)",
                     );
                     self.set_active_scroll_from_bottom(0);
                 }
@@ -1549,6 +1606,10 @@ impl App {
             }
         }
 
+        self.create_invite_now(alias, email).await;
+    }
+
+    async fn create_invite_now(&mut self, alias: Option<&str>, email: Option<&str>) {
         let local_id = self.p2p.local_id();
         let display_name = self.config.display_name.clone();
         match self.invites.create_invite(
@@ -1787,6 +1848,10 @@ impl App {
     }
 
     fn handle_rename_command(&mut self, arg: &str) {
+        if arg.trim().is_empty() {
+            self.open_rename_form();
+            return;
+        }
         let tokens: Vec<&str> = arg.split_whitespace().collect();
         let (target_id, new_alias) = match tokens.as_slice() {
             [new_alias] => {
@@ -2438,7 +2503,8 @@ impl App {
         let matches = matches!(
             &self.modal,
             ActiveModal::Confirm(c)
-                if c.options
+                if c.dialog
+                    .options
                     .iter()
                     .any(|o| o.action == ConfirmAction::AcceptShareOffer(peer_id))
         );
@@ -2525,14 +2591,7 @@ impl App {
 
     async fn handle_quality_command(&mut self, arg: &str) {
         if arg.is_empty() {
-            self.push_notice(
-                NoticeLevel::Info,
-                format!(
-                    "Current share quality: {} (use /quality low|auto|high).",
-                    self.session_quality
-                ),
-            );
-            self.set_active_scroll_from_bottom(0);
+            self.open_quality_picker();
             return;
         }
 
@@ -2584,6 +2643,440 @@ impl App {
         self.set_active_scroll_from_bottom(0);
     }
 
+    fn open_quality_picker(&mut self) {
+        let (width, height, fps) = if let Some(info) = &self.tx_stream_info {
+            (info.width, info.height, info.fps)
+        } else {
+            (1920, 1080, self.config.video.fps)
+        };
+        let codec = self
+            .active_codecs()
+            .tx
+            .unwrap_or_else(|| CodecChoice::hw(Codec::Hevc));
+        let path = match self.active_conn_state() {
+            ConnState::Relay => TransportPath::Relay,
+            _ => TransportPath::DirectP2p,
+        };
+        let presets = [QualityPreset::Low, QualityPreset::Auto, QualityPreset::High];
+        let items = presets
+            .iter()
+            .map(|&preset| {
+                let plan = compute_bitrate(BitrateInput {
+                    width,
+                    height,
+                    fps,
+                    codec,
+                    path,
+                    quality: preset,
+                });
+                let kbps = plan.target_kbps;
+                let meta = if kbps >= 1000 {
+                    format!("{:.1} Mb/s", kbps as f64 / 1000.0)
+                } else {
+                    format!("{kbps} kbps")
+                };
+                let desc = match preset {
+                    QualityPreset::Low => "Battery & relay friendly",
+                    QualityPreset::Auto => "Adaptive to resolution, FPS & path",
+                    QualityPreset::High => "Crisp text & UI detail",
+                };
+                OptionItem {
+                    value: preset,
+                    label: preset.as_str().to_string(),
+                    meta: Some(meta),
+                    description: desc.to_string(),
+                }
+            })
+            .collect();
+        let current = presets.iter().position(|&p| p == self.session_quality);
+        self.modal = ActiveModal::OptionPicker(DomainOptionPicker::Quality(OptionPickerState::new(
+            "Share Quality",
+            ModalIntent::Media,
+            items,
+            current,
+        )));
+    }
+
+    fn open_fps_picker(&mut self) {
+        let choices: [Option<u32>; 5] = [None, Some(15), Some(30), Some(60), Some(120)];
+        let items = choices
+            .iter()
+            .map(|&fps| {
+                let (label, desc) = match fps {
+                    None => (
+                        "auto".to_string(),
+                        format!(
+                            "Default ({} fps HW / {} fps SW)",
+                            self.config.video.fps, self.config.video.sw_fps
+                        ),
+                    ),
+                    Some(15) => ("15".to_string(), "Low bandwidth / static slides".to_string()),
+                    Some(30) => ("30".to_string(), "Balanced desktop sharing".to_string()),
+                    Some(60) => ("60".to_string(), "Smooth motion & video".to_string()),
+                    Some(120) => ("120".to_string(), "High-refresh capture".to_string()),
+                    Some(n) => (n.to_string(), String::new()),
+                };
+                OptionItem {
+                    value: fps,
+                    label,
+                    meta: fps.map(|n| format!("{n} fps")),
+                    description: desc,
+                }
+            })
+            .collect();
+        let current = choices.iter().position(|&c| c == self.session_fps);
+        self.modal = ActiveModal::OptionPicker(DomainOptionPicker::Fps(OptionPickerState::new(
+            "Share Framerate",
+            ModalIntent::Media,
+            items,
+            current,
+        )));
+    }
+
+    fn handle_theme_command(&mut self, arg: &str) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            let items = ThemeName::ALL
+                .iter()
+                .map(|&name| OptionItem {
+                    value: name,
+                    label: name.to_string(),
+                    meta: None,
+                    description: name.description().to_string(),
+                })
+                .collect();
+            let current = ThemeName::ALL
+                .iter()
+                .position(|&n| n == self.config.tui.theme);
+            self.modal = ActiveModal::OptionPicker(DomainOptionPicker::Theme {
+                original: self.config.tui.theme,
+                state: OptionPickerState::new("Color Theme", ModalIntent::Navigation, items, current),
+            });
+            return;
+        }
+
+        match ThemeName::from_str(trimmed) {
+            Ok(name) => self.apply_theme_choice(name),
+            Err(e) => {
+                self.push_notice(NoticeLevel::Error, e.to_string());
+                self.set_active_scroll_from_bottom(0);
+            }
+        }
+    }
+
+    fn apply_theme_choice(&mut self, name: ThemeName) {
+        self.config.tui.theme = name;
+        self.theme = Theme::from_config(name);
+        if let Err(e) = self.config.save(&self.paths) {
+            self.push_notice(NoticeLevel::Error, format!("Failed saving theme: {e}"));
+        } else {
+            self.push_notice(NoticeLevel::Info, format!("Theme set to {name}."));
+            self.set_toast(format!("Theme: {name}"));
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    fn open_settings_modal(&mut self) {
+        let fps_options = ["15 fps", "24 fps", "30 fps", "60 fps", "120 fps"];
+        let fps_idx = match self.config.video.fps {
+            15 => 0,
+            24 => 1,
+            30 => 2,
+            60 => 3,
+            120 => 4,
+            _ => 2,
+        };
+        let sw_thread_options = ["auto", "2", "4", "6", "8"];
+        let sw_thread_idx = match self.config.video.sw_decode_threads {
+            2 => 1,
+            4 => 2,
+            6 => 3,
+            8 => 4,
+            _ => 0,
+        };
+        let theme_options: Vec<String> = ThemeName::ALL.iter().map(|t| t.to_string()).collect();
+        let theme_idx = ThemeName::ALL
+            .iter()
+            .position(|&t| t == self.config.tui.theme)
+            .unwrap_or(0);
+
+        let rows = vec![
+            ToggleRow {
+                id: "video_fps",
+                section: Some("Video"),
+                label: "Default FPS".into(),
+                description: "Target capture rate".into(),
+                kind: ToggleRowKind::Cycle {
+                    options: fps_options.iter().map(|s| (*s).to_string()).collect(),
+                    index: fps_idx,
+                },
+            },
+            ToggleRow {
+                id: "allow_sw_fallback",
+                section: None,
+                label: "SW fallback".into(),
+                description: "Allow software x264/OpenH264".into(),
+                kind: ToggleRowKind::Bool {
+                    value: self.config.video.allow_sw_fallback,
+                },
+            },
+            ToggleRow {
+                id: "sw_decode_threads",
+                section: None,
+                label: "SW decode threads".into(),
+                description: "CPU threads for avdec_h264".into(),
+                kind: ToggleRowKind::Cycle {
+                    options: sw_thread_options.iter().map(|s| (*s).to_string()).collect(),
+                    index: sw_thread_idx,
+                },
+            },
+            ToggleRow {
+                id: "tui_theme",
+                section: Some("Interface"),
+                label: "Theme".into(),
+                description: "TUI color palette".into(),
+                kind: ToggleRowKind::Cycle {
+                    options: theme_options,
+                    index: theme_idx,
+                },
+            },
+            ToggleRow {
+                id: "show_live_bitrate",
+                section: None,
+                label: "Live bitrate".into(),
+                description: "Show 1s kbps in status bar".into(),
+                kind: ToggleRowKind::Bool {
+                    value: self.config.tui.show_live_bitrate,
+                },
+            },
+        ];
+
+        self.modal = ActiveModal::Settings(ToggleListState::new(
+            "Settings",
+            Some("saved automatically".into()),
+            rows,
+        ));
+    }
+
+    fn apply_settings_change(&mut self, id: &'static str) {
+        let ActiveModal::Settings(settings) = &self.modal else {
+            return;
+        };
+        match id {
+            "video_fps" => {
+                if let Some(val) = settings.row_cycle_value(id)
+                    && let Some(num_str) = val.split_whitespace().next()
+                    && let Ok(fps) = num_str.parse::<u32>()
+                {
+                    self.config.video.fps = fps;
+                }
+            }
+            "allow_sw_fallback" => {
+                if let Some(v) = settings.row_bool(id) {
+                    self.config.video.allow_sw_fallback = v;
+                }
+            }
+            "sw_decode_threads" => {
+                if let Some(val) = settings.row_cycle_value(id) {
+                    self.config.video.sw_decode_threads = if val == "auto" {
+                        0
+                    } else {
+                        val.parse::<u32>().unwrap_or(0)
+                    };
+                }
+            }
+            "tui_theme" => {
+                if let Some(val) = settings.row_cycle_value(id)
+                    && let Ok(name) = ThemeName::from_str(val)
+                {
+                    self.config.tui.theme = name;
+                    self.theme = Theme::from_config(name);
+                }
+            }
+            "show_live_bitrate" => {
+                if let Some(v) = settings.row_bool(id) {
+                    self.config.tui.show_live_bitrate = v;
+                }
+            }
+            _ => {}
+        }
+
+        if let Err(e) = self.config.save(&self.paths) {
+            self.push_notice(NoticeLevel::Error, format!("Failed saving settings: {e}"));
+        } else {
+            self.set_toast("Settings saved");
+        }
+    }
+
+    fn open_add_form(&mut self) {
+        self.modal = ActiveModal::Form(DomainFormModal {
+            purpose: FormPurpose::AddContact,
+            state: FormModalState::new(
+                "Add Contact",
+                None,
+                vec![
+                    FormField {
+                        id: "endpoint_id",
+                        label: "Endpoint ID".into(),
+                        required: true,
+                        input: TextInputState::with_placeholder("paste iroh EndpointId"),
+                    },
+                    FormField {
+                        id: "alias",
+                        label: "Alias".into(),
+                        required: false,
+                        input: TextInputState::with_placeholder("optional nickname"),
+                    },
+                ],
+                "Save",
+            ),
+        });
+    }
+
+    fn open_rename_form(&mut self) {
+        let Some(peer_id) = self.active_contact else {
+            self.push_notice(
+                NoticeLevel::Error,
+                "No active contact. Usage: /rename <old_alias> <new_alias>",
+            );
+            return;
+        };
+        let current = self.contact_alias(peer_id);
+        self.modal = ActiveModal::Form(DomainFormModal {
+            purpose: FormPurpose::RenameContact { peer_id },
+            state: FormModalState::new(
+                "Rename Contact",
+                Some(current.clone()),
+                vec![FormField {
+                    id: "alias",
+                    label: "New Alias".into(),
+                    required: true,
+                    input: TextInputState::with_value(current),
+                }],
+                "Rename",
+            ),
+        });
+    }
+
+    fn open_invite_form(&mut self) {
+        self.modal = ActiveModal::Form(DomainFormModal {
+            purpose: FormPurpose::Invite,
+            state: FormModalState::new(
+                "Create Invite",
+                Some("single-use URI".into()),
+                vec![
+                    FormField {
+                        id: "alias",
+                        label: "Alias".into(),
+                        required: false,
+                        input: TextInputState::with_placeholder("optional label"),
+                    },
+                    FormField {
+                        id: "email",
+                        label: "Email".into(),
+                        required: false,
+                        input: TextInputState::with_placeholder("optional mailto:"),
+                    },
+                ],
+                "Generate",
+            ),
+        });
+    }
+
+    async fn submit_domain_form(&mut self, values: Vec<(&'static str, String)>) {
+        let purpose = match &self.modal {
+            ActiveModal::Form(f) => f.purpose.clone(),
+            _ => return,
+        };
+
+        let find_val = |key: &str| -> String {
+            values
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default()
+        };
+
+        match purpose {
+            FormPurpose::AddContact => {
+                let id_str = find_val("endpoint_id");
+                let alias = find_val("alias");
+                let peer_id = match EndpointId::from_str(&id_str) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        if let ActiveModal::Form(f) = &mut self.modal {
+                            f.state.set_error(format!("Invalid EndpointId: {e}"));
+                        }
+                        return;
+                    }
+                };
+                let alias_opt = if alias.is_empty() {
+                    None
+                } else if AppConfig::normalize_alias(&alias).is_none() {
+                    if let ActiveModal::Form(f) = &mut self.modal {
+                        f.state
+                            .set_error("Alias must contain at least one letter or digit");
+                    }
+                    return;
+                } else {
+                    Some(alias)
+                };
+                self.modal = ActiveModal::None;
+                self.pair_peer(peer_id, alias_opt.as_deref());
+                self.set_active_scroll_from_bottom(0);
+            }
+            FormPurpose::RenameContact { peer_id } => {
+                let new_alias = find_val("alias");
+                let old_name = self.contact_alias(peer_id);
+                match self.config.rename_contact(&self.paths, peer_id, &new_alias) {
+                    Ok(normalized) => {
+                        self.modal = ActiveModal::None;
+                        if let Some(view) = self.contacts.get_mut(&peer_id) {
+                            view.alias = normalized.clone();
+                        }
+                        self.push_notice_for_peer(
+                            peer_id,
+                            NoticeLevel::Info,
+                            format!("Renamed '{old_name}' to '{normalized}'."),
+                        );
+                        self.set_toast(format!("Renamed to {normalized}"));
+                        self.set_active_scroll_from_bottom(0);
+                    }
+                    Err(e) => {
+                        if let ActiveModal::Form(f) = &mut self.modal {
+                            f.state.set_error(e.to_string());
+                        }
+                    }
+                }
+            }
+            FormPurpose::Invite => {
+                let alias = find_val("alias");
+                let email = find_val("email");
+                if !email.is_empty()
+                    && (!email.contains('@') || email.chars().any(char::is_whitespace))
+                {
+                    if let ActiveModal::Form(f) = &mut self.modal {
+                        f.state
+                            .set_error("Email must contain '@' and no spaces (or leave empty)");
+                    }
+                    return;
+                }
+                let alias_opt = if alias.is_empty() {
+                    None
+                } else {
+                    Some(alias.as_str())
+                };
+                let email_opt = if email.is_empty() {
+                    None
+                } else {
+                    Some(email.as_str())
+                };
+                self.modal = ActiveModal::None;
+                self.create_invite_now(alias_opt, email_opt).await;
+            }
+        }
+    }
+
     fn apply_local_quality(&mut self, preset: QualityPreset, from_peer: bool) {
         self.session_quality = preset;
         let mult = preset.multiplier();
@@ -2612,18 +3105,7 @@ impl App {
 
     async fn handle_fps_command(&mut self, arg: &str) {
         if arg.is_empty() {
-            let desc = match self.session_fps {
-                Some(fps) => format!("{fps} fps (session override)"),
-                None => format!(
-                    "auto ({} fps HW / {} fps SW)",
-                    self.config.video.fps, self.config.video.sw_fps
-                ),
-            };
-            self.push_notice(
-                NoticeLevel::Info,
-                format!("Current share framerate: {desc} (use /fps <15|30|60|auto>)."),
-            );
-            self.set_active_scroll_from_bottom(0);
+            self.open_fps_picker();
             return;
         }
 
@@ -3663,6 +4145,7 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         });
     }
 
+    let theme = Theme::from_config(config.tui.theme);
     let mut app = App {
         paths: paths.clone(),
         config,
@@ -3692,8 +4175,8 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         pending_requests: Vec::new(),
         session_rejected: HashSet::new(),
         modal: ActiveModal::None,
-        input: String::new(),
-        cursor: 0,
+        input: TextInputState::with_placeholder("Type message or /command..."),
+        theme,
         terminal_focused: true,
         cmd_selected: 0,
         cmd_popup_dismissed: false,
@@ -3804,28 +4287,6 @@ fn restore_terminal() {
     let _ = execute!(stdout(), DisableFocusChange, LeaveAlternateScreen);
 }
 
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    if idx == 0 {
-        return 0;
-    }
-    let mut i = idx - 1;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    let mut i = idx + 1;
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3862,6 +4323,7 @@ mod tests {
         .unwrap();
         let (worker, _wrx) = VideoWorkerManager::new(paths.clone());
 
+        let theme = Theme::from_config(config.tui.theme);
         App {
             paths,
             config,
@@ -3891,8 +4353,8 @@ mod tests {
             pending_requests: Vec::new(),
             session_rejected: HashSet::new(),
             modal: ActiveModal::None,
-            input: String::new(),
-            cursor: 0,
+            input: TextInputState::with_placeholder("Type message or /command..."),
+            theme,
             terminal_focused: true,
             cmd_selected: 0,
             cmd_popup_dismissed: false,
@@ -3943,8 +4405,7 @@ mod tests {
 
         // Start focused on alice with an unsent draft.
         app.switch_to_contact(alice);
-        app.input = "half typed to alice".into();
-        app.cursor = app.input.len();
+        app.input.set_value("half typed to alice".into());
 
         // Programmatic switch to bob stashes alice's draft.
         app.switch_to_contact(bob);
@@ -3954,7 +4415,7 @@ mod tests {
         // `/to -` bounces right back to alice and restores her draft!
         app.execute_input("/to -").await;
         assert_eq!(app.active_contact, Some(alice));
-        assert_eq!(app.input, "half typed to alice");
+        assert_eq!(app.input.value(), "half typed to alice");
 
         // Incoming background message from bobby increments unread & sets toast.
         app.handle_net_event(NetEvent::IncomingChat {
@@ -3969,7 +4430,6 @@ mod tests {
 
         // `/unread` jumps straight to bobby and clears his unread counter.
         app.input.clear();
-        app.cursor = 0;
         app.execute_input("/unread").await;
         assert_eq!(app.active_contact, Some(bobby));
         assert_eq!(app.contacts[&bobby].unread_count, 0);
@@ -4816,6 +5276,207 @@ mod tests {
         })
         .await;
         assert_eq!(app.worker.mode(), ShareMode::Idle);
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn interactive_modals_theme_settings_pickers_forms_and_ui_draw() {
+        use crate::ds::theme::ThemePreset;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+        app.switch_to_contact(peer_id);
+
+        // 1. /theme direct + live preview + Esc restore + Enter persist
+        app.execute_input("/theme nordic-dark").await;
+        assert_eq!(app.config.tui.theme, ThemeName::NordicDark);
+        assert_eq!(app.theme.preset, ThemePreset::NordicDark);
+
+        app.execute_input("/theme").await;
+        assert!(matches!(
+            app.modal,
+            ActiveModal::OptionPicker(DomainOptionPicker::Theme { .. })
+        ));
+        app.handle_key(key(KeyCode::Down)).await; // NordicLight preview
+        assert_eq!(app.theme.preset, ThemePreset::NordicLight);
+        app.handle_key(key(KeyCode::Esc)).await; // Restore NordicDark
+        assert!(app.modal.is_none());
+        assert_eq!(app.theme.preset, ThemePreset::NordicDark);
+
+        app.execute_input("/theme").await;
+        app.handle_key(key(KeyCode::Down)).await; // NordicLight
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(app.modal.is_none());
+        assert_eq!(app.config.tui.theme, ThemeName::NordicLight);
+
+        // 2. /settings toggle + sw_decode_threads regression check + persist
+        let orig_sw_threads = app.config.video.sw_threads;
+        app.execute_input("/settings").await;
+        assert!(matches!(app.modal, ActiveModal::Settings(_)));
+        app.handle_key(key(KeyCode::Down)).await; // allow_sw_fallback
+        app.handle_key(key(KeyCode::Char(' '))).await;
+        assert!(!app.config.video.allow_sw_fallback);
+        app.handle_key(key(KeyCode::Down)).await; // sw_decode_threads (0 -> 2)
+        app.handle_key(key(KeyCode::Right)).await;
+        assert_eq!(app.config.video.sw_decode_threads, 2);
+        assert_eq!(app.config.video.sw_threads, orig_sw_threads);
+        app.handle_key(key(KeyCode::Down)).await; // tui_theme
+        app.handle_key(key(KeyCode::Down)).await; // show_live_bitrate
+        app.handle_key(key(KeyCode::Char(' '))).await;
+        assert!(app.config.tui.show_live_bitrate);
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(app.modal.is_none());
+        let reloaded = AppConfig::load_or_init(&app.paths).unwrap();
+        assert!(!reloaded.video.allow_sw_fallback);
+        assert_eq!(reloaded.video.sw_decode_threads, 2);
+        assert!(reloaded.tui.show_live_bitrate);
+        assert_eq!(reloaded.tui.theme, ThemeName::NordicLight);
+
+        // 3. /quality and /fps empty-arg pickers
+        app.execute_input("/quality").await;
+        assert!(matches!(
+            app.modal,
+            ActiveModal::OptionPicker(DomainOptionPicker::Quality(_))
+        ));
+        app.handle_key(key(KeyCode::Down)).await; // High
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert_eq!(app.session_quality, QualityPreset::High);
+
+        app.execute_input("/fps").await;
+        assert!(matches!(
+            app.modal,
+            ActiveModal::OptionPicker(DomainOptionPicker::Fps(_))
+        ));
+        app.handle_key(key(KeyCode::Down)).await; // 15
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert_eq!(app.session_fps, Some(15));
+
+        // 4. /add empty-arg form with inline validation error
+        app.execute_input("/add").await;
+        assert!(matches!(
+            app.modal,
+            ActiveModal::Form(DomainFormModal {
+                purpose: FormPurpose::AddContact,
+                ..
+            })
+        ));
+        for ch in "bad-id".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await;
+        }
+        app.handle_key(key(KeyCode::Enter)).await;
+        // Stays open with error set
+        if let ActiveModal::Form(f) = &app.modal {
+            assert!(f.state.error.is_some());
+        } else {
+            panic!("expected Form modal to stay open on validation error");
+        }
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(app.modal.is_none());
+
+        // 5. /rename empty-arg form
+        app.execute_input("/rename").await;
+        assert!(matches!(
+            app.modal,
+            ActiveModal::Form(DomainFormModal {
+                purpose: FormPurpose::RenameContact { .. },
+                ..
+            })
+        ));
+        // Headless ui::draw across NordicLight and Ansi
+        for (w, h) in [(80, 24), (50, 12)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        }
+        app.handle_key(key(KeyCode::Esc)).await;
+
+        // 6. /invite empty-arg form: inline email validation + alias "list" doesn't trigger list subcommand
+        app.execute_input("/invite").await;
+        assert!(matches!(
+            app.modal,
+            ActiveModal::Form(DomainFormModal {
+                purpose: FormPurpose::Invite,
+                ..
+            })
+        ));
+        for ch in "list".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await;
+        }
+        app.handle_key(key(KeyCode::Tab)).await; // email field
+        for ch in "not-an-email".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await;
+        }
+        app.handle_key(key(KeyCode::Enter)).await;
+        if let ActiveModal::Form(f) = &app.modal {
+            assert!(f.state.error.is_some());
+        } else {
+            panic!("expected Invite form to stay open on invalid email");
+        }
+        // Clear invalid email and submit with alias "list" -> creates invite labeled "list"
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .await;
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(app.modal.is_none());
+        let invites = app.invites.active_invites().unwrap();
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].label.as_deref(), Some("list"));
+
+        // 7. Full headless render matrix across sizes (120x40, 80x24, 50x14) and all 4 ThemePresets
+        let presets = [
+            ThemePreset::NordicDark,
+            ThemePreset::NordicLight,
+            ThemePreset::Ansi,
+            ThemePreset::HighContrast,
+        ];
+        let sizes = [(120, 40), (80, 24), (50, 14)];
+
+        let draw_matrix = |app: &mut App| {
+            for &preset in &presets {
+                app.theme = Theme::from_preset(preset);
+                for &(w, h) in &sizes {
+                    let backend = TestBackend::new(w, h);
+                    let mut terminal = Terminal::new(backend).unwrap();
+                    terminal.draw(|f| ui::draw(f, app)).unwrap();
+                }
+            }
+        };
+
+        // Main shell + slash popup
+        app.input.set_value("/q".into());
+        draw_matrix(&mut app);
+        app.input.clear();
+
+        // Contact picker
+        app.execute_input("/to").await;
+        draw_matrix(&mut app);
+        app.handle_key(key(KeyCode::Esc)).await;
+
+        // Confirm modal (including destructive remove option)
+        app.execute_input("/remove alice").await;
+        app.handle_key(key(KeyCode::Down)).await; // destructive delete history option
+        draw_matrix(&mut app);
+        app.handle_key(key(KeyCode::Esc)).await;
+
+        // Option picker
+        app.execute_input("/quality").await;
+        draw_matrix(&mut app);
+        app.handle_key(key(KeyCode::Esc)).await;
+
+        // Settings toggle list
+        app.execute_input("/settings").await;
+        draw_matrix(&mut app);
+        app.handle_key(key(KeyCode::Esc)).await;
+
+        // Form modal with inline error
+        app.execute_input("/add").await;
+        app.handle_key(key(KeyCode::Char('x'))).await;
+        app.handle_key(key(KeyCode::Enter)).await;
+        draw_matrix(&mut app);
+        app.handle_key(key(KeyCode::Esc)).await;
 
         app.p2p.shutdown().await;
     }

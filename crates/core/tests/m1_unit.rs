@@ -7,7 +7,8 @@ use gander_core::codec::{
     negotiate_tx_candidates,
 };
 use gander_core::config::{
-    AppConfig, ForceCodec, VideoConfig, load_or_create_secret_key, resolve_sw_decode_threads,
+    AppConfig, ForceCodec, ThemeName, TuiConfig, VideoConfig, load_or_create_secret_key,
+    resolve_sw_decode_threads,
 };
 use gander_core::ipc::{IpcMessage, StreamInfo, WorkerStats, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::AppPaths;
@@ -884,4 +885,60 @@ async fn invite_uri_store_single_use_expiry_revoke_and_control_ipc() {
     let got = rx.recv().await.unwrap();
     assert_eq!(got, ControlIpcRequest::OpenInvite { uri });
     drop(server);
+}
+
+#[test]
+fn tui_config_and_theme_name_roundtrip_and_backward_compat() {
+    use std::str::FromStr;
+
+    // 1. ThemeName Display + FromStr (including aliases)
+    for (input, expected) in [
+        ("auto", ThemeName::Auto),
+        ("default", ThemeName::Auto),
+        ("nordic-dark", ThemeName::NordicDark),
+        ("dark", ThemeName::NordicDark),
+        ("nordic", ThemeName::NordicDark),
+        ("nordic-light", ThemeName::NordicLight),
+        ("light", ThemeName::NordicLight),
+        ("ansi", ThemeName::Ansi),
+        ("ansi16", ThemeName::Ansi),
+        ("16", ThemeName::Ansi),
+        ("high-contrast", ThemeName::HighContrast),
+        ("hc", ThemeName::HighContrast),
+        ("contrast", ThemeName::HighContrast),
+    ] {
+        assert_eq!(ThemeName::from_str(input).unwrap(), expected);
+    }
+    assert!(ThemeName::from_str("unknown-theme").is_err());
+
+    for theme in ThemeName::ALL {
+        let s = theme.to_string();
+        assert_eq!(ThemeName::from_str(&s).unwrap(), *theme);
+    }
+
+    // 2. TuiConfig default & TOML round-trip
+    let def = TuiConfig::default();
+    assert_eq!(def.theme, ThemeName::Auto);
+    assert!(!def.show_live_bitrate);
+
+    let mut cfg = AppConfig::default();
+    cfg.tui.theme = ThemeName::NordicDark;
+    cfg.tui.show_live_bitrate = true;
+    let encoded = toml::to_string_pretty(&cfg).unwrap();
+    let decoded: AppConfig = toml::from_str(&encoded).unwrap();
+    assert_eq!(decoded.tui, cfg.tui);
+
+    // 3. Backward compatibility: legacy config.toml without [tui] section
+    let legacy_toml = r#"
+display_name = "Alice"
+blocked_peers = []
+contacts = []
+
+[video]
+fps = 60
+"#;
+    let legacy: AppConfig = toml::from_str(legacy_toml).unwrap();
+    assert_eq!(legacy.display_name.as_deref(), Some("Alice"));
+    assert_eq!(legacy.video.fps, 60);
+    assert_eq!(legacy.tui, TuiConfig::default());
 }
