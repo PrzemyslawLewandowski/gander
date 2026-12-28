@@ -60,7 +60,7 @@ fn print_help() {
            gander --headless                   Run headless JSON-line mode (for automated tests)\n\
            gander --help                       Show this help\n\
          \n\
-         HEADLESS / NETWORK FLAGS:\n\
+         HEADLESS FLAGS (requires --headless):\n\
            --relay-url <url>                   Use a custom iroh-relay URL (e.g. http://relay:3340)\n\
            --no-relay                          Disable relays (LAN mDNS only)\n\
            --no-n0                             Disable public N0 DNS/Pkarr lookup (use Minimal preset)\n\

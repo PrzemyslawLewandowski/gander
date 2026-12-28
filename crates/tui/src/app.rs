@@ -696,6 +696,23 @@ impl App {
 
     fn pair_peer(&mut self, peer_id: EndpointId, preferred_alias: Option<&str>) {
         let local_id = self.p2p.local_id();
+        // Open the chat store before mutating `config.toml` so a disk/permission failure cannot
+        // persist a contact that is missing from in-memory state.
+        let mut preopened_view = if !self.contacts.contains_key(&peer_id) {
+            match ContactViewState::open(&self.paths, peer_id, String::new()) {
+                Ok(view) => Some(view),
+                Err(e) => {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        format!("Failed opening chat store: {e}"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let alias = if let Some(existing) = self.config.find_contact(peer_id) {
             existing.alias.clone()
         } else {
@@ -711,19 +728,9 @@ impl App {
             }
         };
 
-        if !self.contacts.contains_key(&peer_id) {
-            match ContactViewState::open(&self.paths, peer_id, alias.clone()) {
-                Ok(view) => {
-                    self.contacts.insert(peer_id, view);
-                }
-                Err(e) => {
-                    self.push_notice(
-                        NoticeLevel::Error,
-                        format!("Failed opening chat store: {e}"),
-                    );
-                    return;
-                }
-            }
+        if let Some(mut view) = preopened_view.take() {
+            view.alias = alias.clone();
+            self.contacts.insert(peer_id, view);
         }
 
         self.session_rejected.remove(&peer_id);
@@ -756,6 +763,12 @@ impl App {
             .map(|c| format!("'{}' ({peer_id})", c.alias))
             .unwrap_or_else(|| peer_id.to_string());
 
+        // Persist the blocklist change before mutating in-memory contacts or P2P state.
+        if let Err(e) = self.config.block_peer(&self.paths, local_id, peer_id) {
+            self.push_notice(NoticeLevel::Error, format!("Failed saving blocklist: {e}"));
+            return;
+        }
+
         // Tear down any active share/ring targeting this peer before blocking.
         if self
             .outgoing_share_offer
@@ -782,10 +795,6 @@ impl App {
             self.previous_contact = None;
         }
 
-        if let Err(e) = self.config.block_peer(&self.paths, local_id, peer_id) {
-            self.push_notice(NoticeLevel::Error, format!("Failed saving blocklist: {e}"));
-            return;
-        }
         self.p2p.block_peer(peer_id);
 
         if self.active_contact == Some(peer_id) {
@@ -827,6 +836,12 @@ impl App {
     async fn remove_contact_confirmed(&mut self, peer_id: EndpointId, delete_history: bool) {
         let alias = self.contact_alias(peer_id);
 
+        // Persist removal to `config.toml` before mutating in-memory contacts or disconnecting P2P.
+        if let Err(e) = self.config.remove_contact(&self.paths, peer_id) {
+            self.push_notice(NoticeLevel::Error, format!("Failed removing contact: {e}"));
+            return;
+        }
+
         if self
             .outgoing_share_offer
             .as_ref()
@@ -851,10 +866,6 @@ impl App {
         self.contacts.remove(&peer_id);
         if self.previous_contact == Some(peer_id) {
             self.previous_contact = None;
-        }
-        if let Err(e) = self.config.remove_contact(&self.paths, peer_id) {
-            self.push_notice(NoticeLevel::Error, format!("Failed removing contact: {e}"));
-            return;
         }
 
         if delete_history
@@ -901,14 +912,40 @@ impl App {
         }
     }
 
-    pub async fn expire_stale_share_offer(&mut self) {
-        let expired = self
+    pub async fn expire_stale_share_offer(&mut self) -> bool {
+        let mut changed = false;
+        let outgoing_expired = self
             .outgoing_share_offer
             .as_ref()
             .is_some_and(|o| o.offered_at.elapsed() >= SHARE_OFFER_TIMEOUT);
-        if expired {
+        if outgoing_expired {
             self.cancel_outgoing_offer(true, "timed out").await;
+            changed = true;
         }
+
+        let expired_incoming: Vec<(EndpointId, String)> = self
+            .contacts
+            .values()
+            .filter_map(|c| {
+                c.incoming_share_offer
+                    .as_ref()
+                    .filter(|o| o.offered_at.elapsed() >= SHARE_OFFER_TIMEOUT)
+                    .map(|_| (c.peer_id, c.alias.clone()))
+            })
+            .collect();
+        for (peer_id, alias) in expired_incoming {
+            if let Some(c) = self.contacts.get_mut(&peer_id) {
+                c.incoming_share_offer = None;
+            }
+            self.close_call_modal_if_for(peer_id);
+            self.push_notice_for_peer(
+                peer_id,
+                NoticeLevel::Info,
+                format!("Screen share offer from {alias} timed out."),
+            );
+            changed = true;
+        }
+        changed
     }
 
     async fn cancel_outgoing_offer(&mut self, notify_peer: bool, reason: &str) {
@@ -1196,6 +1233,10 @@ impl App {
                     self.submit_domain_form(values).await;
                 }
             },
+        }
+        // Surface any queued `gander://` URI invite confirmations whenever a modal closes.
+        if self.modal.is_none() && !self.pending_uri_invites.is_empty() {
+            self.maybe_show_next_invite_confirmation();
         }
     }
 
@@ -1772,6 +1813,22 @@ impl App {
             return;
         }
 
+        // Open the chat store before persisting to `config.toml` so failures cannot desync state.
+        let mut preopened_view = if !self.contacts.contains_key(&parsed.peer_id) {
+            match ContactViewState::open(&self.paths, parsed.peer_id, String::new()) {
+                Ok(view) => Some(view),
+                Err(e) => {
+                    self.push_notice(
+                        NoticeLevel::Error,
+                        format!("Failed opening chat store: {e}"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let alias = if let Some(existing) = self.config.find_contact(parsed.peer_id) {
             existing.alias.clone()
         } else {
@@ -1790,20 +1847,10 @@ impl App {
             }
         };
 
-        if !self.contacts.contains_key(&parsed.peer_id) {
-            match ContactViewState::open(&self.paths, parsed.peer_id, alias.clone()) {
-                Ok(mut view) => {
-                    view.advertised_name = parsed.name.clone();
-                    self.contacts.insert(parsed.peer_id, view);
-                }
-                Err(e) => {
-                    self.push_notice(
-                        NoticeLevel::Error,
-                        format!("Failed opening chat store: {e}"),
-                    );
-                    return;
-                }
-            }
+        if let Some(mut view) = preopened_view.take() {
+            view.alias = alias.clone();
+            view.advertised_name = parsed.name.clone();
+            self.contacts.insert(parsed.peer_id, view);
         }
 
         self.session_rejected.remove(&parsed.peer_id);
@@ -3465,7 +3512,9 @@ impl App {
                         if is_new {
                             let idx = view.store.messages().len() - 1;
                             view.timeline.push(TimelineItem::Chat(idx));
-                            view.last_activity_ts = ts;
+                            // Use local wall-clock time for `/to` & `/unread` ordering so a peer
+                            // cannot send `ts = u64::MAX` to pin their chat to the top permanently.
+                            view.last_activity_ts = now_unix_secs();
                             if !is_active {
                                 view.unread_count += 1;
                                 if self.terminal_focused {
@@ -3508,11 +3557,17 @@ impl App {
                     return;
                 };
                 let alias = view.alias.clone();
+                let already_offered = view.incoming_share_offer.is_some();
                 view.incoming_share_offer = Some(IncomingShareOffer {
                     codec,
                     fps,
                     offered_at: Instant::now(),
                 });
+                if already_offered {
+                    // Refreshing an existing pending offer updates codec/fps/timeout without
+                    // spamming duplicate timeline notices or re-opening a dismissed modal.
+                    return;
+                }
                 view.last_activity_ts = now_unix_secs();
                 view.timeline.push(TimelineItem::Notice {
                     level: NoticeLevel::Info,
@@ -3603,15 +3658,15 @@ impl App {
                         self.set_toast(format!("Sharing to {alias}"));
                     }
                     Err(e) => {
-                        let reason = format!("{e}");
-                        if !self.try_tx_fallback(peer_id, offer.codec, &reason).await {
-                            let _ = self.p2p.send_stop_share(peer_id);
-                            self.push_notice_for_peer(
-                                peer_id,
-                                NoticeLevel::Error,
-                                format!("Failed to start video worker: {e}"),
-                            );
-                        }
+                        // Synchronous `worker.start()` errors are local process-spawn / IPC bind
+                        // failures (actual GStreamer HW encoder failures arrive asynchronously via
+                        // `WorkerEvent::Error` + `Exited`). Do not blacklist HW encoders here.
+                        let _ = self.p2p.send_stop_share(peer_id);
+                        self.push_notice_for_peer(
+                            peer_id,
+                            NoticeLevel::Error,
+                            format!("Failed to start video worker: {e}"),
+                        );
                     }
                 }
             }
@@ -3768,19 +3823,16 @@ impl App {
                             );
                         }
                         Err(e) => {
-                            let reason = format!("{e}");
-                            if !self.try_tx_fallback(peer_id, next_codec, &reason).await {
-                                self.worker.stop().await;
-                                self.active_video_peer = None;
-                                let _ = self.p2p.send_stop_share(peer_id);
-                                self.push_notice_for_peer(
-                                    peer_id,
-                                    NoticeLevel::Error,
-                                    format!(
-                                        "{alias}'s HW decoder failed for {codec} and fallback failed: {e}"
-                                    ),
-                                );
-                            }
+                            self.worker.stop().await;
+                            self.active_video_peer = None;
+                            let _ = self.p2p.send_stop_share(peer_id);
+                            self.push_notice_for_peer(
+                                peer_id,
+                                NoticeLevel::Error,
+                                format!(
+                                    "{alias}'s HW decoder failed for {codec} and spawning fallback worker failed: {e}"
+                                ),
+                            );
                         }
                     }
                 } else {
@@ -4371,9 +4423,7 @@ async fn run_event_loop(
                     app.toast = None;
                     dirty = true;
                 }
-                let had_offer = app.outgoing_share_offer.is_some();
-                app.expire_stale_share_offer().await;
-                if had_offer && app.outgoing_share_offer.is_none() {
+                if app.expire_stale_share_offer().await {
                     dirty = true;
                 }
                 if app.config.tui.show_live_bitrate && app.worker.mode() != ShareMode::Idle {
@@ -5695,6 +5745,109 @@ mod tests {
                 cell.symbol()
             );
         }
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn incoming_share_offer_deduplicates_and_expires_and_ts_cannot_pin_order() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let alice = SecretKey::generate().public();
+        let bob = SecretKey::generate().public();
+        app.pair_peer(alice, Some("alice"));
+        app.pair_peer(bob, Some("bob"));
+
+        // 1. Repeated OfferShare from the same peer does not spam timeline notices.
+        let before = app.contacts[&alice].timeline.len();
+        for fps in [30, 60] {
+            app.handle_net_event(NetEvent::PeerOfferedShare {
+                peer_id: alice,
+                codec: CodecChoice::hw(Codec::H264),
+                fps,
+            })
+            .await;
+        }
+        assert_eq!(
+            app.contacts[&alice].timeline.len(),
+            before + 1,
+            "duplicate OfferShare must refresh offer without spamming timeline"
+        );
+        assert_eq!(app.contacts[&alice].incoming_share_offer.unwrap().fps, 60);
+
+        // 2. Stale IncomingShareOffer expires cleanly in `expire_stale_share_offer`.
+        app.contacts
+            .get_mut(&alice)
+            .unwrap()
+            .incoming_share_offer
+            .as_mut()
+            .unwrap()
+            .offered_at = Instant::now() - SHARE_OFFER_TIMEOUT - Duration::from_secs(1);
+        assert!(app.expire_stale_share_offer().await);
+        assert!(app.contacts[&alice].incoming_share_offer.is_none());
+
+        // 3. Untrusted peer `ts = u64::MAX` must not pin chat above local wall-clock time.
+        app.handle_net_event(NetEvent::IncomingChat {
+            peer_id: alice,
+            id: Uuid::now_v7(),
+            ts: u64::MAX,
+            body: "try to pin me".into(),
+        })
+        .await;
+        assert!(
+            app.contacts[&alice].last_activity_ts <= now_unix_secs() + 5,
+            "peer-supplied ts must not control last_activity_ts"
+        );
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pending_uri_invites_advance_when_other_modals_close_or_esc_cancels() {
+        use gander_core::invite::{DEFAULT_INVITE_TTL_SECS, InviteStore};
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+
+        let tmp_inv = TempDir::new().unwrap();
+        let inv_paths = AppPaths::from_roots(
+            tmp_inv.path().join("cfg"),
+            tmp_inv.path().join("data"),
+            tmp_inv.path().join("run"),
+        );
+        let mut store = InviteStore::load_or_init(&inv_paths).unwrap();
+        let p1 = SecretKey::generate().public();
+        let p2 = SecretKey::generate().public();
+        let (_, uri1) = store
+            .create_invite(p1, Some("PeerOne"), None, DEFAULT_INVITE_TTL_SECS)
+            .unwrap();
+        let (_, uri2) = store
+            .create_invite(p2, Some("PeerTwo"), None, DEFAULT_INVITE_TTL_SECS)
+            .unwrap();
+
+        // Open Settings modal, then queue two URI invites while it is open.
+        app.execute_input("/settings").await;
+        assert!(matches!(app.modal, ActiveModal::Settings(_)));
+        app.handle_control_ipc(ControlIpcRequest::OpenInvite { uri: uri1 });
+        app.handle_control_ipc(ControlIpcRequest::OpenInvite { uri: uri2 });
+
+        // Closing Settings with Esc must surface the first queued invite confirmation.
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(
+            matches!(app.modal, ActiveModal::Confirm(_)),
+            "closing Settings must advance pending_uri_invites"
+        );
+
+        // Cancelling the first invite with Esc must advance to the second queued invite.
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(
+            matches!(app.modal, ActiveModal::Confirm(_)),
+            "cancelling first invite with Esc must advance to next queued invite"
+        );
+
+        // Cancelling the second invite leaves no modal open.
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(app.modal.is_none());
 
         app.p2p.shutdown().await;
     }

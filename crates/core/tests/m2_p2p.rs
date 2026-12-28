@@ -1020,4 +1020,14 @@ async fn inbound_connection_cancels_dial_backoff_and_reaches_session_ready() {
 
     node_b.shutdown().await;
     node_a.shutdown().await;
+
+    // After shutdown, control sends must report an error rather than silently returning Ok(()).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while node_a.send_stop_share(id_b).is_ok() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        node_a.send_stop_share(id_b).is_err(),
+        "send_* should return Err after P2pNode shutdown"
+    );
 }

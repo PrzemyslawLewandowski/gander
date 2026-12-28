@@ -219,6 +219,27 @@ pub async fn read_control_msg<R: AsyncRead + Unpin>(
     read_control_msg_bounded(reader, MAX_CONTROL_LEN).await
 }
 
+/// Initial allocation cap for incremental stream payload reads so a peer announcing a multi-MiB
+/// length header and stalling cannot force an immediate multi-MiB allocation.
+const INITIAL_READ_CAPACITY: usize = 64 * 1024;
+
+async fn read_exact_incremental<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+    ctx: &'static str,
+) -> Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = Vec::with_capacity(len.min(INITIAL_READ_CAPACITY));
+    let mut limited = reader.take(len as u64);
+    limited.read_to_end(&mut buf).await.context(ctx)?;
+    if buf.len() != len {
+        bail!("{ctx}: unexpected EOF ({} < {len} bytes)", buf.len());
+    }
+    Ok(buf)
+}
+
 /// Read the next framed `ControlMessage` enforcing an explicit maximum payload size `max_len`.
 pub async fn read_control_msg_bounded<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -237,13 +258,19 @@ pub async fn read_control_msg_bounded<R: AsyncRead + Unpin>(
         bail!("incoming control message too large ({len} > {max_len})");
     }
 
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        reader
-            .read_exact(&mut payload)
-            .await
-            .context("failed reading control payload")?;
+    // Validate tag and zero-payload invariants before allocating or reading bytes.
+    match tag {
+        TAG_ACCEPT_SHARE | TAG_DECLINE_SHARE | TAG_STOP_SHARE | TAG_REQUEST_KEYFRAME => {
+            if len != 0 {
+                bail!("zero-payload control tag 0x{tag:02x} had unexpected length {len}");
+            }
+        }
+        TAG_HELLO | TAG_CHAT_MSG | TAG_ACK | TAG_OFFER_SHARE | TAG_START_SHARE
+        | TAG_SHARE_TUNING | TAG_RX_CODEC_FAILED => {}
+        other => bail!("unknown control message tag 0x{other:02x}"),
     }
+
+    let payload = read_exact_incremental(reader, len, "failed reading control payload").await?;
 
     let msg = match tag {
         TAG_HELLO => ControlMessage::Hello(serde_json::from_slice(&payload)?),
@@ -386,12 +413,11 @@ pub async fn read_video_frame<R: AsyncRead + Unpin>(
     if len > MAX_VIDEO_FRAME_LEN {
         bail!("incoming video frame too large ({len} > {MAX_VIDEO_FRAME_LEN})");
     }
+    if len < VIDEO_FRAME_HEADER_LEN {
+        bail!("video frame too short ({len} < {VIDEO_FRAME_HEADER_LEN})");
+    }
 
-    let mut buf = vec![0u8; len];
-    reader
-        .read_exact(&mut buf)
-        .await
-        .context("failed reading video frame payload")?;
+    let buf = read_exact_incremental(reader, len, "failed reading video frame payload").await?;
     let frame = VideoFrame::decode_bytes(Bytes::from(buf))?;
     Ok(Some(frame))
 }

@@ -227,9 +227,7 @@ fn select_direction_candidates(
             return Vec::new();
         }
         ForceCodec::H264Sw => {
-            let can_enc = sender_sw.contains(&Codec::H264) || sender_hw.contains(&Codec::H264);
-            let can_dec = receiver_sw.contains(&Codec::H264) || receiver_hw.contains(&Codec::H264);
-            if can_enc && can_dec {
+            if sender_sw.contains(&Codec::H264) && receiver_sw.contains(&Codec::H264) {
                 return vec![CodecChoice::sw(Codec::H264)];
             }
             return Vec::new();

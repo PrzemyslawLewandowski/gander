@@ -297,7 +297,11 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
                 }
             }
 
-            Some(line) = cmd_rx.recv() => {
+            cmd_opt = cmd_rx.recv() => {
+                let Some(line) = cmd_opt else {
+                    // Stdin EOF: exit headless loop cleanly instead of hanging.
+                    break;
+                };
                 let mut parts = line.splitn(2, char::is_whitespace);
                 let cmd = parts.next().unwrap_or("");
                 let arg = parts.next().map(str::trim).unwrap_or("");
@@ -407,7 +411,13 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
                     "block" => {
                         match EndpointId::from_str(arg) {
                             Ok(pid) => {
-                                let _ = config.block_peer(&paths, local_id, pid);
+                                if let Err(e) = config.block_peer(&paths, local_id, pid) {
+                                    emit(json!({
+                                        "event": "error",
+                                        "message": format!("failed blocking peer: {e}"),
+                                    }));
+                                    continue;
+                                }
                                 stores.remove(&pid);
                                 conn_states.remove(&pid);
                                 if active_peer == Some(pid) {

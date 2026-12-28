@@ -256,76 +256,99 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         }
         let (reader, writer) = ipc_pair.as_mut().expect("ipc_pair initialized above");
 
-        let parse = parser_element(args.choice.codec);
-        let pipeline_str = if args.choice.tx_hw {
-            let enc = pick_linux_hw_encoder(args.choice.codec).ok_or_else(|| {
-                anyhow::anyhow!("no Linux HW encoder found for {}", args.choice.codec)
-            })?;
-            let effective_max_height = if !args.choice.rx_hw {
-                if args.max_height > 0 {
+        let setup_res: Result<_> = (|| {
+            let parse = parser_element(args.choice.codec);
+            let pipeline_str = if args.choice.tx_hw {
+                let enc = pick_linux_hw_encoder(args.choice.codec).ok_or_else(|| {
+                    anyhow::anyhow!("no Linux HW encoder found for {}", args.choice.codec)
+                })?;
+                let effective_max_height = if !args.choice.rx_hw {
+                    if args.max_height > 0 {
+                        args.max_height
+                    } else {
+                        1080
+                    }
+                } else {
+                    args.max_height
+                };
+                let has_cuda_convertscale =
+                    has_element("cudaupload") && has_element("cudaconvertscale");
+                format_linux_hw_tx_pipeline(
+                    pw_fd.as_raw_fd(),
+                    node_id,
+                    enc,
+                    parse,
+                    args.fps,
+                    effective_max_height,
+                    has_cuda_convertscale,
+                )
+            } else {
+                let initial_plan = compute_bitrate(BitrateInput {
+                    width: 0,
+                    height: 0,
+                    fps: args.fps,
+                    codec: args.choice,
+                    path: current_path,
+                    quality: current_quality,
+                });
+                let sw_max_height = if args.max_height > 0 {
                     args.max_height
                 } else {
                     1080
-                }
-            } else {
-                args.max_height
+                };
+                let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
+                format!(
+                    "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
+                     video/x-raw,max-framerate={}/1 ! videoscale ! \
+                     video/x-raw,height=[1,{sw_max_height}],pixel-aspect-ratio=1/1 ! videoconvert ! \
+                     {TX_PRE_ENC_QUEUE} ! \
+                     {enc} ! \
+                     {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
+                    pw_fd.as_raw_fd(),
+                    args.fps
+                )
             };
-            let has_cuda_convertscale =
-                has_element("cudaupload") && has_element("cudaconvertscale");
-            format_linux_hw_tx_pipeline(
-                pw_fd.as_raw_fd(),
-                node_id,
-                enc,
-                parse,
-                args.fps,
-                effective_max_height,
-                has_cuda_convertscale,
-            )
-        } else {
-            let initial_plan = compute_bitrate(BitrateInput {
-                width: 0,
-                height: 0,
-                fps: args.fps,
-                codec: args.choice,
-                path: current_path,
-                quality: current_quality,
-            });
-            let sw_max_height = if args.max_height > 0 {
-                args.max_height
-            } else {
-                1080
-            };
-            let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
-            format!(
-                "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
-                 video/x-raw,max-framerate={}/1 ! videoscale ! \
-                 video/x-raw,height=[1,{sw_max_height}],pixel-aspect-ratio=1/1 ! videoconvert ! \
-                 {TX_PRE_ENC_QUEUE} ! \
-                 {enc} ! \
-                 {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
-                pw_fd.as_raw_fd(),
-                args.fps
-            )
-        };
 
-        let (pipeline, bitrate_controller, stream_info_rx) =
-            build_tx_pipeline(&args, current_path, current_quality, &pipeline_str)?;
-        // PipeWire + xdg-desktop-portal-wlr stamps buffer PTS with raw CLOCK_MONOTONIC uptime;
-        // after our Paused settle, GstPipeline's base_time is also CLOCK_MONOTONIC, which would
-        // cause GstBaseSrc::do_sync to wait for `base_time + pts` (~system uptime). Since
-        // pipewiresrc is already paced live by PipeWire and appsink uses sync=false, disable
-        // pipeline clock synchronization on this capture pipeline.
-        pipeline.use_clock(None::<&gst::Clock>);
-        attach_corrupted_buffer_drop_probe(&pipeline);
-        let telemetry = Arc::new(PipelineTelemetry::new_tx());
-        attach_tx_probes(&pipeline, &telemetry);
-        let (tx, rx) = mpsc::channel(32);
-        let (appsink, frame_counter) = attach_appsink_counted_telemetry(
-            &pipeline,
-            args.choice.codec,
-            tx,
-            Arc::clone(&telemetry),
-        )?;
+            let (pipeline, bitrate_controller, stream_info_rx) =
+                build_tx_pipeline(&args, current_path, current_quality, &pipeline_str)?;
+            // PipeWire + xdg-desktop-portal-wlr stamps buffer PTS with raw CLOCK_MONOTONIC uptime;
+            // after our Paused settle, GstPipeline's base_time is also CLOCK_MONOTONIC, which would
+            // cause GstBaseSrc::do_sync to wait for `base_time + pts` (~system uptime). Since
+            // pipewiresrc is already paced live by PipeWire and appsink uses sync=false, disable
+            // pipeline clock synchronization on this capture pipeline.
+            pipeline.use_clock(None::<&gst::Clock>);
+            attach_corrupted_buffer_drop_probe(&pipeline);
+            let telemetry = Arc::new(PipelineTelemetry::new_tx());
+            attach_tx_probes(&pipeline, &telemetry);
+            let (tx, rx) = mpsc::channel(32);
+            let (appsink, frame_counter) = attach_appsink_counted_telemetry(
+                &pipeline,
+                args.choice.codec,
+                tx,
+                Arc::clone(&telemetry),
+            )?;
+            Ok((
+                pipeline,
+                bitrate_controller,
+                stream_info_rx,
+                telemetry,
+                rx,
+                appsink,
+                frame_counter,
+            ))
+        })();
+
+        let (pipeline, bitrate_controller, stream_info_rx, telemetry, rx, appsink, frame_counter) =
+            match setup_res {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::error!("Linux TX pipeline setup failed: {err:#}");
+                    let _ = write_ipc_msg(writer, &IpcMessage::Error(format!("{err:#}"))).await;
+                    drop(pw_fd);
+                    let _ = session.close().await;
+                    return Err(err);
+                }
+            };
 
         let reason = run_pipeline_on_ipc(
             reader,

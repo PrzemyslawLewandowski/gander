@@ -343,7 +343,7 @@ impl AdaptiveBitrateController {
                     }
                 });
 
-                if let Ok(mut guard) = state.lock() {
+                let update = if let Ok(mut guard) = state.lock() {
                     let is_initial_caps = guard.width == 0 && guard.height == 0;
                     let effective_fps = caps_fps.unwrap_or(guard.configured_fps);
                     guard.width = width;
@@ -358,32 +358,62 @@ impl AdaptiveBitrateController {
                         path: guard.path,
                         quality: guard.quality,
                     });
+                    Some((
+                        guard.enc_el.clone(),
+                        guard.codec,
+                        guard.path,
+                        guard.quality,
+                        guard.rate_control.clone(),
+                        guard.info_tx.clone(),
+                        effective_fps,
+                        is_initial_caps,
+                        plan,
+                    ))
+                } else {
+                    None
+                };
+
+                // Invoke `apply_encoder_bitrate` strictly AFTER releasing `state.lock()` to avoid
+                // AB-BA lock-order inversions between `state` and GStreamer pad/element locks.
+                if let Some((
+                    enc_el,
+                    codec,
+                    path,
+                    quality,
+                    rate_control,
+                    info_tx,
+                    effective_fps,
+                    is_initial_caps,
+                    plan,
+                )) = update
+                {
                     // Initial sink-pad CAPS fires synchronously before `GstVideoEncoder::set_format()`,
                     // so every encoder accepts resolution-scaled bitrate before session init.
-                    let check_playing =
-                        !is_initial_caps && guard.enc_el.current_state() == gst::State::Playing;
-                    let applied = apply_encoder_bitrate(&guard.enc_el, plan, check_playing);
+                    // Any subsequent CAPS event (even while Paused/transitioning) must honor
+                    // `GST_PARAM_MUTABLE_PLAYING`.
+                    let check_playing = !is_initial_caps;
+                    let applied = apply_encoder_bitrate(&enc_el, plan, check_playing);
                     tracing::info!(
                         "adaptive bitrate (caps): {}x{} @ {} fps ({}, {}, {}, {}) -> target={} kbps, peak={} kbps (applied={applied})",
                         width,
                         height,
                         effective_fps,
-                        guard.codec,
-                        guard.path,
-                        guard.quality,
-                        guard.rate_control,
+                        codec,
+                        path,
+                        quality,
+                        rate_control,
                         plan.target_kbps,
                         plan.max_kbps
                     );
-                    let _ = guard.info_tx.send(StreamInfo {
+                    let _ = info_tx.send(StreamInfo {
                         width,
                         height,
                         fps: effective_fps,
                         target_bitrate_kbps: plan.target_kbps,
                         max_bitrate_kbps: plan.max_kbps,
-                        path: guard.path,
-                        quality: guard.quality,
-                        rate_control: guard.rate_control.clone(),
+                        path,
+                        quality,
+                        rate_control,
                     });
                 }
             }
@@ -392,26 +422,44 @@ impl AdaptiveBitrateController {
     }
 
     pub fn update_transport_path(&self, path: TransportPath, is_playing: bool) {
-        if let Ok(mut guard) = self.state.lock() {
+        let snapshot = if let Ok(mut guard) = self.state.lock() {
             if guard.path == path {
                 return;
             }
             guard.path = path;
-            Self::reapply_locked(&mut guard, is_playing, "path");
+            Some(Self::snapshot_locked(&guard))
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            Self::apply_snapshot(snap, is_playing, "path");
         }
     }
 
     pub fn update_quality(&self, quality: QualityPreset, is_playing: bool) {
-        if let Ok(mut guard) = self.state.lock() {
+        let snapshot = if let Ok(mut guard) = self.state.lock() {
             if guard.quality == quality {
                 return;
             }
             guard.quality = quality;
-            Self::reapply_locked(&mut guard, is_playing, "quality");
+            Some(Self::snapshot_locked(&guard))
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            Self::apply_snapshot(snap, is_playing, "quality");
         }
     }
 
-    fn reapply_locked(guard: &mut AdaptiveBitrateState, is_playing: bool, trigger: &str) {
+    fn snapshot_locked(
+        guard: &AdaptiveBitrateState,
+    ) -> (
+        gst::Element,
+        CodecChoice,
+        BitratePlan,
+        StreamInfo,
+        mpsc::UnboundedSender<StreamInfo>,
+    ) {
         let plan = compute_bitrate(BitrateInput {
             width: guard.width,
             height: guard.height,
@@ -420,30 +468,51 @@ impl AdaptiveBitrateController {
             path: guard.path,
             quality: guard.quality,
         });
-        let applied = apply_encoder_bitrate(&guard.enc_el, plan, is_playing);
+        let info = StreamInfo {
+            width: guard.width,
+            height: guard.height,
+            fps: guard.fps,
+            target_bitrate_kbps: plan.target_kbps,
+            max_bitrate_kbps: plan.max_kbps,
+            path: guard.path,
+            quality: guard.quality,
+            rate_control: guard.rate_control.clone(),
+        };
+        (
+            guard.enc_el.clone(),
+            guard.codec,
+            plan,
+            info,
+            guard.info_tx.clone(),
+        )
+    }
+
+    fn apply_snapshot(
+        (enc_el, codec, plan, info, info_tx): (
+            gst::Element,
+            CodecChoice,
+            BitratePlan,
+            StreamInfo,
+            mpsc::UnboundedSender<StreamInfo>,
+        ),
+        is_playing: bool,
+        trigger: &str,
+    ) {
+        let applied = apply_encoder_bitrate(&enc_el, plan, is_playing);
         tracing::info!(
             "adaptive bitrate ({trigger}): {}x{} @ {} fps ({}, {}, {}, {}) -> target={} kbps, peak={} kbps (applied={applied})",
-            guard.width,
-            guard.height,
-            guard.fps,
-            guard.codec,
-            guard.path,
-            guard.quality,
-            guard.rate_control,
+            info.width,
+            info.height,
+            info.fps,
+            codec,
+            info.path,
+            info.quality,
+            info.rate_control,
             plan.target_kbps,
             plan.max_kbps
         );
         if applied {
-            let _ = guard.info_tx.send(StreamInfo {
-                width: guard.width,
-                height: guard.height,
-                fps: guard.fps,
-                target_bitrate_kbps: plan.target_kbps,
-                max_bitrate_kbps: plan.max_kbps,
-                path: guard.path,
-                quality: guard.quality,
-                rate_control: guard.rate_control.clone(),
-            });
+            let _ = info_tx.send(info);
         }
     }
 }
@@ -471,6 +540,8 @@ const MAX_PENDING_CODEC_FRAMES: usize = 32;
 struct CodecLatencyTracker {
     pending: VecDeque<(u64, Instant)>,
     pts_offset_ns: Option<u64>,
+    candidate_shifts: Vec<u64>,
+    consecutive_misses: u32,
     sum_us: u64,
     samples: u32,
     max_us: u32,
@@ -524,7 +595,7 @@ impl PipelineTelemetry {
 
     pub fn record_gap(&self) {
         let now = Instant::now();
-        let mut guard = self.last_gap_at.lock().expect("gap mutex poisoned");
+        let mut guard = self.last_gap_at.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = *guard {
             let gap_ms = now.saturating_duration_since(prev).as_millis();
             if gap_ms < MAX_TRACKED_GAP_MS {
@@ -538,7 +609,7 @@ impl PipelineTelemetry {
         let Some(pts) = pts_ns else {
             return;
         };
-        let mut guard = self.latency.lock().expect("latency mutex poisoned");
+        let mut guard = self.latency.lock().unwrap_or_else(|e| e.into_inner());
         if guard.pending.len() >= MAX_PENDING_CODEC_FRAMES {
             guard.pending.pop_front();
         }
@@ -550,31 +621,58 @@ impl PipelineTelemetry {
             return;
         };
         let now = Instant::now();
-        let mut guard = self.latency.lock().expect("latency mutex poisoned");
+        let mut guard = self.latency.lock().unwrap_or_else(|e| e.into_inner());
         let offset = guard.pts_offset_ns.unwrap_or(0);
-        let matched_pos = guard
+        let mut matched_pos = guard
             .pending
             .iter()
-            .position(|(p, _)| p.checked_add(offset) == Some(pts))
-            .or_else(|| {
-                // GstVideoEncoder subclasses (such as NVENC) commonly shift output PTS by a large
-                // constant min-PTS offset (e.g. +1000h = 3.6e15 ns). Learn that shift on the
-                // first output buffer so latency matching stays exact across dropped frames.
-                if guard.pts_offset_ns.is_none()
-                    && let Some((first_p, _)) = guard.pending.front().copied()
-                    && let Some(shift) = pts.checked_sub(first_p)
-                    && shift >= 1_000_000_000
-                {
-                    guard.pts_offset_ns = Some(shift);
-                    return Some(0);
+            .position(|(p, _)| p.checked_add(offset) == Some(pts));
+
+        if matched_pos.is_none() && guard.pts_offset_ns.is_none() {
+            // GstVideoEncoder subclasses (such as NVENC) commonly shift output PTS by a large
+            // constant min-PTS offset (e.g. +1000h = 3.6e15 ns). Disambiguate the true constant
+            // shift even if frame 0 was dropped by intersecting candidate shifts across frames.
+            if !guard.candidate_shifts.is_empty() {
+                let mut confirmed: Option<(u64, usize)> = None;
+                for &cand in &guard.candidate_shifts {
+                    if let Some(pos) = guard
+                        .pending
+                        .iter()
+                        .position(|(p, _)| p.checked_add(cand) == Some(pts))
+                    {
+                        confirmed = Some((cand, pos));
+                        break;
+                    }
                 }
-                None
-            });
+                if let Some((shift, pos)) = confirmed {
+                    guard.pts_offset_ns = Some(shift);
+                    guard.candidate_shifts.clear();
+                    matched_pos = Some(pos);
+                }
+            }
+
+            if matched_pos.is_none() {
+                let cands: Vec<u64> = guard
+                    .pending
+                    .iter()
+                    .filter_map(|(p, _)| pts.checked_sub(*p).filter(|&s| s >= 1_000_000_000))
+                    .collect();
+                if cands.len() == 1 && guard.pending.len() == 1 {
+                    guard.pts_offset_ns = Some(cands[0]);
+                    guard.candidate_shifts.clear();
+                    matched_pos = Some(0);
+                } else if !cands.is_empty() {
+                    guard.candidate_shifts = cands;
+                }
+            }
+        }
 
         if let Some(pos) = matched_pos {
+            guard.consecutive_misses = 0;
             if guard.pts_offset_ns.is_none() {
                 guard.pts_offset_ns = Some(0);
             }
+            guard.candidate_shifts.clear();
             for _ in 0..pos {
                 guard.pending.pop_front();
             }
@@ -586,6 +684,13 @@ impl PipelineTelemetry {
                 guard.sum_us += us as u64;
                 guard.samples += 1;
                 guard.max_us = guard.max_us.max(us);
+            }
+        } else if guard.pts_offset_ns.is_some() {
+            guard.consecutive_misses = guard.consecutive_misses.saturating_add(1);
+            if guard.consecutive_misses >= 8 {
+                guard.pts_offset_ns = None;
+                guard.candidate_shifts.clear();
+                guard.consecutive_misses = 0;
             }
         }
     }
@@ -604,7 +709,7 @@ impl PipelineTelemetry {
         let ipc_queue_max = self.ipc_queue_max.swap(0, Ordering::Relaxed);
 
         let (codec_avg_ms_x10, codec_max_ms_x10) = {
-            let mut guard = self.latency.lock().expect("latency mutex poisoned");
+            let mut guard = self.latency.lock().unwrap_or_else(|e| e.into_inner());
             let sum_us = std::mem::take(&mut guard.sum_us);
             let samples = std::mem::take(&mut guard.samples);
             let max_us = std::mem::take(&mut guard.max_us);
@@ -938,6 +1043,28 @@ where
         .ok_or_else(|| anyhow::anyhow!("pipeline has no GStreamer bus"))?;
     let bus_for_cleanup = bus.clone();
 
+    struct PipelineCleanupGuard {
+        pipeline: gst::Pipeline,
+        bus: gst::Bus,
+        armed: bool,
+    }
+    impl Drop for PipelineCleanupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.bus.set_flushing(true);
+                let p = self.pipeline.clone();
+                std::thread::spawn(move || {
+                    let _ = p.set_state(gst::State::Null);
+                });
+            }
+        }
+    }
+    let mut cleanup_guard = PipelineCleanupGuard {
+        pipeline: pipeline.clone(),
+        bus: bus_for_cleanup.clone(),
+        armed: true,
+    };
+
     let (bus_err_tx, mut bus_err_rx) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         while let Some(msg) = bus.timed_pop(gst::ClockTime::NONE) {
@@ -1220,7 +1347,8 @@ where
     }
     .await;
 
-    let _ = pipeline.set_state(gst::State::Null);
+    cleanup_guard.armed = false;
+    let _ = set_pipeline_state(&pipeline, gst::State::Null).await;
     bus_for_cleanup.set_flushing(true);
     Ok(reason)
 }
@@ -1782,6 +1910,28 @@ mod tests {
         let stats = t.snapshot_and_reset(1000);
         assert!(stats.codec_avg_ms_x10 >= 10);
         assert!(stats.codec_max_ms_x10 >= stats.codec_avg_ms_x10);
+    }
+
+    #[test]
+    fn pipeline_telemetry_recovers_constant_pts_shift_when_frame_zero_is_dropped() {
+        const SHIFT_1000H_NS: u64 = 3_600_000_000_000_000;
+        let t = PipelineTelemetry::new_tx();
+        // Frame 0 (pts=0) is enqueued and dropped by the encoder before any output arrives.
+        t.record_codec_in(Some(0));
+        t.record_codec_in(Some(16_666_666));
+        t.record_codec_in(Some(33_333_333));
+        std::thread::sleep(Duration::from_millis(2));
+        // First output corresponds to frame 1 (frame 0 was dropped).
+        t.record_codec_out(Some(SHIFT_1000H_NS + 16_666_666));
+        // Second output corresponds to frame 2, disambiguating the true constant shift.
+        t.record_codec_out(Some(SHIFT_1000H_NS + 33_333_333));
+
+        let stats = t.snapshot_and_reset(1000);
+        assert!(
+            stats.codec_avg_ms_x10 >= 10,
+            "expected latency matching to recover after dropped frame 0, got {}",
+            stats.codec_avg_ms_x10
+        );
     }
 
     #[test]

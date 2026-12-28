@@ -125,6 +125,12 @@ pub async fn write_ipc_msg<W: AsyncWrite + Unpin>(writer: &mut W, msg: &IpcMessa
         }
         IpcMessage::Error(text) => {
             let bytes = text.as_bytes();
+            if bytes.len() > MAX_VIDEO_FRAME_LEN {
+                bail!(
+                    "IPC Error payload too large ({} > {MAX_VIDEO_FRAME_LEN})",
+                    bytes.len()
+                );
+            }
             let mut header = [0u8; 5];
             header[0] = IPC_TAG_ERROR;
             header[1..5].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
@@ -210,12 +216,50 @@ pub async fn read_ipc_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
         bail!("incoming IPC payload too large ({len} > {MAX_VIDEO_FRAME_LEN})");
     }
 
-    let mut payload = vec![0u8; len];
+    // Validate tag and payload-size invariants before allocating or reading payload bytes.
+    match tag {
+        IPC_TAG_REQUEST_KEYFRAME | IPC_TAG_STOP | IPC_TAG_VIEWER_CLOSED => {
+            if len != 0 {
+                bail!("zero-payload IPC tag 0x{tag:02x} had unexpected length {len}");
+            }
+        }
+        IPC_TAG_SET_TRANSPORT_PATH | IPC_TAG_SET_QUALITY => {
+            if len != 1 {
+                bail!("IPC tag 0x{tag:02x} invalid payload len ({len} != 1)");
+            }
+        }
+        IPC_TAG_WORKER_STATS => {
+            if len != WORKER_STATS_PAYLOAD_LEN {
+                bail!("IPC WorkerStats payload invalid len ({len} != {WORKER_STATS_PAYLOAD_LEN})");
+            }
+        }
+        IPC_TAG_VIDEO_FRAME => {
+            if len < 9 {
+                bail!("IPC VideoFrame payload too short ({len} < 9)");
+            }
+        }
+        IPC_TAG_STREAM_INFO => {
+            if len < 22 {
+                bail!("IPC StreamInfo payload too short ({len} < 22)");
+            }
+        }
+        IPC_TAG_ERROR => {}
+        other => bail!("unknown IPC message tag 0x{other:02x}"),
+    }
+
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
     if len > 0 {
-        reader
-            .read_exact(&mut payload)
+        let mut limited = reader.take(len as u64);
+        limited
+            .read_to_end(&mut payload)
             .await
             .context("failed reading IPC payload")?;
+        if payload.len() != len {
+            bail!(
+                "failed reading IPC payload: unexpected EOF ({} < {len} bytes)",
+                payload.len()
+            );
+        }
     }
 
     let msg = match tag {

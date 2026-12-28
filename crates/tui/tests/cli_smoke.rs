@@ -134,3 +134,35 @@ fn cli_id_add_and_contacts_roundtrip() {
     assert!(cfg_c.contains(&peer_a));
     assert!(cfg_c.contains("pending_invite_token"));
 }
+
+#[test]
+fn headless_exits_cleanly_on_stdin_eof() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let mut child = Command::new(gander_bin())
+        .args(["--headless", "--no-relay", "--no-n0", "--no-mdns"])
+        .env("XDG_CONFIG_HOME", tmp.path().join("cfg"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("XDG_RUNTIME_DIR", tmp.path().join("run"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("gander --headless hung on stdin EOF");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "headless exited with {status}");
+}

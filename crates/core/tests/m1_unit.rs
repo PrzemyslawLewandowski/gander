@@ -308,6 +308,25 @@ fn asymmetric_codec_negotiation_matrix_candidates_and_stripping() {
         Some(CodecChoice::sw(Codec::H264))
     );
 
+    // ForceCodec::H264Sw must NOT succeed when peers lack SW H.264 encoder/decoder.
+    let hw_only_no_sw = Capabilities {
+        hw_encoders: vec![Codec::H264],
+        hw_decoders: vec![Codec::H264],
+        sw_encoders: vec![],
+        sw_decoders: vec![],
+    };
+    assert_eq!(
+        negotiate(
+            &hw_only_no_sw,
+            &hw_only_no_sw,
+            &VideoConfig {
+                force_codec: ForceCodec::H264Sw,
+                ..VideoConfig::default()
+            }
+        ),
+        NegotiatedCodecs { tx: None, rx: None }
+    );
+
     // negotiate_tx_candidates ordering: HW-HW [AV1, HEVC, H264], then HW->SW, SW->HW, SW-SW.
     let candidates = negotiate_tx_candidates(&all_hw, &all_hw, &cfg);
     assert_eq!(
@@ -568,6 +587,31 @@ async fn protocol_and_ipc_framing_roundtrips() {
     drop(vw);
     assert_eq!(read_video_frame(&mut vr).await.unwrap(), Some(frame));
     assert_eq!(read_video_frame(&mut vr).await.unwrap(), None);
+
+    // 2b. Zero-payload tags with non-zero length and truncated multi-MiB frames are rejected
+    //     without pre-allocating the full declared length.
+    {
+        use tokio::io::AsyncWriteExt;
+        // TAG_ACCEPT_SHARE (0x09) with invalid len=4
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(&[0x09, 0, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
+        drop(w);
+        assert!(read_control_msg(&mut r).await.is_err());
+
+        // IPC_TAG_STOP (0x03) with invalid len=4
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(&[0x03, 0, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
+        drop(w);
+        assert!(read_ipc_msg(&mut r).await.is_err());
+
+        // Declared 16 MiB video frame followed immediately by EOF fails cleanly on short read.
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(&(16u32 * 1024 * 1024).to_be_bytes())
+            .await
+            .unwrap();
+        drop(w);
+        assert!(read_video_frame(&mut r).await.is_err());
+    }
 
     // 3. IPC messages over platform IPC transport.
     let ipc_msgs = vec![

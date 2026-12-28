@@ -702,20 +702,18 @@ impl P2pHandle {
         self.endpoint.addr()
     }
 
+    fn send_control(&self, peer_id: EndpointId, msg: ControlMessage) -> Result<()> {
+        self.cmd_tx
+            .send(SessionCommand::Control { peer_id, msg })
+            .map_err(|_| anyhow::anyhow!("P2P node has shut down"))
+    }
+
     pub fn send_chat(&self, peer_id: EndpointId, id: Uuid, ts: u64, body: String) -> Result<()> {
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::ChatMsg { id, ts, body },
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::ChatMsg { id, ts, body })
     }
 
     pub fn send_ack(&self, peer_id: EndpointId, id: Uuid, ts: u64) -> Result<()> {
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::Ack { id, ts },
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::Ack { id, ts })
     }
 
     pub fn send_offer_share(
@@ -724,28 +722,16 @@ impl P2pHandle {
         codec: CodecChoice,
         fps: u32,
     ) -> Result<()> {
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::OfferShare { codec, fps },
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::OfferShare { codec, fps })
     }
 
     pub fn send_accept_share(&self, peer_id: EndpointId) -> Result<()> {
         self.reset_stats(peer_id);
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::AcceptShare,
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::AcceptShare)
     }
 
     pub fn send_decline_share(&self, peer_id: EndpointId) -> Result<()> {
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::DeclineShare,
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::DeclineShare)
     }
 
     pub fn send_start_share(
@@ -757,40 +743,27 @@ impl P2pHandle {
         height: u32,
     ) -> Result<()> {
         self.reset_stats(peer_id);
-        let _ = self.cmd_tx.send(SessionCommand::Control {
+        self.send_control(
             peer_id,
-            msg: ControlMessage::StartShare {
+            ControlMessage::StartShare {
                 codec,
                 fps,
                 width,
                 height,
             },
-        });
-        Ok(())
+        )
     }
 
     pub fn send_stop_share(&self, peer_id: EndpointId) -> Result<()> {
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::StopShare,
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::StopShare)
     }
 
     pub fn send_request_keyframe(&self, peer_id: EndpointId) -> Result<()> {
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::RequestKeyframe,
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::RequestKeyframe)
     }
 
     pub fn send_rx_codec_failed(&self, peer_id: EndpointId, codec: CodecChoice) -> Result<()> {
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::RxCodecFailed { codec },
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::RxCodecFailed { codec })
     }
 
     pub fn send_share_tuning(
@@ -799,11 +772,7 @@ impl P2pHandle {
         quality: Option<QualityPreset>,
         fps: Option<u32>,
     ) -> Result<()> {
-        let _ = self.cmd_tx.send(SessionCommand::Control {
-            peer_id,
-            msg: ControlMessage::ShareTuning { quality, fps },
-        });
-        Ok(())
+        self.send_control(peer_id, ControlMessage::ShareTuning { quality, fps })
     }
 
     /// Enqueue an encoded video frame for low-latency transmission to `peer_id`.
@@ -1028,6 +997,7 @@ struct ActiveSession {
     session_id: u64,
     conn: Connection,
     is_initiator: bool,
+    ready: bool,
     started_at: Instant,
     ctrl_tx: mpsc::Sender<ControlMessage>,
     task: tokio::task::JoinHandle<()>,
@@ -1072,7 +1042,7 @@ async fn run_node_supervisor(
 
     let (conn_in_tx, mut conn_in_rx) = mpsc::unbounded_channel::<IncomingConn>();
     let (session_done_tx, mut session_done_rx) = mpsc::unbounded_channel::<SessionEnded>();
-    let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<EndpointId>();
+    let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<(EndpointId, u64)>();
     let (mdns_tx, mut mdns_rx) = mpsc::unbounded_channel::<EndpointId>();
 
     // 1. Accept loop: QUIC-level blocklist drop, fast-path allowed peers, bounded peek for unknowns.
@@ -1464,9 +1434,14 @@ async fn run_node_supervisor(
                 }
             }
 
-            Some(ready_peer) = ready_rx.recv() => {
+            Some((ready_peer, ready_session_id)) = ready_rx.recv() => {
                 if let Some(entry) = peers.get_mut(&ready_peer) {
                     entry.invite_token = None;
+                    if let Some(sess) = entry.active.as_mut()
+                        && sess.session_id == ready_session_id
+                    {
+                        sess.ready = true;
+                    }
                 }
             }
 
@@ -1517,9 +1492,19 @@ async fn run_node_supervisor(
                 };
 
                 // Per-peer deterministic tie-breaking on simultaneous dial collisions.
+                // Never preempt an already-established (`ready`) session with a late duplicate
+                // from the opposite direction (which would drop queued control/video traffic).
                 if let Some(existing) = entry.active.as_ref()
                     && existing.is_initiator != is_initiator
                 {
+                    if existing.ready {
+                        debug!(
+                            "keeping established session {} with {peer_id}; closing late duplicate",
+                            existing.session_id
+                        );
+                        conn.close(VarInt::from_u32(2), b"duplicate");
+                        continue;
+                    }
                     let prefer_initiator = local_id.as_bytes() < peer_id.as_bytes();
                     if is_initiator != prefer_initiator {
                         debug!("closing duplicate simultaneous connection with {peer_id} (tie-break)");
@@ -1570,6 +1555,7 @@ async fn run_node_supervisor(
                 let task = tokio::spawn(async move {
                     if let Err(e) = run_session(
                         peer_id,
+                        session_id,
                         conn_clone,
                         is_initiator,
                         pre,
@@ -1600,6 +1586,7 @@ async fn run_node_supervisor(
                     session_id,
                     conn,
                     is_initiator,
+                    ready: false,
                     started_at: Instant::now(),
                     ctrl_tx,
                     task,
@@ -1795,6 +1782,7 @@ fn deliver_incoming_video(
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     peer_id: EndpointId,
+    session_id: u64,
     conn: Connection,
     is_initiator: bool,
     pre: Option<PreHandshake>,
@@ -1805,7 +1793,7 @@ async fn run_session(
     event_tx: mpsc::UnboundedSender<NetEvent>,
     video_sink: VideoSinkSlot,
     stats: Arc<TransportStatsInner>,
-    ready_tx: mpsc::UnboundedSender<EndpointId>,
+    ready_tx: mpsc::UnboundedSender<(EndpointId, u64)>,
 ) -> Result<()> {
     stats.set_max_datagram_size(conn.max_datagram_size());
 
@@ -1889,7 +1877,7 @@ async fn run_session(
         .context("session handshake timed out")??;
 
     let negotiated = negotiate(&local_hello.caps, &remote_hello.caps, &video_config);
-    let _ = ready_tx.send(peer_id);
+    let _ = ready_tx.send((peer_id, session_id));
 
     // Emit initial connection state (DirectP2p vs Relay) and SessionReady.
     let initial_state = classify_conn_state(&conn);

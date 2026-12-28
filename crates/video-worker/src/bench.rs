@@ -1,4 +1,6 @@
-use crate::common::{apply_encoder_bitrate, configure_hw_rate_control, sw_encoder_element};
+use crate::common::{apply_encoder_bitrate, configure_hw_rate_control, parser_element, sw_encoder_element};
+#[cfg(target_os = "linux")]
+use crate::probe::{has_element, pick_linux_hw_decoder, pick_linux_hw_encoder};
 #[cfg(target_os = "windows")]
 use crate::probe::{pick_win_hw_decoder, pick_win_hw_encoder};
 use crate::probe::{pick_sw_h264_decoder, probe_capabilities};
@@ -79,11 +81,7 @@ fn bench_one(choice: CodecChoice, duration_secs: u64) -> Result<BenchResult> {
     });
 
     let (enc, parse, dec) = build_elements_desc(choice, plan.target_kbps, fps as u32)?;
-    let pre = if choice.tx_hw && cfg!(target_os = "linux") {
-        "vapostproc"
-    } else {
-        "videoconvert"
-    };
+    let pre = bench_pre_encoder_stage(&enc, choice.tx_hw);
 
     let pipeline_str = format!(
         "videotestsrc is-live=false num-buffers={num_buffers} pattern=smpte ! \
@@ -160,6 +158,21 @@ fn bench_one(choice: CodecChoice, duration_secs: u64) -> Result<BenchResult> {
     })
 }
 
+fn bench_pre_encoder_stage(enc: &str, tx_hw: bool) -> &'static str {
+    #[cfg(target_os = "linux")]
+    if tx_hw {
+        if enc.starts_with("va") {
+            return "vapostproc";
+        }
+        if enc.starts_with("nv") && has_element("cudaupload") && has_element("cudaconvertscale") {
+            return "cudaupload ! cudaconvertscale";
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (enc, tx_hw);
+    "videoconvert"
+}
+
 fn build_elements_desc(
     choice: CodecChoice,
     target_kbps: u32,
@@ -167,11 +180,13 @@ fn build_elements_desc(
 ) -> Result<(String, &'static str, String)> {
     match (choice.codec, choice.tx_hw) {
         #[cfg(target_os = "linux")]
-        (Codec::Av1, true) => Ok(("vaav1enc name=enc".into(), "av1parse", "vaav1dec".into())),
-        #[cfg(target_os = "linux")]
-        (Codec::Hevc, true) => Ok(("vah265enc name=enc".into(), "h265parse", "vah265dec".into())),
-        #[cfg(target_os = "linux")]
-        (Codec::H264, true) => Ok(("vah264enc name=enc".into(), "h264parse", "vah264dec".into())),
+        (codec, true) => {
+            let enc = pick_linux_hw_encoder(codec)
+                .ok_or_else(|| anyhow::anyhow!("no Linux HW encoder found for {codec}"))?;
+            let dec = pick_linux_hw_decoder(codec)
+                .ok_or_else(|| anyhow::anyhow!("no Linux HW decoder found for {codec}"))?;
+            Ok((format!("{enc} name=enc"), parser_element(codec), dec.into()))
+        }
         #[cfg(target_os = "macos")]
         (Codec::Hevc, true) => Ok((
             "vtenc_h265 name=enc realtime=true allow-frame-reordering=false".into(),
@@ -190,12 +205,7 @@ fn build_elements_desc(
                 .ok_or_else(|| anyhow::anyhow!("no Windows HW encoder found for {codec}"))?;
             let dec = pick_win_hw_decoder(codec)
                 .ok_or_else(|| anyhow::anyhow!("no Windows HW decoder found for {codec}"))?;
-            let parse = match codec {
-                Codec::Av1 => "av1parse",
-                Codec::Hevc => "h265parse",
-                Codec::H264 => "h264parse",
-            };
-            Ok((format!("{enc} name=enc"), parse, dec.into()))
+            Ok((format!("{enc} name=enc"), parser_element(codec), dec.into()))
         }
         (Codec::H264, false) => {
             let enc = sw_encoder_element(target_kbps, fps, 2)?;
@@ -256,4 +266,20 @@ fn process_cpu_secs() -> f64 {
     }
 
     0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_pre_encoder_stage_matches_encoder_family() {
+        gst::init().unwrap();
+        assert_eq!(bench_pre_encoder_stage("x264enc name=enc", false), "videoconvert");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(bench_pre_encoder_stage("vah264enc name=enc", true), "vapostproc");
+            assert_ne!(bench_pre_encoder_stage("nvh264enc name=enc", true), "vapostproc");
+        }
+    }
 }
