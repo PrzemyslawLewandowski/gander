@@ -85,10 +85,10 @@ pub fn sw_encoder_element(bitrate_kbps: u32, fps: u32, threads: u32) -> Result<S
     let gop = gop_size_for_fps(fps);
     match pick_sw_h264_encoder() {
         Some("x264enc") => Ok(format!(
-            "x264enc name=enc speed-preset=ultrafast tune=zerolatency bframes=0 threads={threads} bitrate={bitrate_kbps} key-int-max={gop}"
+            "video/x-raw,format=I420 ! x264enc name=enc speed-preset=ultrafast tune=zerolatency bframes=0 threads={threads} bitrate={bitrate_kbps} key-int-max={gop}"
         )),
         Some("openh264enc") => Ok(format!(
-            "openh264enc name=enc bitrate={} complexity=low gop-size={gop}",
+            "video/x-raw,format=I420 ! openh264enc name=enc bitrate={} complexity=low gop-size={gop}",
             bitrate_kbps.saturating_mul(1000)
         )),
         _ => bail!("no software H.264 encoder (x264enc or openh264enc) installed"),
@@ -721,10 +721,9 @@ pub fn attach_rx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTeleme
     }
 }
 
-/// Wire an `appsink` named `"sink"` to forward encoded access units over `tx` and return both the
-/// sink and an atomic counter of emitted frames.
-#[allow(dead_code)]
-pub fn attach_appsink_counted(
+/// Test-only helper for raw-video `appsink` pipelines without codec caps.
+#[cfg(test)]
+fn attach_raw_appsink_counted(
     pipeline: &gst::Pipeline,
     tx: mpsc::Sender<IpcMessage>,
 ) -> Result<(AppSink, Arc<AtomicU64>)> {
@@ -822,13 +821,6 @@ fn attach_appsink_counted_with_telemetry(
     );
 
     Ok((appsink, frame_counter))
-}
-
-/// Wire an `appsink` named `"sink"` to forward encoded access units over `tx`.
-#[allow(dead_code)]
-pub fn attach_appsink(pipeline: &gst::Pipeline, tx: mpsc::Sender<IpcMessage>) -> Result<AppSink> {
-    let (appsink, _) = attach_appsink_counted(pipeline, tx)?;
-    Ok(appsink)
 }
 
 /// Wire an `appsink` named `"sink"` with wire-format [`codec_caps`] and [`PipelineTelemetry`]
@@ -1430,7 +1422,7 @@ mod tests {
         .downcast::<gst::Pipeline>()
         .unwrap();
         let (tx, rx) = mpsc::channel(8);
-        let (appsink, counter) = attach_appsink_counted(&pipeline, tx).unwrap();
+        let (appsink, counter) = attach_raw_appsink_counted(&pipeline, tx).unwrap();
 
         let settle = Duration::from_millis(120);
         let started = tokio::time::Instant::now();
@@ -1501,7 +1493,7 @@ mod tests {
         .downcast::<gst::Pipeline>()
         .unwrap();
         let (tx, rx) = mpsc::channel(8);
-        let (appsink, counter) = attach_appsink_counted(&pipeline, tx).unwrap();
+        let (appsink, counter) = attach_raw_appsink_counted(&pipeline, tx).unwrap();
 
         let started = tokio::time::Instant::now();
         let worker_task = tokio::spawn(async move {
@@ -1574,7 +1566,8 @@ mod tests {
         let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
         let (mut worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
         let (tx, rx) = mpsc::channel(16);
-        let appsink = attach_appsink(&pipeline, tx).unwrap();
+        let telemetry = Arc::new(PipelineTelemetry::new_tx());
+        let appsink = attach_appsink_telemetry(&pipeline, Codec::H264, tx, telemetry).unwrap();
         let enc_el = pipeline.by_name("enc").unwrap();
 
         let worker_task = tokio::spawn(async move {
@@ -1845,6 +1838,89 @@ mod tests {
         data.starts_with(&[0x00, 0x00, 0x00, 0x01]) || data.starts_with(&[0x00, 0x00, 0x01])
     }
 
+    /// Check that an AV1 `obu-stream` access unit begins with a valid OBU header
+    /// (`obu_forbidden_bit == 0`, `obu_has_size_field == 1`, and a non-zero `obu_type`).
+    fn has_av1_obu_stream_header(data: &[u8]) -> bool {
+        let Some(&hdr) = data.first() else {
+            return false;
+        };
+        let forbidden = (hdr & 0x80) != 0;
+        let obu_type = (hdr >> 3) & 0x0f;
+        let has_size_field = (hdr & 0x02) != 0;
+        !forbidden && obu_type != 0 && has_size_field
+    }
+
+    fn wait_for_pipeline_eos(pipeline: &gst::Pipeline, timeout: Duration, label: &str) {
+        let bus = pipeline.bus().expect("pipeline missing GStreamer bus");
+        let gst_timeout = gst::ClockTime::from_nseconds(timeout.as_nanos() as u64);
+        let mut got_eos = false;
+        while let Some(msg) = bus.timed_pop(gst_timeout) {
+            match msg.view() {
+                gst::MessageView::Eos(..) => {
+                    got_eos = true;
+                    break;
+                }
+                gst::MessageView::Error(err) => {
+                    let _ = pipeline.set_state(gst::State::Null);
+                    panic!("{label} failed: {} ({:?})", err.error(), err.debug());
+                }
+                _ => {}
+            }
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        assert!(got_eos, "{label} timed out after {timeout:?} before EOS");
+    }
+
+    fn capture_tx_wire_frames(tx_str: &str, codec: Codec, label: &str) -> Vec<(u64, Bytes)> {
+        let tx_pipeline = gst::parse::launch(tx_str)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        if let Some(parse_el) = tx_pipeline.by_name("parse") {
+            set_i32_prop_if_matching(&parse_el, "config-interval", -1);
+        }
+        let (tx, mut rx) = mpsc::channel(32);
+        let telemetry = Arc::new(PipelineTelemetry::new_tx());
+        let _appsink = attach_appsink_telemetry(&tx_pipeline, codec, tx, telemetry).unwrap();
+
+        tx_pipeline.set_state(gst::State::Playing).unwrap();
+        wait_for_pipeline_eos(&tx_pipeline, Duration::from_secs(5), label);
+
+        let mut frames = Vec::new();
+        while let Ok(IpcMessage::VideoFrame { pts_ns, data, .. }) = rx.try_recv() {
+            frames.push((pts_ns, data));
+        }
+        frames
+    }
+
+    fn assert_rx_decodes_wire_frames(codec: Codec, dec: &str, frames: &[(u64, Bytes)]) {
+        let parse = parser_element(codec);
+        let rx_str = format!("appsrc name=src ! {parse} ! {dec} name=dec ! fakesink sync=false");
+        let rx_pipeline = gst::parse::launch(&rx_str)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let rx_telemetry = Arc::new(PipelineTelemetry::new_rx());
+        attach_rx_probes(&rx_pipeline, &rx_telemetry);
+        let appsrc = get_appsrc(&rx_pipeline, codec).unwrap();
+
+        rx_pipeline.set_state(gst::State::Playing).unwrap();
+        for (pts_ns, data) in frames {
+            push_frame_to_appsrc(&appsrc, *pts_ns, data).unwrap();
+        }
+        let _ = appsrc.end_of_stream();
+
+        wait_for_pipeline_eos(
+            &rx_pipeline,
+            Duration::from_secs(5),
+            &format!("RX {codec} decode ({dec})"),
+        );
+        assert!(
+            rx_telemetry.codec_out_frames.load(Ordering::Relaxed) > 0,
+            "expected RX {codec} decoder `{dec}` to output decoded frames"
+        );
+    }
+
     #[test]
     fn tx_appsink_converts_hvc1_to_annex_b_byte_stream_for_rx_decoder() {
         gst::init().unwrap();
@@ -1857,183 +1933,208 @@ mod tests {
             "vapostproc ! vah265enc"
         } else if crate::probe::has_element("vtenc_h265") {
             "videoconvert ! vtenc_h265 realtime=true allow-frame-reordering=false"
+        } else if let Some(enc) = [
+            "nvautogpuh265enc",
+            "nvh265enc",
+            "d3d12h265enc",
+            "nvd3d11h265enc",
+            "qsvh265enc",
+            "amfh265enc",
+            "mfh265enc",
+            "x265enc",
+        ]
+        .into_iter()
+        .find(|e| crate::probe::has_element(e))
+        {
+            return run_hevc_hvc1_roundtrip(&format!("videoconvert ! {enc}"));
         } else {
             return;
         };
 
+        run_hevc_hvc1_roundtrip(enc_stage);
+    }
+
+    fn run_hevc_hvc1_roundtrip(enc_stage: &str) {
         // Force `hvc1` (length-prefixed + out-of-band `codec_data`, matching macOS `vtenc_h265`)
         // before the TX parser so this test fails unless `attach_appsink_telemetry` constrains
         // `appsink` caps to `codec_caps(Codec::Hevc)` (`stream-format=byte-stream,alignment=au`).
         let tx_str = format!(
-            "videotestsrc num-buffers=8 ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+            "videotestsrc num-buffers=8 ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! \
              {enc_stage} ! h265parse ! video/x-h265,stream-format=hvc1,alignment=au ! \
              h265parse name=parse ! appsink name=sink sync=false"
         );
-        let tx_pipeline = gst::parse::launch(&tx_str)
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
-        set_i32_prop_if_matching(
-            &tx_pipeline.by_name("parse").unwrap(),
-            "config-interval",
-            -1,
-        );
-        let (tx, mut rx) = mpsc::channel(32);
-        let telemetry = Arc::new(PipelineTelemetry::new_tx());
-        let _appsink =
-            attach_appsink_telemetry(&tx_pipeline, Codec::Hevc, tx, telemetry).unwrap();
-
-        tx_pipeline.set_state(gst::State::Playing).unwrap();
-        let bus = tx_pipeline.bus().unwrap();
-        while let Some(msg) = bus.timed_pop(gst::ClockTime::from_seconds(5)) {
-            match msg.view() {
-                gst::MessageView::Eos(..) => break,
-                gst::MessageView::Error(err) => {
-                    panic!("TX hvc1->byte-stream failed: {} ({:?})", err.error(), err.debug());
-                }
-                _ => {}
-            }
+        let frames = capture_tx_wire_frames(&tx_str, Codec::Hevc, "TX hvc1->byte-stream");
+        assert!(!frames.is_empty(), "expected TX appsink to emit HEVC frames");
+        for (idx, (_, data)) in frames.iter().enumerate() {
+            assert!(
+                has_annex_b_start_code(data),
+                "expected Annex-B start code on HEVC frame #{}, got {:02x?}",
+                idx + 1,
+                &data[..data.len().min(8)]
+            );
         }
-        let _ = tx_pipeline.set_state(gst::State::Null);
 
-        let mut frames = Vec::new();
-        while let Ok(IpcMessage::VideoFrame { pts_ns, data, .. }) = rx.try_recv() {
-            frames.push((pts_ns, data));
-        }
-        assert!(
-            !frames.is_empty(),
-            "expected TX appsink to emit HEVC frames"
-        );
-        assert!(
-            has_annex_b_start_code(&frames[0].1),
-            "expected Annex-B start code on HEVC frame #1, got {:02x?}",
-            &frames[0].1[..frames[0].1.len().min(8)]
-        );
-
-        // Feed the emitted wire frames into the RX pipeline (with HW decoder when available).
-        let dec = if crate::probe::has_element("vah265dec") {
-            "vah265dec"
-        } else if crate::probe::has_element("vtdec_hw") {
-            "vtdec_hw"
-        } else {
+        let Some(dec) = [
+            "vah265dec",
+            "vtdec_hw",
+            "nvh265dec",
+            "d3d12h265dec",
+            "d3d11h265dec",
+            "avdec_h265",
+        ]
+        .into_iter()
+        .find(|d| crate::probe::has_element(d))
+        else {
             return;
         };
-        let rx_str = format!("appsrc name=src ! h265parse ! {dec} name=dec ! fakesink sync=false");
-        let rx_pipeline = gst::parse::launch(&rx_str)
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
-        let rx_telemetry = Arc::new(PipelineTelemetry::new_rx());
-        attach_rx_probes(&rx_pipeline, &rx_telemetry);
-        let appsrc = get_appsrc(&rx_pipeline, Codec::Hevc).unwrap();
-
-        rx_pipeline.set_state(gst::State::Playing).unwrap();
-        for (pts_ns, data) in &frames {
-            push_frame_to_appsrc(&appsrc, *pts_ns, data).unwrap();
-        }
-        let _ = appsrc.end_of_stream();
-
-        let rx_bus = rx_pipeline.bus().unwrap();
-        while let Some(msg) = rx_bus.timed_pop(gst::ClockTime::from_seconds(5)) {
-            match msg.view() {
-                gst::MessageView::Eos(..) => break,
-                gst::MessageView::Error(err) => {
-                    panic!("RX decode failed: {} ({:?})", err.error(), err.debug());
-                }
-                _ => {}
-            }
-        }
-        let _ = rx_pipeline.set_state(gst::State::Null);
-        assert!(
-            rx_telemetry.codec_out_frames.load(Ordering::Relaxed) > 0,
-            "expected RX HEVC decoder to output decoded frames"
-        );
+        assert_rx_decodes_wire_frames(Codec::Hevc, dec, &frames);
     }
 
     #[test]
     fn tx_appsink_converts_avc_to_annex_b_byte_stream_for_rx_decoder() {
         gst::init().unwrap();
-        let (Some(enc), Some(dec)) = (pick_sw_h264_encoder(), pick_sw_h264_decoder()) else {
+        let Some(enc) = pick_sw_h264_encoder() else {
             return;
         };
         if !crate::probe::has_element("h264parse") {
             return;
         }
+        let decoders: Vec<&str> = ["avdec_h264", "openh264dec"]
+            .into_iter()
+            .filter(|d| crate::probe::has_element(d))
+            .collect();
+        if decoders.is_empty() {
+            return;
+        }
+
         let tx_str = format!(
-            "videotestsrc num-buffers=8 ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+            "videotestsrc num-buffers=8 ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! \
              videoconvert ! {enc} ! h264parse ! video/x-h264,stream-format=avc,alignment=au ! \
              h264parse name=parse ! appsink name=sink sync=false"
         );
-        let tx_pipeline = gst::parse::launch(&tx_str)
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
-        set_i32_prop_if_matching(
-            &tx_pipeline.by_name("parse").unwrap(),
-            "config-interval",
-            -1,
-        );
-        let (tx, mut rx) = mpsc::channel(32);
-        let telemetry = Arc::new(PipelineTelemetry::new_tx());
-        let _appsink =
-            attach_appsink_telemetry(&tx_pipeline, Codec::H264, tx, telemetry).unwrap();
-
-        tx_pipeline.set_state(gst::State::Playing).unwrap();
-        let bus = tx_pipeline.bus().unwrap();
-        while let Some(msg) = bus.timed_pop(gst::ClockTime::from_seconds(5)) {
-            match msg.view() {
-                gst::MessageView::Eos(..) => break,
-                gst::MessageView::Error(err) => {
-                    panic!("TX avc->byte-stream failed: {} ({:?})", err.error(), err.debug());
-                }
-                _ => {}
-            }
+        let frames = capture_tx_wire_frames(&tx_str, Codec::H264, "TX avc->byte-stream");
+        assert!(!frames.is_empty(), "expected TX appsink to emit H.264 frames");
+        for (idx, (_, data)) in frames.iter().enumerate() {
+            assert!(
+                has_annex_b_start_code(data),
+                "expected Annex-B start code on H.264 frame #{}, got {:02x?}",
+                idx + 1,
+                &data[..data.len().min(8)]
+            );
         }
-        let _ = tx_pipeline.set_state(gst::State::Null);
 
-        let mut frames = Vec::new();
-        while let Ok(IpcMessage::VideoFrame { pts_ns, data, .. }) = rx.try_recv() {
-            frames.push((pts_ns, data));
+        for dec in decoders {
+            assert_rx_decodes_wire_frames(Codec::H264, dec, &frames);
         }
-        assert!(
-            !frames.is_empty(),
-            "expected TX appsink to emit H.264 frames"
-        );
-        assert!(
-            has_annex_b_start_code(&frames[0].1),
-            "expected Annex-B start code on H.264 frame #1, got {:02x?}",
-            &frames[0].1[..frames[0].1.len().min(8)]
-        );
+    }
 
-        let rx_str = format!("appsrc name=src ! h264parse ! {dec} name=dec ! fakesink sync=false");
-        let rx_pipeline = gst::parse::launch(&rx_str)
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
-        let rx_telemetry = Arc::new(PipelineTelemetry::new_rx());
-        attach_rx_probes(&rx_pipeline, &rx_telemetry);
-        let appsrc = get_appsrc(&rx_pipeline, Codec::H264).unwrap();
-
-        rx_pipeline.set_state(gst::State::Playing).unwrap();
-        for (pts_ns, data) in &frames {
-            push_frame_to_appsrc(&appsrc, *pts_ns, data).unwrap();
+    #[test]
+    fn sw_encoder_element_bgrx_capture_decodes_on_hw_and_openh264_rx() {
+        gst::init().unwrap();
+        if !crate::probe::has_element("h264parse") {
+            return;
         }
-        let _ = appsrc.end_of_stream();
-
-        let rx_bus = rx_pipeline.bus().unwrap();
-        while let Some(msg) = rx_bus.timed_pop(gst::ClockTime::from_seconds(5)) {
-            match msg.view() {
-                gst::MessageView::Eos(..) => break,
-                gst::MessageView::Error(err) => {
-                    panic!("RX decode failed: {} ({:?})", err.error(), err.debug());
-                }
-                _ => {}
-            }
+        let Ok(enc) = sw_encoder_element(1500, 30, 2) else {
+            return;
+        };
+        let decoders: Vec<&str> = [
+            "vah264dec",
+            "vtdec_hw",
+            "nvh264dec",
+            "d3d12h264dec",
+            "d3d11h264dec",
+            "openh264dec",
+            "avdec_h264",
+        ]
+        .into_iter()
+        .filter(|d| crate::probe::has_element(d))
+        .collect();
+        if decoders.is_empty() {
+            return;
         }
-        let _ = rx_pipeline.set_state(gst::State::Null);
-        assert!(
-            rx_telemetry.codec_out_frames.load(Ordering::Relaxed) > 0,
-            "expected RX H.264 decoder to output decoded frames"
+
+        let tx_str = format!(
+            "videotestsrc num-buffers=8 ! video/x-raw,format=BGRx,width=320,height=240,framerate=30/1 ! \
+             videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! h264parse name=parse ! \
+             appsink name=sink sync=false"
         );
+        let frames = capture_tx_wire_frames(&tx_str, Codec::H264, "SW TX from BGRx");
+        assert!(!frames.is_empty(), "expected SW TX appsink to emit frames");
+        for (idx, (_, data)) in frames.iter().enumerate() {
+            assert!(
+                has_annex_b_start_code(data),
+                "expected Annex-B start code on SW H.264 frame #{}, got {:02x?}",
+                idx + 1,
+                &data[..data.len().min(8)]
+            );
+        }
+
+        for dec in decoders {
+            assert_rx_decodes_wire_frames(Codec::H264, dec, &frames);
+        }
+    }
+
+    #[test]
+    fn tx_appsink_converts_av1_annexb_to_obu_stream_for_rx_decoder() {
+        gst::init().unwrap();
+        if !crate::probe::has_element("av1parse") {
+            return;
+        }
+        let enc_stage = if crate::probe::has_element("vaav1enc")
+            && crate::probe::has_element("vapostproc")
+        {
+            "vapostproc ! vaav1enc".to_string()
+        } else if let Some(enc) = [
+            "nvautogpuav1enc",
+            "nvav1enc",
+            "d3d12av1enc",
+            "nvd3d11av1enc",
+            "qsvav1enc",
+            "amfav1enc",
+            "mfav1enc",
+            "av1enc",
+            "svtav1enc",
+        ]
+        .into_iter()
+        .find(|e| crate::probe::has_element(e))
+        {
+            format!("videoconvert ! {enc}")
+        } else {
+            return;
+        };
+
+        // Force `annexb` (length-prefixed temporal/frame units) before the TX parser so this test
+        // fails unless `attach_appsink_telemetry` constrains `appsink` caps to
+        // `codec_caps(Codec::Av1)` (`stream-format=obu-stream,alignment=frame`).
+        let tx_str = format!(
+            "videotestsrc num-buffers=8 ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! \
+             {enc_stage} ! av1parse ! video/x-av1,stream-format=annexb,alignment=tu ! \
+             av1parse name=parse ! appsink name=sink sync=false"
+        );
+        let frames = capture_tx_wire_frames(&tx_str, Codec::Av1, "TX av1 annexb->obu-stream");
+        assert!(!frames.is_empty(), "expected TX appsink to emit AV1 frames");
+        for (idx, (_, data)) in frames.iter().enumerate() {
+            assert!(
+                has_av1_obu_stream_header(data),
+                "expected AV1 obu-stream header on frame #{}, got {:02x?}",
+                idx + 1,
+                &data[..data.len().min(8)]
+            );
+        }
+
+        let Some(dec) = [
+            "vaav1dec",
+            "nvav1dec",
+            "d3d12av1dec",
+            "d3d11av1dec",
+            "dav1ddec",
+            "av1dec",
+        ]
+        .into_iter()
+        .find(|d| crate::probe::has_element(d))
+        else {
+            return;
+        };
+        assert_rx_decodes_wire_frames(Codec::Av1, dec, &frames);
     }
 }
