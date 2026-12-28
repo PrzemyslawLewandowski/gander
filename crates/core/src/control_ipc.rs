@@ -93,9 +93,23 @@ pub async fn send_control_request(
     {
         use tokio::net::windows::named_pipe::ClientOptions;
 
-        let mut client = ClientOptions::new()
-            .open(&sock_path)
-            .with_context(|| format!("could not open {}", sock_path.display()))?;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let deadline = tokio::time::Instant::now() + CONTROL_IPC_TIMEOUT;
+        let mut client = loop {
+            match ClientOptions::new().open(&sock_path) {
+                Ok(client) => break client,
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("could not open {}", sock_path.display()));
+                }
+            }
+        };
         tokio::time::timeout(CONTROL_IPC_TIMEOUT, write_frame(&mut client, req))
             .await
             .context("timed out writing control IPC request")??;
@@ -158,19 +172,26 @@ async fn handle_control_connection<S>(
 }
 
 #[cfg(unix)]
+static BIND_LOCK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(unix)]
 struct BindLockGuard {
     path: PathBuf,
+    token: String,
 }
 
 #[cfg(unix)]
 impl Drop for BindLockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read(&self.path).ok().as_deref() == Some(self.token.as_bytes()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
 #[cfg(unix)]
 async fn acquire_unix_bind_lock(socket_path: &std::path::Path) -> Result<BindLockGuard> {
+    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
     let lock_path = socket_path.with_extension("sock.lock");
@@ -182,7 +203,24 @@ async fn acquire_unix_bind_lock(socket_path: &std::path::Path) -> Result<BindLoc
             .mode(0o600)
             .open(&lock_path)
         {
-            Ok(_) => return Ok(BindLockGuard { path: lock_path }),
+            Ok(mut file) => {
+                let seq = BIND_LOCK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let token = format!("{}:{nanos}:{seq}\n", std::process::id());
+                if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(e)
+                        .with_context(|| format!("failed writing {}", lock_path.display()));
+                }
+                return Ok(BindLockGuard {
+                    path: lock_path,
+                    token,
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let stale = std::fs::metadata(&lock_path)
                     .and_then(|m| m.modified())

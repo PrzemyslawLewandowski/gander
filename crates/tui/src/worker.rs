@@ -446,6 +446,7 @@ impl VideoWorkerManager {
         }
         self.mode = ShareMode::Idle;
         self.active_choice = None;
+        self.active_gen = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -471,18 +472,25 @@ async fn run_ipc_bridge<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     let (mut reader, mut writer) = tokio::io::split(stream);
 
-    let mut write_task = tokio::spawn(async move {
+    let mut write_task = AbortOnDrop(tokio::spawn(async move {
         while let Some(msg) = ipc_rx.recv().await {
             let is_stop = matches!(msg, IpcMessage::Stop);
             if write_ipc_msg(&mut writer, &msg).await.is_err() || is_stop {
                 break;
             }
         }
-    });
+    }));
 
-    let mut read_task = tokio::spawn(async move {
+    let mut read_task = AbortOnDrop(tokio::spawn(async move {
         loop {
             match read_ipc_msg(&mut reader).await {
                 Ok(Some(IpcMessage::VideoFrame {
@@ -526,15 +534,11 @@ async fn run_ipc_bridge<S>(
                 }
             }
         }
-    });
+    }));
 
     tokio::select! {
-        _ = &mut write_task => {
-            read_task.abort();
-        }
-        _ = &mut read_task => {
-            write_task.abort();
-        }
+        _ = &mut write_task.0 => {}
+        _ = &mut read_task.0 => {}
     };
 }
 
@@ -632,5 +636,45 @@ mod tests {
             .await
             .expect("stop must not deadlock on full ipc_tx");
         assert_eq!(mgr.mode(), ShareMode::Idle);
+    }
+
+    #[tokio::test]
+    async fn worker_stop_invalidates_active_gen_and_aborts_bridge_tasks() {
+        use tokio::io::AsyncReadExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_roots(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("run"),
+        );
+        let (mut mgr, ev_tx_rx) = VideoWorkerManager::new(paths);
+        let _ev_rx = ev_tx_rx;
+
+        let prev_gen = mgr.active_gen();
+        let (mut peer, worker_side) = tokio::io::duplex(1024);
+        let (_ipc_tx, ipc_rx) = mpsc::channel(4);
+        let (ev_tx, _ev_rx2) = mpsc::unbounded_channel();
+        let bridge = tokio::spawn(run_ipc_bridge(prev_gen, worker_side, ipc_rx, ev_tx));
+        mgr.bridge_task = Some(bridge);
+        mgr.mode = ShareMode::Viewing;
+
+        // Give run_ipc_bridge a tick to spawn inner read/write tasks.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        mgr.stop().await;
+        assert!(
+            !mgr.is_current_gen(prev_gen),
+            "stop() must invalidate previous worker_gen so trailing events are ignored"
+        );
+
+        // Once bridge_task aborts, both inner read/write tasks must also abort and close the duplex.
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(500), peer.read(&mut buf))
+            .await
+            .expect("inner bridge tasks leaked and kept stream open")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

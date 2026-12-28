@@ -782,10 +782,12 @@ impl App {
     }
 
     pub(super) async fn stop_active_video(&mut self, notify_peer: bool) {
-        if self.outgoing_share_offer.is_some() {
+        let cancelled_offer = if self.outgoing_share_offer.is_some() {
             self.cancel_outgoing_offer(notify_peer, "cancelled").await;
-            return;
-        }
+            true
+        } else {
+            false
+        };
 
         let prev_mode = self.worker.mode();
         let target_peer = self.active_video_peer.take().or_else(|| {
@@ -804,7 +806,9 @@ impl App {
         self.worker_stats = None;
         self.reset_worker_progress();
         if prev_mode == ShareMode::Idle && !had_peer_share {
-            self.set_toast("No active screen share");
+            if !cancelled_offer {
+                self.set_toast("No active screen share");
+            }
             return;
         }
         if prev_mode != ShareMode::Idle {

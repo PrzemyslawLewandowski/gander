@@ -410,6 +410,19 @@ fn macos_url_handler_applescript(exe_str: &str) -> String {
     )
 }
 
+/// Strip Windows verbatim `\\?\` / `\\?\UNC\` prefixes returned by `std::fs::canonicalize` so
+/// `ShellExecute` / browser URI handlers can launch `shell\open\command` cleanly.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 /// Register the OS `gander://` URI scheme handler pointing at `exe_path` (user-scoped, no sudo).
 pub fn register_url_handler(exe_path: &Path) -> Result<String> {
     let canonical = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
@@ -458,7 +471,8 @@ pub fn register_url_handler(exe_path: &Path) -> Result<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let cmd_val = format!("\"{exe_str}\" \"%1\"");
+        let clean_exe = strip_windows_verbatim_prefix(&exe_str);
+        let cmd_val = format!("\"{clean_exe}\" \"%1\"");
         for args in [
             vec![
                 "add",
@@ -656,5 +670,21 @@ mod tests {
         assert!(script.contains("on open location this_URL"));
         assert!(script.contains("quoted form of this_URL"));
         assert!(script.contains(r#"/Users/alice/My \"Bin\"/gander"#));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_plain_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\alice\gander.exe"),
+            r"C:\Users\alice\gander.exe"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\gander.exe"),
+            r"\\server\share\gander.exe"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Program Files\gander\gander.exe"),
+            r"C:\Program Files\gander\gander.exe"
+        );
     }
 }

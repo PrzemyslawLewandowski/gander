@@ -1567,3 +1567,86 @@ async fn stale_peer_share_cannot_force_reopen_or_hijack_other_viewer() {
 
     app.p2p.shutdown().await;
 }
+
+#[tokio::test]
+async fn stop_cancels_outgoing_offer_and_also_stops_active_viewing_session() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    let bob = add_test_contact(&mut app, "bob", ConnState::DirectP2p);
+
+    // Actively viewing Alice.
+    app.contacts.get_mut(&alice).unwrap().peer_share = Some(ActivePeerShare {
+        codec: CodecChoice::hw(Codec::H264),
+        fps: 30,
+        viewer_open: true,
+    });
+    app.active_video_peer = Some(alice);
+    app.worker
+        .set_mode_for_test(ShareMode::Viewing, Some(CodecChoice::hw(Codec::H264)));
+
+    // Also ringing Bob with an outgoing share offer.
+    app.outgoing_share_offer = Some(OutgoingShareOffer {
+        peer_id: bob,
+        codec: CodecChoice::hw(Codec::H264),
+        fps: 30,
+        offered_at: Instant::now(),
+    });
+
+    app.execute_input("/stop").await;
+    assert!(app.outgoing_share_offer.is_none());
+    assert_eq!(app.worker.mode(), ShareMode::Idle);
+    assert_eq!(app.active_video_peer, None);
+    assert_eq!(app.contacts[&alice].peer_share, None);
+
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn viewport_autoscroll_shows_last_word_of_word_wrapped_messages() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    app.switch_to_contact(alice);
+
+    // Craft messages with spaces before long words so word-wrapping produces strictly more lines
+    // than naive character-count ceiling division on a 24-column viewport.
+    for i in 0..4 {
+        app.handle_net_event(NetEvent::IncomingChat {
+            peer_id: alice,
+            id: Uuid::now_v7(),
+            ts: now_unix_secs(),
+            body: format!("m{i} alpha supercalifragilistic beta superlongword"),
+        })
+        .await;
+    }
+    app.handle_net_event(NetEvent::IncomingChat {
+        peer_id: alice,
+        id: Uuid::now_v7(),
+        ts: now_unix_secs(),
+        body: "aa superlongword1 bb superlongword2 END_MARK".into(),
+    })
+    .await;
+
+    // Height 8 => viewport height = 5 lines (status + 5 viewport + sep + input).
+    let backend = TestBackend::new(24, 8);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    let rendered: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        rendered.contains("END_MARK"),
+        "expected autoscrolled viewport to display END_MARK, got:\n{rendered}"
+    );
+
+    app.p2p.shutdown().await;
+}

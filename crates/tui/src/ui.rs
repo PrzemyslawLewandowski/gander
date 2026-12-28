@@ -293,6 +293,65 @@ fn truncate_ellipsis(s: &str, max_cols: usize) -> String {
     out
 }
 
+fn wrapped_line_count(line: &Line<'_>, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let mut lines = 1usize;
+    let mut col = 0usize;
+    let mut word_w = 0usize;
+    let mut word_chars: Vec<usize> = Vec::new();
+
+    let flush_word = |lines: &mut usize, col: &mut usize, word_w: &mut usize, word_chars: &mut Vec<usize>| {
+        if *word_w == 0 {
+            return;
+        }
+        if *word_w <= width {
+            if *col > 0 && *col + *word_w > width {
+                *lines += 1;
+                *col = *word_w;
+            } else {
+                *col += *word_w;
+            }
+        } else {
+            if *col > 0 {
+                *lines += 1;
+                *col = 0;
+            }
+            for &cw in word_chars.iter() {
+                if *col > 0 && *col + cw > width {
+                    *lines += 1;
+                    *col = cw;
+                } else {
+                    *col += cw;
+                }
+            }
+        }
+        *word_w = 0;
+        word_chars.clear();
+    };
+
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if ch.is_whitespace() {
+                flush_word(&mut lines, &mut col, &mut word_w, &mut word_chars);
+                if col > 0 && col + cw > width {
+                    lines += 1;
+                    col = cw;
+                } else {
+                    col += cw;
+                }
+            } else {
+                word_w += cw;
+                word_chars.push(cw);
+            }
+        }
+    }
+    flush_word(&mut lines, &mut col, &mut word_w, &mut word_chars);
+    lines
+}
+
 fn pad_to_width(s: &str, target_cols: usize) -> String {
     let w = UnicodeWidthStr::width(s);
     if w >= target_cols {
@@ -421,17 +480,7 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let width = area.width.max(1) as usize;
-    let total_visual_lines: usize = lines
-        .iter()
-        .map(|l| {
-            let cols: usize = l
-                .spans
-                .iter()
-                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-                .sum();
-            cols.max(1).div_ceil(width)
-        })
-        .sum();
+    let total_visual_lines: usize = lines.iter().map(|l| wrapped_line_count(l, width)).sum();
 
     let max_scroll = total_visual_lines.saturating_sub(viewport_h);
     let scroll_y = u16::try_from(max_scroll.saturating_sub(scroll_from_bottom)).unwrap_or(u16::MAX);

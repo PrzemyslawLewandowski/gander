@@ -240,34 +240,8 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     }
     drop(file);
 
-    #[cfg(windows)]
-    {
-        // On Windows, `std::fs::rename` fails if the destination exists. Move the existing file
-        // to a backup sibling first so we can restore it if the final rename fails.
-        if path.exists() {
-            let bak_path = path.with_file_name(format!(".{base_name}.bak.{pid}.{seq}"));
-            let _ = std::fs::remove_file(&bak_path);
-            if let Err(e) = std::fs::rename(path, &bak_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e).with_context(|| {
-                    format!(
-                        "failed to stage existing {} before atomic replace",
-                        path.display()
-                    )
-                });
-            }
-            if let Err(e) = std::fs::rename(&tmp_path, path) {
-                let _ = std::fs::rename(&bak_path, path);
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e).with_context(|| {
-                    format!("failed to move {} into {}", tmp_path.display(), path.display())
-                });
-            }
-            let _ = std::fs::remove_file(&bak_path);
-            return Ok(());
-        }
-    }
-
+    // `std::fs::rename` is atomic on Unix and uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
+    // on Windows, replacing an existing destination without a missing-file gap.
     if let Err(e) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e).with_context(|| {

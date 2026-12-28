@@ -336,17 +336,25 @@ impl InviteVerifier for SharedInviteStore {
     }
 }
 
+static PENDING_URI_LOCK_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 struct FileLockGuard {
     path: std::path::PathBuf,
+    token: String,
 }
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read(&self.path).ok().as_deref() == Some(self.token.as_bytes()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
 fn acquire_pending_uri_lock(dir: &std::path::Path) -> Result<FileLockGuard> {
+    use std::io::Write;
+
     let lock_path = dir.join("pending_uri_invites.lock");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -358,7 +366,25 @@ fn acquire_pending_uri_lock(dir: &std::path::Path) -> Result<FileLockGuard> {
             opts.mode(0o600);
         }
         match opts.open(&lock_path) {
-            Ok(_) => return Ok(FileLockGuard { path: lock_path }),
+            Ok(mut file) => {
+                let seq =
+                    PENDING_URI_LOCK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let token = format!("{}:{nanos}:{seq}\n", std::process::id());
+                if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(e)
+                        .with_context(|| format!("failed writing {}", lock_path.display()));
+                }
+                return Ok(FileLockGuard {
+                    path: lock_path,
+                    token,
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let stale = std::fs::metadata(&lock_path)
                     .and_then(|m| m.modified())
@@ -456,5 +482,30 @@ pub fn drain_pending_uri_invites(paths: &AppPaths) -> Result<Vec<String>> {
             );
             Ok(Vec::new())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_lock_guard_drop_does_not_unlink_replaced_lockfile() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let guard1 = acquire_pending_uri_lock(tmp.path()).unwrap();
+        let lock_path = guard1.path.clone();
+
+        // Simulate stale lockfile eviction by another live process.
+        std::fs::remove_file(&lock_path).unwrap();
+        let guard2 = acquire_pending_uri_lock(tmp.path()).unwrap();
+        let expected_token = guard2.token.clone();
+
+        // Dropping the superseded guard must NOT delete guard2's active lockfile.
+        drop(guard1);
+        assert!(lock_path.exists());
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), expected_token);
+
+        drop(guard2);
+        assert!(!lock_path.exists());
     }
 }

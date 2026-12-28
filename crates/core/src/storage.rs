@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
@@ -125,11 +127,17 @@ impl ChatStore {
         }
 
         let mut open_opts = OpenOptions::new();
-        open_opts.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            open_opts.mode(0o600);
+            open_opts.create(true).append(true).mode(0o600);
+        }
+        // On Windows, `OpenOptions::append(true)` grants only `FILE_APPEND_DATA` (without
+        // `FILE_WRITE_DATA`), causing `File::set_len` rollback to fail with `ERROR_ACCESS_DENIED`.
+        // Open with `.write(true)` and seek to EOF before each append so truncation rollback works.
+        #[cfg(not(unix))]
+        {
+            open_opts.create(true).write(true);
         }
         let file = open_opts
             .open(&path)
@@ -262,7 +270,14 @@ impl ChatStore {
     fn write_record(&mut self, record: &HistoryRecord) -> Result<()> {
         let mut line = serde_json::to_string(record).context("failed to serialize JSONL record")?;
         line.push('\n');
+        #[cfg(unix)]
         let prev_len = self.file.metadata().map(|m| m.len()).ok();
+        #[cfg(not(unix))]
+        let prev_len = Some(
+            self.file
+                .seek(SeekFrom::End(0))
+                .with_context(|| format!("failed to seek {}", self.path.display()))?,
+        );
         let res = self
             .file
             .write_all(line.as_bytes())
