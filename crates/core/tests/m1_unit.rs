@@ -1045,3 +1045,119 @@ fps = 60
     assert_eq!(legacy.video.fps, 60);
     assert_eq!(legacy.tui, TuiConfig::default());
 }
+
+#[test]
+fn allocate_unique_alias_respects_max_len_and_pending_token_persists() {
+    use gander_core::config::MAX_ALIAS_LEN;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_roots(
+        tmp.path().join("cfg"),
+        tmp.path().join("data"),
+        tmp.path().join("run"),
+    );
+    let local_id = SecretKey::generate().public();
+    let peer1 = SecretKey::generate().public();
+    let peer2 = SecretKey::generate().public();
+    let peer3 = SecretKey::generate().public();
+
+    let mut cfg = AppConfig::default();
+    let max_alias = "a".repeat(MAX_ALIAS_LEN);
+    let e1 = cfg
+        .add_contact(&paths, local_id, peer1, Some(&max_alias), None)
+        .unwrap();
+    assert_eq!(e1.alias.chars().count(), MAX_ALIAS_LEN);
+
+    let e2 = cfg
+        .add_contact(&paths, local_id, peer2, Some(&max_alias), None)
+        .unwrap();
+    assert!(e2.alias.ends_with("-2"), "got alias: {}", e2.alias);
+    assert!(
+        e2.alias.chars().count() <= MAX_ALIAS_LEN,
+        "alias exceeded MAX_ALIAS_LEN: {} ({} chars)",
+        e2.alias,
+        e2.alias.chars().count()
+    );
+
+    // Updating pending_invite_token on an existing contact persists cleanly.
+    assert!(
+        cfg.set_pending_invite_token(&paths, peer1, Some("tok-123".into()))
+            .unwrap()
+    );
+    let reloaded = AppConfig::load_or_init(&paths).unwrap();
+    assert_eq!(
+        reloaded
+            .find_contact(peer1)
+            .unwrap()
+            .pending_invite_token
+            .as_deref(),
+        Some("tok-123")
+    );
+
+    // Whitespace-padded EndpointIds in config still match via parsed EndpointId comparison.
+    let mut padded = reloaded;
+    padded.contacts.push(gander_core::config::ContactEntry {
+        id: format!("  {peer3}  "),
+        alias: "padded".into(),
+        added_at: 1,
+        pending_invite_token: None,
+    });
+    assert!(padded.find_contact(peer3).is_some());
+    assert!(padded.remove_contact(&paths, peer3).unwrap());
+    assert!(padded.find_contact(peer3).is_none());
+}
+
+#[test]
+fn invite_store_rolls_back_verify_and_consume_when_save_fails() {
+    use gander_core::invite::{DEFAULT_INVITE_TTL_SECS, InviteStore, decode_invite_uri};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_roots(
+        tmp.path().join("cfg"),
+        tmp.path().join("data"),
+        tmp.path().join("run"),
+    );
+    let local_id = SecretKey::generate().public();
+    let mut store = InviteStore::load_or_init(&paths).unwrap();
+    let (entry, uri) = store
+        .create_invite(local_id, Some("Alice"), Some("bob"), DEFAULT_INVITE_TTL_SECS)
+        .unwrap();
+    let parsed = decode_invite_uri(&uri).unwrap();
+
+    // Replace invites.toml with a directory so persisting fails atomically.
+    let invites_path = paths.invites_toml_path();
+    std::fs::remove_file(&invites_path).unwrap();
+    std::fs::create_dir(&invites_path).unwrap();
+
+    let err = store.verify_and_consume(&parsed.token, entry.created_at + 1);
+    assert!(err.is_err(), "save failure must return Err");
+
+    // Restore file writability: the invite must NOT have been lost from memory.
+    std::fs::remove_dir(&invites_path).unwrap();
+    assert_eq!(
+        store.active_invites(entry.created_at + 1).unwrap().len(),
+        1,
+        "failed save must restore consumed invite in memory"
+    );
+    let consumed = store
+        .verify_and_consume(&parsed.token, entry.created_at + 1)
+        .unwrap();
+    assert!(consumed.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn chat_store_creates_file_with_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_roots(
+        tmp.path().join("cfg"),
+        tmp.path().join("data"),
+        tmp.path().join("run"),
+    );
+    let peer = SecretKey::generate().public();
+    let store = ChatStore::open_for_peer(&paths, peer).unwrap();
+    let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

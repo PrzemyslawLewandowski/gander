@@ -8,6 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 const OPTION_HINTS: &[KeyHint] = &[
     KeyHint {
@@ -139,7 +140,7 @@ impl<T> OptionPickerState<T> {
         let label_col = self
             .items
             .iter()
-            .map(|it| it.label.chars().count())
+            .map(|it| UnicodeWidthStr::width(it.label.as_str()))
             .max()
             .unwrap_or(0)
             .clamp(8, 22);

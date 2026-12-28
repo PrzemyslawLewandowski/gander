@@ -18,6 +18,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MAX_PICKER_ROWS: usize = 10;
 
@@ -247,8 +248,11 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let right_text = app.active_codecs().status_label();
-    let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-    let right_len = right_text.chars().count();
+    let left_len: usize = left_spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    let right_len = UnicodeWidthStr::width(right_text.as_str());
     let total_w = area.width as usize;
 
     if total_w > left_len + right_len + 2 {
@@ -264,17 +268,43 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(bar, area);
 }
 
-fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
+fn truncate_ellipsis(s: &str, max_cols: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max_cols {
         return s.to_string();
     }
-    if max_chars <= 1 {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols == 1 {
         return "…".to_string();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
     out.push('…');
     out
+}
+
+fn pad_to_width(s: &str, target_cols: usize) -> String {
+    let w = UnicodeWidthStr::width(s);
+    if w >= target_cols {
+        s.to_string()
+    } else {
+        let mut out = String::with_capacity(s.len() + (target_cols - w));
+        out.push_str(s);
+        for _ in 0..(target_cols - w) {
+            out.push(' ');
+        }
+        out
+    }
 }
 
 fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
@@ -287,9 +317,9 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
         .active_alias()
         .map(|a| truncate_ellipsis(&sanitize_terminal_inline(a), 12))
         .unwrap_or_else(|| "peer".to_string());
-    let col_w = peer_label.chars().count().max(4) + 1;
-    let me_col = format!("{:<width$}", "me", width = col_w);
-    let peer_col = format!("{:<width$}", peer_label, width = col_w);
+    let col_w = UnicodeWidthStr::width(peer_label.as_str()).max(4) + 1;
+    let me_col = pad_to_width("me", col_w);
+    let peer_col = pad_to_width(&peer_label, col_w);
     let cont_pad = " ".repeat(6 + col_w);
 
     let viewport_h = area.height as usize;
@@ -394,8 +424,12 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     let total_visual_lines: usize = lines
         .iter()
         .map(|l| {
-            let chars: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-            chars.max(1).div_ceil(width)
+            let cols: usize = l
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            cols.max(1).div_ceil(width)
         })
         .sum();
 
@@ -415,7 +449,7 @@ fn render_separator(frame: &mut Frame, area: Rect, app: &App) {
     let line = if let Some(toast) = app.active_toast() {
         let safe_toast = sanitize_terminal_inline(toast);
         let label = format!(" {} {safe_toast} ", theme.glyphs.ack_ok);
-        let label_len = label.chars().count();
+        let label_len = UnicodeWidthStr::width(label.as_str());
         let left_rule = w.saturating_sub(label_len);
         Line::from(vec![
             Span::styled(
@@ -435,14 +469,18 @@ fn render_separator(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
-    let (prompt_spans, prompt_char_len) = if let Some(alias) = app.active_alias() {
+    let (prompt_spans, prompt_col_len) = if let Some(alias) = app.active_alias() {
         let (online, _, intent) = conn_badge(app.active_conn_state());
         let short_alias = truncate_ellipsis(&sanitize_terminal_inline(alias), 16);
         let sep = format!(" {} ", theme.glyphs.prompt_sep);
-        let len = 2 + short_alias.chars().count() + sep.chars().count();
+        let dot = status_dot(online, intent, theme);
+        let len = UnicodeWidthStr::width(dot.content.as_ref())
+            + 1
+            + UnicodeWidthStr::width(short_alias.as_str())
+            + UnicodeWidthStr::width(sep.as_str());
         (
             vec![
-                status_dot(online, intent, theme),
+                dot,
                 Span::raw(" "),
                 Span::styled(short_alias, theme.prompt()),
                 Span::styled(sep, theme.prompt()),
@@ -451,11 +489,11 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
         )
     } else {
         let sep = format!("gander {} ", theme.glyphs.prompt_sep);
-        let len = sep.chars().count();
+        let len = UnicodeWidthStr::width(sep.as_str());
         (vec![Span::styled(sep, theme.prompt())], len)
     };
 
-    let avail_cols = (area.width as usize).saturating_sub(prompt_char_len).max(1);
+    let avail_cols = (area.width as usize).saturating_sub(prompt_col_len).max(1);
     let mut spans = prompt_spans;
     let cursor_offset = if app.input.is_empty() {
         let hint = if app.active_alias().is_some() {
@@ -477,7 +515,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Line::from(spans)).style(theme.bar()), area);
 
     if app.modal.is_none() {
-        let cursor_x = (area.x + prompt_char_len as u16 + cursor_offset as u16)
+        let cursor_x = (area.x + prompt_col_len as u16 + cursor_offset as u16)
             .min(area.x + area.width.saturating_sub(1));
         frame.set_cursor_position(Position::new(cursor_x, area.y));
     }
@@ -510,7 +548,7 @@ fn render_command_popup(
     let window = list_state.visible_window(matches.len(), inner.height as usize);
     let usage_col = matches[window.clone()]
         .iter()
-        .map(|c| c.usage.chars().count())
+        .map(|c| UnicodeWidthStr::width(c.usage))
         .max()
         .unwrap_or(16)
         .clamp(16, 30);
@@ -539,10 +577,7 @@ fn render_command_popup(
 
             Line::from(vec![
                 row_marker(is_sel, ModalIntent::Navigation, theme),
-                Span::styled(
-                    format!("{:<width$}  ", cmd.usage, width = usage_col),
-                    cmd_style,
-                ),
+                Span::styled(format!("{}  ", pad_to_width(cmd.usage, usage_col)), cmd_style),
                 Span::styled(cmd.description, desc_style),
             ])
             .style(row_style)
@@ -649,7 +684,7 @@ fn render_contact_picker(
                         status_dot(online, state_intent, theme),
                         Span::raw(" "),
                         Span::styled(
-                            format!("{:<14}", truncate_ellipsis(&safe_alias, 14)),
+                            pad_to_width(&truncate_ellipsis(&safe_alias, 14), 14),
                             row_style,
                         ),
                     ];
@@ -695,16 +730,19 @@ fn render_contact_picker(
                         spans.push(Span::styled("↩ ", theme.text_muted()));
                     }
 
-                    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                    let used: usize = spans
+                        .iter()
+                        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                        .sum();
                     let path_badge = badge_span(path_lbl, state_intent, theme);
-                    let right_w = path_badge.content.chars().count() + 1;
+                    let right_w = UnicodeWidthStr::width(path_badge.content.as_ref()) + 1;
                     let avail_preview = w.saturating_sub(used + right_w + 1);
                     if avail_preview >= 6
                         && let Some(text) = preview
                     {
                         let safe_preview = sanitize_terminal_inline(text);
                         let snippet = truncate_ellipsis(&safe_preview, avail_preview);
-                        let snip_len = snippet.chars().count();
+                        let snip_len = UnicodeWidthStr::width(snippet.as_str());
                         spans.push(Span::styled(snippet, theme.text_muted()));
                         let pad = w.saturating_sub(used + snip_len + right_w);
                         spans.push(Span::raw(" ".repeat(pad)));
@@ -736,7 +774,7 @@ fn render_contact_picker(
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
-                                format!("{:<24}", truncate_ellipsis(&label, 24)),
+                                pad_to_width(&truncate_ellipsis(&label, 24), 24),
                                 row_style,
                             ),
                             badge_span("request", BadgeIntent::Warn, theme),
@@ -774,4 +812,28 @@ fn render_contact_picker(
     let cursor_x = (inner.x + filter_prefix.len() as u16 + cursor_col as u16)
         .min(inner.x + inner.width.saturating_sub(1));
     frame.set_cursor_position(Position::new(cursor_x, inner.y));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_and_pad_respect_wide_unicode_columns() {
+        // "你好世界" is 4 chars / 8 display columns.
+        assert_eq!(truncate_ellipsis("你好世界", 8), "你好世界");
+        // Budget 5 cols -> 4 cols ("你好") + 1 col ("…") = 5 cols.
+        let trunc = truncate_ellipsis("你好世界", 5);
+        assert_eq!(trunc, "你好…");
+        assert_eq!(UnicodeWidthStr::width(trunc.as_str()), 5);
+        // Budget 4 cols -> 2 cols ("你") + 1 col ("…") = 3 cols (never splits a 2-col glyph).
+        let trunc4 = truncate_ellipsis("你好世界", 4);
+        assert_eq!(trunc4, "你…");
+        assert_eq!(UnicodeWidthStr::width(trunc4.as_str()), 3);
+
+        // Padding "太郎" (4 display cols) to 6 cols adds 2 spaces, not 4.
+        let padded = pad_to_width("太郎", 6);
+        assert_eq!(padded, "太郎  ");
+        assert_eq!(UnicodeWidthStr::width(padded.as_str()), 6);
+    }
 }

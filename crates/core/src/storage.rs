@@ -124,9 +124,14 @@ impl ChatStore {
             }
         }
 
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut open_opts = OpenOptions::new();
+        open_opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let file = open_opts
             .open(&path)
             .with_context(|| format!("failed to open {} for append", path.display()))?;
 
@@ -257,12 +262,22 @@ impl ChatStore {
     fn write_record(&mut self, record: &HistoryRecord) -> Result<()> {
         let mut line = serde_json::to_string(record).context("failed to serialize JSONL record")?;
         line.push('\n');
-        self.file
+        let prev_len = self.file.metadata().map(|m| m.len()).ok();
+        let res = self
+            .file
             .write_all(line.as_bytes())
-            .with_context(|| format!("failed to append to {}", self.path.display()))?;
-        self.file
-            .flush()
-            .with_context(|| format!("failed to flush {}", self.path.display()))?;
+            .with_context(|| format!("failed to append to {}", self.path.display()))
+            .and_then(|()| {
+                self.file
+                    .flush()
+                    .with_context(|| format!("failed to flush {}", self.path.display()))
+            });
+        if let Err(e) = res {
+            if let Some(len) = prev_len {
+                let _ = self.file.set_len(len);
+            }
+            return Err(e);
+        }
         Ok(())
     }
 }

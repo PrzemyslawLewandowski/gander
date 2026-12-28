@@ -1517,6 +1517,7 @@ async fn run_node_supervisor(
                     old.task.abort();
                     old.conn.close(VarInt::from_u32(2), b"superseded");
                 }
+                entry.stats.reset();
 
                 let session_id = next_session_id;
                 next_session_id += 1;
@@ -2172,9 +2173,6 @@ fn sample_quic_path(conn: &Connection) -> QuicPathSample {
 
 fn classify_conn_state(conn: &Connection) -> ConnState {
     let paths = conn.paths();
-    if paths.is_empty() {
-        return ConnState::Relay;
-    }
     for path in paths.iter() {
         if path.is_selected() {
             return if path.is_ip() {
@@ -2184,11 +2182,7 @@ fn classify_conn_state(conn: &Connection) -> ConnState {
             };
         }
     }
-    if paths.iter().any(|p| p.is_ip()) {
-        ConnState::DirectP2p
-    } else {
-        ConnState::Relay
-    }
+    ConnState::Relay
 }
 
 async fn enqueue_video_frame(

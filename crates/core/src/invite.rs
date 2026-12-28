@@ -199,7 +199,10 @@ impl InviteStore {
         };
         let uri = encode_invite_uri(local_id, &token, display_name)?;
         self.invites.push(entry.clone());
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.invites.pop();
+            return Err(e);
+        }
         Ok((entry, uri))
     }
 
@@ -212,13 +215,16 @@ impl InviteStore {
     /// Revoke an active invite by its `short_id` (case-insensitive).
     pub fn revoke(&mut self, short_id: &str) -> Result<bool> {
         let q = short_id.trim();
-        let before = self.invites.len();
+        let prev = self.invites.clone();
         self.invites
             .retain(|i| !i.short_id.eq_ignore_ascii_case(q));
-        if self.invites.len() == before {
+        if self.invites.len() == prev.len() {
             return Ok(false);
         }
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.invites = prev;
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -238,17 +244,23 @@ impl InviteStore {
         }
         if let Some(idx) = matched_idx {
             let consumed = self.invites.remove(idx);
-            self.save()?;
+            if let Err(e) = self.save() {
+                self.invites.insert(idx, consumed);
+                return Err(e);
+            }
             return Ok(Some(consumed));
         }
         Ok(None)
     }
 
     fn prune_expired(&mut self, now: u64) -> Result<bool> {
-        let before = self.invites.len();
+        let prev = self.invites.clone();
         self.invites.retain(|i| i.expires_at > now);
-        if self.invites.len() != before {
-            self.save()?;
+        if self.invites.len() != prev.len() {
+            if let Err(e) = self.save() {
+                self.invites = prev;
+                return Err(e);
+            }
             return Ok(true);
         }
         Ok(false)

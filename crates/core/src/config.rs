@@ -290,7 +290,10 @@ impl AppConfig {
         }
         let mut suffix = 2u32;
         loop {
-            let candidate = format!("{base}-{suffix}");
+            let suffix_str = format!("-{suffix}");
+            let prefix_cap = MAX_ALIAS_LEN.saturating_sub(suffix_str.chars().count());
+            let prefix: String = base.chars().take(prefix_cap).collect();
+            let candidate = format!("{prefix}{suffix_str}");
             if !self
                 .contacts
                 .iter()
@@ -339,8 +342,9 @@ impl AppConfig {
 
     /// Look up a saved contact by `EndpointId`.
     pub fn find_contact(&self, peer_id: EndpointId) -> Option<&ContactEntry> {
-        let target = peer_id.to_string();
-        self.contacts.iter().find(|c| c.id.trim() == target)
+        self.contacts
+            .iter()
+            .find(|c| matches_endpoint_id(&c.id, peer_id))
     }
 
     /// Look up a saved contact by exact case-insensitive alias.
@@ -385,7 +389,8 @@ impl AppConfig {
         }
 
         let id_str = peer_id.to_string();
-        self.blocked_peers.retain(|b| b.trim() != id_str);
+        self.blocked_peers
+            .retain(|b| !matches_endpoint_id(b, peer_id));
 
         let alias = self.allocate_unique_alias(preferred_alias, peer_id);
         let entry = ContactEntry {
@@ -402,32 +407,49 @@ impl AppConfig {
         Ok(entry)
     }
 
+    /// Set or clear `pending_invite_token` on an existing contact and persist `config.toml`.
+    pub fn set_pending_invite_token(
+        &mut self,
+        paths: &AppPaths,
+        peer_id: EndpointId,
+        token: Option<String>,
+    ) -> Result<bool> {
+        let Some(entry) = self
+            .contacts
+            .iter_mut()
+            .find(|c| matches_endpoint_id(&c.id, peer_id))
+        else {
+            return Ok(false);
+        };
+        if entry.pending_invite_token == token {
+            return Ok(false);
+        }
+        entry.pending_invite_token = token;
+        self.save(paths)?;
+        Ok(true)
+    }
+
     /// Clear `pending_invite_token` on a contact once the initial session succeeds.
     pub fn clear_pending_invite_token(
         &mut self,
         paths: &AppPaths,
         peer_id: EndpointId,
     ) -> Result<bool> {
-        let target = peer_id.to_string();
-        let Some(entry) = self.contacts.iter_mut().find(|c| c.id.trim() == target) else {
-            return Ok(false);
-        };
-        if entry.pending_invite_token.take().is_some() {
-            self.save(paths)?;
-            return Ok(true);
-        }
-        Ok(false)
+        self.set_pending_invite_token(paths, peer_id, None)
     }
 
     /// Remove a contact from `config.toml`. Returns `true` if a contact was removed.
     pub fn remove_contact(&mut self, paths: &AppPaths, peer_id: EndpointId) -> Result<bool> {
-        let target = peer_id.to_string();
         let before = self.contacts.len();
-        self.contacts.retain(|c| c.id.trim() != target);
+        self.contacts.retain(|c| !matches_endpoint_id(&c.id, peer_id));
         if self.contacts.len() == before {
             return Ok(false);
         }
-        if self.active_contact.as_deref().map(str::trim) == Some(target.as_str()) {
+        if self
+            .active_contact
+            .as_deref()
+            .is_some_and(|raw| matches_endpoint_id(raw, peer_id))
+        {
             self.active_contact = self.contacts.first().map(|c| c.id.clone());
         }
         self.save(paths)?;
@@ -443,18 +465,23 @@ impl AppConfig {
     ) -> Result<String> {
         let normalized = Self::normalize_alias(new_alias)
             .context("invalid alias: must be non-empty without whitespace or control characters")?;
-        let target = peer_id.to_string();
-        if !self.contacts.iter().any(|c| c.id.trim() == target) {
-            bail!("contact {peer_id} not found");
-        }
-        if self
+        if !self
             .contacts
             .iter()
-            .any(|c| c.id.trim() != target && c.alias.eq_ignore_ascii_case(&normalized))
+            .any(|c| matches_endpoint_id(&c.id, peer_id))
         {
+            bail!("contact {peer_id} not found");
+        }
+        if self.contacts.iter().any(|c| {
+            !matches_endpoint_id(&c.id, peer_id) && c.alias.eq_ignore_ascii_case(&normalized)
+        }) {
             bail!("alias '{normalized}' is already used by another contact");
         }
-        if let Some(entry) = self.contacts.iter_mut().find(|c| c.id.trim() == target) {
+        if let Some(entry) = self
+            .contacts
+            .iter_mut()
+            .find(|c| matches_endpoint_id(&c.id, peer_id))
+        {
             entry.alias = normalized.clone();
         }
         self.save(paths)?;
@@ -502,13 +529,20 @@ impl AppConfig {
         let target = peer_id.to_string();
         let removed_contact = {
             let before = self.contacts.len();
-            self.contacts.retain(|c| c.id.trim() != target);
+            self.contacts.retain(|c| !matches_endpoint_id(&c.id, peer_id));
             self.contacts.len() != before
         };
-        if self.active_contact.as_deref().map(str::trim) == Some(target.as_str()) {
+        if self
+            .active_contact
+            .as_deref()
+            .is_some_and(|raw| matches_endpoint_id(raw, peer_id))
+        {
             self.active_contact = self.contacts.first().map(|c| c.id.clone());
         }
-        let already_blocked = self.blocked_peers.iter().any(|b| b.trim() == target);
+        let already_blocked = self
+            .blocked_peers
+            .iter()
+            .any(|b| matches_endpoint_id(b, peer_id));
         if !already_blocked {
             self.blocked_peers.push(target);
         }
@@ -520,9 +554,9 @@ impl AppConfig {
 
     /// Remove a peer from the permanent blocklist.
     pub fn unblock_peer(&mut self, paths: &AppPaths, peer_id: EndpointId) -> Result<bool> {
-        let target = peer_id.to_string();
         let before = self.blocked_peers.len();
-        self.blocked_peers.retain(|b| b.trim() != target);
+        self.blocked_peers
+            .retain(|b| !matches_endpoint_id(b, peer_id));
         if self.blocked_peers.len() == before {
             return Ok(false);
         }
@@ -536,6 +570,10 @@ impl AppConfig {
         let rendered = toml::to_string_pretty(self).context("failed to serialize AppConfig")?;
         write_private_file(&paths.config_toml_path(), rendered.as_bytes())
     }
+}
+
+fn matches_endpoint_id(raw: &str, target: EndpointId) -> bool {
+    EndpointId::from_str(raw.trim()).ok() == Some(target)
 }
 
 fn backup_invalid_config(config_path: &std::path::Path, raw_bytes: &[u8]) -> Result<std::path::PathBuf> {

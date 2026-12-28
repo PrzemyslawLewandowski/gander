@@ -159,7 +159,12 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
             "--tx-hw" => tx_hw = Some(parse_bool_flag(flag, next)?),
             "--rx-hw" => rx_hw = Some(parse_bool_flag(flag, next)?),
             "--socket" => socket = Some(PathBuf::from(next)),
-            "--fps" => fps = next.parse().context("invalid --fps")?,
+            "--fps" => {
+                fps = next.parse().context("invalid --fps")?;
+                if fps == 0 {
+                    bail!("--fps must be at least 1");
+                }
+            }
             "--path" => transport_path = TransportPath::from_str(next)?,
             "--quality" => quality = QualityPreset::from_str(next)?,
             "--max-height" => max_height = Some(next.parse().context("invalid --max-height")?),
@@ -218,5 +223,14 @@ mod tests {
         assert!(!c.choice.tx_hw);
         assert!(!c.choice.rx_hw);
         assert_eq!(c.max_height, 0);
+
+        let err = parse_worker_args(&s(&[
+            "--mode", "tx", "--codec", "h264", "--fps", "0", "--socket", "s",
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--fps must be at least 1"),
+            "unexpected error: {err:#}"
+        );
     }
 }

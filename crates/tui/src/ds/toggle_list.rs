@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 const TOGGLE_HINTS: &[KeyHint] = &[
     KeyHint {
@@ -183,7 +184,7 @@ impl ToggleListState {
         let label_col = self
             .rows
             .iter()
-            .map(|r| r.label.chars().count())
+            .map(|r| UnicodeWidthStr::width(r.label.as_str()))
             .max()
             .unwrap_or(0)
             .clamp(10, 24);

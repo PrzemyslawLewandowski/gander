@@ -35,6 +35,7 @@ n0-future = "0.3"
 
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
+unicode-width = "0.2"
 
 gstreamer = "0.25"
 gstreamer-app = "0.25"

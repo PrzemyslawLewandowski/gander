@@ -966,15 +966,12 @@ pub fn push_frame_to_appsrc(
     pts_ns: u64,
     data: &[u8],
 ) -> Result<(), gst::FlowError> {
-    let mut buf = gst::Buffer::with_size(data.len()).expect("allocate gst buffer");
+    let mut buf = gst::Buffer::with_size(data.len()).map_err(|_| gst::FlowError::Error)?;
     {
-        let buf_ref = buf.get_mut().expect("mutable gst buffer");
-        if pts_ns > 0 {
-            buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
-        }
-        if let Ok(mut map) = buf_ref.map_writable() {
-            map.as_mut_slice().copy_from_slice(data);
-        }
+        let buf_ref = buf.get_mut().ok_or(gst::FlowError::Error)?;
+        buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
+        let mut map = buf_ref.map_writable().map_err(|_| gst::FlowError::Error)?;
+        map.as_mut_slice().copy_from_slice(data);
     }
     appsrc.push_buffer(buf).map(|_| ())
 }

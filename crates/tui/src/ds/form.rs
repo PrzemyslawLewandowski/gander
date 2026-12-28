@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const FORM_HINTS: &[KeyHint] = &[
     KeyHint {
@@ -160,7 +161,7 @@ impl FormModalState {
         let label_col = self
             .fields
             .iter()
-            .map(|f| f.label.chars().count() + if f.required { 2 } else { 0 })
+            .map(|f| UnicodeWidthStr::width(f.label.as_str()) + if f.required { 2 } else { 0 })
             .max()
             .unwrap_or(8)
             .clamp(8, 22);
@@ -203,7 +204,16 @@ impl FormModalState {
             ];
 
             if field.input.is_empty() && !field.input.placeholder.is_empty() {
-                let ph: String = field.input.placeholder.chars().take(input_cols).collect();
+                let mut ph = String::new();
+                let mut ph_cols = 0;
+                for ch in field.input.placeholder.chars() {
+                    let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if ph_cols + w > input_cols {
+                        break;
+                    }
+                    ph.push(ch);
+                    ph_cols += w;
+                }
                 spans.push(Span::styled(ph, theme.placeholder()));
                 if is_focused {
                     let cx = inner.x + prefix_cols as u16;

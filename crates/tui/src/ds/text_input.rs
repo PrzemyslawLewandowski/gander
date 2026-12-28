@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Return the previous UTF-8 character boundary strictly before `idx` (or `0`).
 pub fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -241,37 +242,44 @@ impl TextInputState {
         }
     }
 
-    /// Return a horizontally scrolled `&str` fitting `max_cols` chars and the cursor offset in `0..=max_cols`.
+    /// Return a horizontally scrolled `&str` fitting `max_cols` terminal display columns
+    /// and the cursor display-column offset in `0..=max_cols`.
     pub fn visible_slice(&self, max_cols: usize) -> (&str, usize) {
         if max_cols == 0 || self.value.is_empty() {
             return ("", 0);
         }
 
         let cursor_byte = clamp_to_char_boundary(&self.value, self.cursor);
-        let total_chars = self.value.chars().count();
-        let cursor_char = self.value[..cursor_byte].chars().count();
+        let prefix = &self.value[..cursor_byte];
+        let cursor_col = UnicodeWidthStr::width(prefix);
 
-        let start_char = if total_chars <= max_cols {
-            0
-        } else {
-            cursor_char.saturating_sub(max_cols)
-        };
-        let end_char = (start_char + max_cols).min(total_chars);
+        let mut start_byte = 0;
+        let mut start_col = 0;
+        if cursor_col > max_cols {
+            let target_start_col = cursor_col - max_cols;
+            for (idx, ch) in prefix.char_indices() {
+                if start_col >= target_start_col {
+                    start_byte = idx;
+                    break;
+                }
+                start_col += UnicodeWidthChar::width(ch).unwrap_or(0);
+                start_byte = idx + ch.len_utf8();
+            }
+        }
 
-        let start_byte = self
-            .value
-            .char_indices()
-            .nth(start_char)
-            .map(|(i, _)| i)
-            .unwrap_or(self.value.len());
-        let end_byte = self
-            .value
-            .char_indices()
-            .nth(end_char)
-            .map(|(i, _)| i)
-            .unwrap_or(self.value.len());
+        let mut end_byte = start_byte;
+        let mut used_cols = 0;
+        for (rel_idx, ch) in self.value[start_byte..].char_indices() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used_cols + w > max_cols {
+                break;
+            }
+            used_cols += w;
+            end_byte = start_byte + rel_idx + ch.len_utf8();
+        }
 
-        (&self.value[start_byte..end_byte], cursor_char - start_char)
+        let cursor_offset = UnicodeWidthStr::width(&self.value[start_byte..cursor_byte]);
+        (&self.value[start_byte..end_byte], cursor_offset)
     }
 }
 
@@ -327,5 +335,28 @@ mod tests {
 
         input.set_value_and_cursor("abcdefghij".into(), 6);
         assert_eq!(input.visible_slice(5), ("bcdef", 5));
+    }
+
+    #[test]
+    fn visible_slice_tracks_unicode_display_width_for_cjk_emoji_and_combining() {
+        // Each CJK char occupies 2 display columns.
+        let mut input = TextInputState::with_value("你好世界");
+        assert_eq!(input.visible_slice(5), ("世界", 4));
+        assert_eq!(input.visible_slice(4), ("世界", 4));
+
+        input.move_home();
+        assert_eq!(input.visible_slice(5), ("你好", 0));
+
+        // Emoji (width 2) + ASCII (width 1)
+        let mut emoji = TextInputState::with_value("a🦀b");
+        assert_eq!(emoji.visible_slice(4), ("a🦀b", 4));
+        emoji.move_left(); // cursor before 'b' -> col 3
+        assert_eq!(emoji.visible_slice(4), ("a🦀b", 3));
+        assert_eq!(emoji.visible_slice(3), ("a🦀", 3));
+
+        // Combining mark (width 0) stays attached to its base character inside max_cols=1.
+        let mut combining = TextInputState::with_value("e\u{0301}x");
+        combining.move_home();
+        assert_eq!(combining.visible_slice(1), ("e\u{0301}", 0));
     }
 }

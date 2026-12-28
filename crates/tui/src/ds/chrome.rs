@@ -4,6 +4,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 pub const KEY_ARROWS: &str = "↑↓";
 pub const KEY_ENTER: &str = "⏎";
@@ -264,7 +265,8 @@ impl<'a> ModalFrame<'a> {
                 .as_deref()
                 .map(|m| format!(" {m} "))
                 .unwrap_or_default();
-            let used = title_text.chars().count() + meta_text.chars().count();
+            let used = UnicodeWidthStr::width(title_text.as_str())
+                + UnicodeWidthStr::width(meta_text.as_str());
             let rule_len = (geom.outer.width as usize).saturating_sub(used);
             let rule = theme.glyphs.rule_h.repeat(rule_len);
 

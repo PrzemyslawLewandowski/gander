@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use gander_core::bitrate::QualityPreset;
 use gander_core::codec::{Capabilities, Codec, CodecChoice};
 use gander_core::config::VideoConfig;
 use gander_core::net::{
@@ -7,7 +8,8 @@ use gander_core::net::{
 };
 use gander_core::paths::AppPaths;
 use gander_core::protocol::{
-    ALPN, ControlMessage, PeerHello, STREAM_CONTROL, read_control_msg, write_control_msg,
+    ALPN, ControlMessage, MAX_UNAUTH_HELLO_LEN, PeerHello, STREAM_CONTROL, read_control_msg,
+    write_control_msg,
 };
 use gander_core::Uuid;
 use gander_core::storage::ChatStore;
@@ -308,6 +310,10 @@ async fn multi_peer_concurrent_sessions_outbox_and_call_share_signaling() {
     .await;
     assert!(rx_frame.is_keyframe());
     assert_eq!(rx_frame.data, keyframe);
+    let stats_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while node_a.stats(id_b).frames_tx_stream < 1 && tokio::time::Instant::now() < stats_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(node_a.stats(id_b).frames_tx_stream, 1);
     assert_eq!(node_a.stats(id_c).frames_tx_stream, 0);
 
@@ -581,11 +587,19 @@ async fn unpaired_dial_backoff_does_not_spin() {
 
     node_b.connect_addr(node_a.local_addr());
 
-    let mut attempts = 0usize;
+    // Wait for the first ContactRequest before starting the bounded-retry window so slow CI
+    // hosts cannot flake with 0 attempts.
+    recv_until(&mut rx_a, 5, |ev| match ev {
+        NetEvent::ContactRequest { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let mut extra_attempts = 0usize;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(100), rx_a.recv()).await {
-            Ok(Some(NetEvent::ContactRequest { .. })) => attempts += 1,
+            Ok(Some(NetEvent::ContactRequest { .. })) => extra_attempts += 1,
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(_) => {}
@@ -593,8 +607,8 @@ async fn unpaired_dial_backoff_does_not_spin() {
     }
 
     assert!(
-        (1..=3).contains(&attempts),
-        "expected 1..=3 throttled attempts in 1.6s, got {attempts}"
+        extra_attempts <= 3,
+        "expected at most 3 throttled follow-up attempts in 1.6s, got {extra_attempts}"
     );
 
     node_b.shutdown().await;
@@ -1030,4 +1044,225 @@ async fn inbound_connection_cancels_dial_backoff_and_reaches_session_ready() {
         node_a.send_stop_share(id_b).is_err(),
         "send_* should return Err after P2pNode shutdown"
     );
+}
+
+#[tokio::test]
+async fn unblock_and_remove_readd_peer_lifecycle() {
+    let key_a = SecretKey::generate();
+    let key_b = SecretKey::generate();
+    let id_a = key_a.public();
+    let id_b = key_b.public();
+
+    let mut blocked = HashSet::new();
+    blocked.insert(id_b);
+
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: Vec::new(),
+        blocked_peers: blocked,
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    let (node_b, mut rx_b) = P2pNode::spawn(P2pConfig {
+        secret_key: key_b,
+        peers: vec![PeerDialSpec::new(id_a)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Bob".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+    node_b.connect_addr(node_a.local_addr());
+
+    // 1. Blocked peer triggers BlockedAttempt.
+    let blocked_seen = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::BlockedAttempt(id) if id == id_b => Some(id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(blocked_seen, id_b);
+
+    // 2. Unblock + add peer -> SessionReady on both sides.
+    node_a.unblock_peer(id_b);
+    node_a.add_peer(id_b, None);
+    node_a.connect_addr(node_b.local_addr());
+
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_b => Some(()),
+        _ => None,
+    })
+    .await;
+    recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_a => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 3. Remove peer -> drops session to Offline.
+    node_a.remove_peer(id_b);
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::ConnStateChanged {
+            peer_id,
+            state: ConnState::Offline,
+        } if peer_id == id_b => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 4. Re-add peer -> reconnects cleanly to SessionReady.
+    node_a.add_peer(id_b, None);
+    node_a.connect_addr(node_b.local_addr());
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_b => Some(()),
+        _ => None,
+    })
+    .await;
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_unknown_peer_hello_rejected_without_contact_request() {
+    let key_a = SecretKey::generate();
+
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: Vec::new(),
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    let rogue_ep = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let conn = rogue_ep.connect(node_a.local_addr(), ALPN).await.unwrap();
+    let (mut cs, _cr) = conn.open_bi().await.unwrap();
+    cs.write_all(&[STREAM_CONTROL]).await.unwrap();
+    // Write a control frame header declaring payload > MAX_UNAUTH_HELLO_LEN (tag 0x01 = Hello).
+    let oversized_len = (MAX_UNAUTH_HELLO_LEN + 1) as u32;
+    let mut header = [0u8; 5];
+    header[0] = 0x01;
+    header[1..5].copy_from_slice(&oversized_len.to_be_bytes());
+    cs.write_all(&header).await.unwrap();
+    let _ = cs.flush().await;
+
+    // Node A must close the connection promptly without emitting a ContactRequest.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .is_ok(),
+        "oversized unknown-peer PeerHello should close connection promptly"
+    );
+
+    let unexpected = tokio::time::timeout(Duration::from_millis(250), rx_a.recv()).await;
+    assert!(
+        !matches!(unexpected, Ok(Some(NetEvent::ContactRequest { .. }))),
+        "oversized unknown-peer PeerHello must not emit ContactRequest"
+    );
+
+    rogue_ep.close().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn rx_codec_failed_and_share_tuning_control_messages_deliver() {
+    let key_a = SecretKey::generate();
+    let key_b = SecretKey::generate();
+    let id_a = key_a.public();
+    let id_b = key_b.public();
+
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: vec![PeerDialSpec::new(id_b)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    let (node_b, mut rx_b) = P2pNode::spawn(P2pConfig {
+        secret_key: key_b,
+        peers: vec![PeerDialSpec::new(id_a)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Bob".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    node_a.connect_addr(node_b.local_addr());
+    node_b.connect_addr(node_a.local_addr());
+
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_b => Some(()),
+        _ => None,
+    })
+    .await;
+    recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_a => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let failed_choice = CodecChoice::hw(Codec::Hevc);
+    node_b.send_rx_codec_failed(id_a, failed_choice).unwrap();
+    let failed_codec = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::PeerRxCodecFailed { peer_id, codec } if peer_id == id_b => Some(codec),
+        _ => None,
+    })
+    .await;
+    assert_eq!(failed_codec, failed_choice);
+
+    node_b
+        .send_share_tuning(id_a, Some(QualityPreset::High), Some(60))
+        .unwrap();
+    let tuning = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::PeerRequestedTuning {
+            peer_id,
+            quality,
+            fps,
+        } if peer_id == id_b => Some((quality, fps)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(tuning, (Some(QualityPreset::High), Some(60)));
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
 }
