@@ -25,6 +25,7 @@ pub fn pick_sw_h264_decoder() -> Option<&'static str> {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn win_encoder_uses_d3d11_zero_copy(enc: &str) -> bool {
     enc.starts_with("nvd3d11")
         || enc.starts_with("d3d11")

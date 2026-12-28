@@ -231,7 +231,8 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
     let telemetry = Arc::new(PipelineTelemetry::new_tx());
     attach_tx_probes(&pipeline, &telemetry);
     let (tx, rx) = mpsc::channel(32);
-    let appsink = attach_appsink_telemetry(&pipeline, tx, Arc::clone(&telemetry))?;
+    let appsink =
+        attach_appsink_telemetry(&pipeline, args.choice.codec, tx, Arc::clone(&telemetry))?;
     run_ipc_pipeline_loop_with_telemetry(
         &args.socket,
         pipeline,
