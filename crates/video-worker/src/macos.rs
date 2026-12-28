@@ -259,7 +259,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
 
     // Bind `osxvideosink` to our NSView via GstVideoOverlay.
     if let Some(vsink) = pipeline.by_name("vsink")
-        && let Ok(overlay) = vsink.downcast::<gstreamer_video::VideoOverlay>()
+        && let Ok(overlay) = vsink.dynamic_cast::<gstreamer_video::VideoOverlay>()
     {
         let view_ptr: *const GanderVideoView = Retained::as_ptr(&view);
         unsafe {

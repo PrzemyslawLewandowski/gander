@@ -1,7 +1,7 @@
 use crate::bitrate::{QualityPreset, TransportPath};
 use crate::protocol::{FRAME_FLAG_KEYFRAME, MAX_VIDEO_FRAME_LEN};
 use anyhow::{Context, Result, bail};
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const IPC_TAG_VIDEO_FRAME: u8 = 0x01;
@@ -196,22 +196,7 @@ pub async fn write_ipc_msg<W: AsyncWrite + Unpin>(writer: &mut W, msg: &IpcMessa
     Ok(())
 }
 
-/// Read the next framed `IpcMessage`. Returns `Ok(None)` on clean EOF.
-pub async fn read_ipc_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<IpcMessage>> {
-    let mut header = [0u8; 5];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(e)
-            if e.kind() == std::io::ErrorKind::UnexpectedEof
-                || e.kind() == std::io::ErrorKind::BrokenPipe =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(e).context("failed reading IPC header"),
-    }
-
-    let tag = header[0];
-    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+fn validate_ipc_header(tag: u8, len: usize) -> Result<()> {
     if len > MAX_VIDEO_FRAME_LEN {
         bail!("incoming IPC payload too large ({len} > {MAX_VIDEO_FRAME_LEN})");
     }
@@ -246,28 +231,16 @@ pub async fn read_ipc_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
         IPC_TAG_ERROR => {}
         other => bail!("unknown IPC message tag 0x{other:02x}"),
     }
+    Ok(())
+}
 
-    let mut payload = Vec::with_capacity(len.min(64 * 1024));
-    if len > 0 {
-        let mut limited = reader.take(len as u64);
-        limited
-            .read_to_end(&mut payload)
-            .await
-            .context("failed reading IPC payload")?;
-        if payload.len() != len {
-            bail!(
-                "failed reading IPC payload: unexpected EOF ({} < {len} bytes)",
-                payload.len()
-            );
-        }
-    }
-
+fn decode_ipc_payload(tag: u8, payload: Bytes) -> Result<IpcMessage> {
     let msg = match tag {
         IPC_TAG_VIDEO_FRAME => {
             if payload.len() < 9 {
                 bail!("IPC VideoFrame payload too short ({} < 9)", payload.len());
             }
-            let mut bytes = Bytes::from(payload);
+            let mut bytes = payload;
             let pts_ns = bytes.get_u64();
             let flags = bytes.get_u8();
             IpcMessage::VideoFrame {
@@ -280,7 +253,8 @@ pub async fn read_ipc_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
         IPC_TAG_STOP => IpcMessage::Stop,
         IPC_TAG_VIEWER_CLOSED => IpcMessage::ViewerClosed,
         IPC_TAG_ERROR => {
-            let text = String::from_utf8(payload).context("IPC error message was not UTF-8")?;
+            let text = String::from_utf8(payload.to_vec())
+                .context("IPC error message was not UTF-8")?;
             IpcMessage::Error(text)
         }
         IPC_TAG_SET_TRANSPORT_PATH => {
@@ -349,6 +323,112 @@ pub async fn read_ipc_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
         }
         other => bail!("unknown IPC message tag 0x{other:02x}"),
     };
+    Ok(msg)
+}
 
-    Ok(Some(msg))
+/// Cancel-safe buffered reader for framed [`IpcMessage`] values.
+///
+/// Unlike [`read_ipc_msg`], partial header and payload bytes persist in an internal buffer across
+/// `.await` points so `read_msg` can be safely polled inside `tokio::select!` without corrupting
+/// stream framing when another branch wins.
+pub struct IpcReader<R> {
+    reader: R,
+    buf: BytesMut,
+}
+
+impl<R: AsyncRead + Unpin> IpcReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: BytesMut::with_capacity(4096),
+        }
+    }
+
+    /// Read the next framed `IpcMessage`. Returns `Ok(None)` on clean EOF.
+    ///
+    /// Cancel-safe: dropping the returned future preserves all already-read bytes.
+    pub async fn read_msg(&mut self) -> Result<Option<IpcMessage>> {
+        loop {
+            if self.buf.len() >= 5 {
+                let tag = self.buf[0];
+                let len = u32::from_be_bytes([
+                    self.buf[1],
+                    self.buf[2],
+                    self.buf[3],
+                    self.buf[4],
+                ]) as usize;
+                validate_ipc_header(tag, len)?;
+
+                let frame_len = 5 + len;
+                if self.buf.len() >= frame_len {
+                    self.buf.advance(5);
+                    let payload = self.buf.split_to(len).freeze();
+                    return decode_ipc_payload(tag, payload).map(Some);
+                }
+
+                // Grow incrementally (capped at 64 KiB per reserve) so a spoofed header cannot
+                // trigger an upfront 16 MiB allocation before payload bytes actually arrive.
+                let needed = frame_len - self.buf.len();
+                let spare = self.buf.capacity() - self.buf.len();
+                if spare < needed.min(4096) {
+                    self.buf.reserve(needed.min(64 * 1024));
+                }
+            } else if self.buf.capacity() - self.buf.len() < 64 {
+                self.buf.reserve(4096);
+            }
+
+            match self.reader.read_buf(&mut self.buf).await {
+                Ok(0) => {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    bail!(
+                        "failed reading IPC message: unexpected EOF with {} partial bytes",
+                        self.buf.len()
+                    );
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe && self.buf.is_empty() => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e).context("failed reading IPC stream"),
+            }
+        }
+    }
+}
+
+/// Read the next framed `IpcMessage`. Returns `Ok(None)` on clean EOF.
+pub async fn read_ipc_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<IpcMessage>> {
+    let mut header = [0u8; 5];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::UnexpectedEof
+                || e.kind() == std::io::ErrorKind::BrokenPipe =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).context("failed reading IPC header"),
+    }
+
+    let tag = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    validate_ipc_header(tag, len)?;
+
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    if len > 0 {
+        let mut limited = reader.take(len as u64);
+        limited
+            .read_to_end(&mut payload)
+            .await
+            .context("failed reading IPC payload")?;
+        if payload.len() != len {
+            bail!(
+                "failed reading IPC payload: unexpected EOF ({} < {len} bytes)",
+                payload.len()
+            );
+        }
+    }
+
+    decode_ipc_payload(tag, Bytes::from(payload)).map(Some)
 }

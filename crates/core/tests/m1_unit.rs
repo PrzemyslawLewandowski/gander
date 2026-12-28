@@ -1161,3 +1161,51 @@ fn chat_store_creates_file_with_private_permissions() {
     let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[tokio::test]
+async fn ipc_reader_is_cancel_safe_across_partial_reads_in_select() {
+    use gander_core::ipc::IpcReader;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let mut ipc_reader = IpcReader::new(reader);
+
+    let payload = Bytes::from(vec![0xAB; 2048]);
+    let expected_frame = IpcMessage::VideoFrame {
+        pts_ns: 123_456_789,
+        flags: FRAME_FLAG_KEYFRAME,
+        data: payload.clone(),
+    };
+
+    // Serialize frame + Stop into a raw byte buffer so we can drip it in tiny chunks.
+    let mut raw = Vec::new();
+    write_ipc_msg(&mut raw, &expected_frame).await.unwrap();
+    write_ipc_msg(&mut raw, &IpcMessage::Stop).await.unwrap();
+
+    // Send 3 bytes (partial header), cancel read_msg() via select!, then send more partial chunks.
+    writer.write_all(&raw[..3]).await.unwrap();
+    let cancelled_mid_header = tokio::select! {
+        res = ipc_reader.read_msg() => panic!("unexpected completion mid-header: {res:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(15)) => true,
+    };
+    assert!(cancelled_mid_header);
+
+    // Send rest of header + half the payload, then cancel read_msg() again mid-payload.
+    writer.write_all(&raw[3..1024]).await.unwrap();
+    let cancelled_mid_payload = tokio::select! {
+        res = ipc_reader.read_msg() => panic!("unexpected completion mid-payload: {res:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(15)) => true,
+    };
+    assert!(cancelled_mid_payload);
+
+    // Send remaining bytes (rest of VideoFrame + entire Stop message).
+    writer.write_all(&raw[1024..]).await.unwrap();
+    drop(writer);
+
+    assert_eq!(ipc_reader.read_msg().await.unwrap(), Some(expected_frame));
+    assert_eq!(
+        ipc_reader.read_msg().await.unwrap(),
+        Some(IpcMessage::Stop)
+    );
+    assert_eq!(ipc_reader.read_msg().await.unwrap(), None);
+}

@@ -347,6 +347,14 @@ impl App {
             }
         }
 
+        for (id, contact) in &mut self.contacts {
+            if *id != peer_id
+                && let Some(share) = contact.peer_share.as_mut()
+            {
+                share.viewer_open = false;
+            }
+        }
+
         self.p2p.reset_stats(peer_id);
         self.reset_worker_progress();
         match self
@@ -367,6 +375,7 @@ impl App {
                     c.peer_share = Some(ActivePeerShare {
                         codec: offer.codec,
                         fps: offer.fps,
+                        viewer_open: true,
                     });
                 }
                 let _ = self.p2p.send_accept_share(peer_id);
@@ -443,6 +452,14 @@ impl App {
             }
         }
 
+        for (id, contact) in &mut self.contacts {
+            if *id != peer_id
+                && let Some(share) = contact.peer_share.as_mut()
+            {
+                share.viewer_open = false;
+            }
+        }
+
         self.reset_worker_progress();
         match self
             .worker
@@ -458,6 +475,11 @@ impl App {
         {
             Ok(()) => {
                 self.active_video_peer = Some(peer_id);
+                if let Some(c) = self.contacts.get_mut(&peer_id)
+                    && let Some(ps) = c.peer_share.as_mut()
+                {
+                    ps.viewer_open = true;
+                }
                 let _ = self.p2p.send_request_keyframe(peer_id);
                 self.push_notice_for_peer(
                     peer_id,

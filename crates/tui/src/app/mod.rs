@@ -120,6 +120,10 @@ pub enum TimelineItem {
 pub struct ActivePeerShare {
     pub codec: CodecChoice,
     pub fps: u32,
+    /// `true` while the user actively wants to view this share (initial accept, `/view`, or
+    /// awaiting an RX HW-decoder fallback); `false` after `ViewerClosed` so background
+    /// `StartShare` updates cannot force-reopen the window or hijack another peer's viewer.
+    pub viewer_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,14 +840,21 @@ async fn run_event_loop(
                     dirty = true;
                 }
             }
-            Some(ctrl_req) = async {
+            maybe_ctrl_req = async {
                 match ctrl_rx.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                app.handle_control_ipc(ctrl_req);
-                dirty = true;
+                match maybe_ctrl_req {
+                    Some(ctrl_req) => {
+                        app.handle_control_ipc(ctrl_req);
+                        dirty = true;
+                    }
+                    None => {
+                        *ctrl_rx = None;
+                    }
+                }
             }
             Some(bg_ev) = bg_rx.recv() => {
                 app.handle_bg_task_event(bg_ev);

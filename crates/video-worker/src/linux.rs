@@ -11,7 +11,7 @@ use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use gander_core::bitrate::{BitrateInput, QualityPreset, TransportPath, compute_bitrate};
 use gander_core::codec::Codec;
-use gander_core::ipc::{IpcMessage, StreamInfo, read_ipc_msg, write_ipc_msg};
+use gander_core::ipc::{IpcMessage, IpcReader, StreamInfo, write_ipc_msg};
 use gander_core::paths::{AppPaths, write_private_file};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -45,7 +45,7 @@ pub(crate) fn is_transient_pipewire_startup_error(err: &str) -> bool {
 }
 
 async fn sleep_or_stop(
-    reader: &mut OwnedReadHalf,
+    reader: &mut IpcReader<OwnedReadHalf>,
     delay: Duration,
     current_path: &mut TransportPath,
     current_quality: &mut QualityPreset,
@@ -54,7 +54,7 @@ async fn sleep_or_stop(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return false,
-            ipc_res = read_ipc_msg(reader) => {
+            ipc_res = reader.read_msg() => {
                 match ipc_res {
                     Ok(Some(IpcMessage::Stop)) | Ok(None) | Err(_) => return true,
                     Ok(Some(IpcMessage::SetTransportPath(path))) => *current_path = path,
@@ -166,7 +166,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
 
     let paths = AppPaths::resolve()?;
     let token_path = paths.wayland_token_path();
-    let mut ipc_pair: Option<(OwnedReadHalf, OwnedWriteHalf)> = None;
+    let mut ipc_pair: Option<(IpcReader<OwnedReadHalf>, OwnedWriteHalf)> = None;
 
     for attempt in 0..=MAX_PIPEWIRE_STARTUP_RETRIES {
         let saved_token = std::fs::read_to_string(&token_path)
@@ -252,7 +252,8 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             let stream = UnixStream::connect(&args.socket)
                 .await
                 .with_context(|| format!("failed to connect to UDS {}", args.socket.display()))?;
-            ipc_pair = Some(stream.into_split());
+            let (read_half, write_half) = stream.into_split();
+            ipc_pair = Some((IpcReader::new(read_half), write_half));
         }
         let (reader, writer) = ipc_pair.as_mut().expect("ipc_pair initialized above");
 
@@ -508,7 +509,8 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
     let stream = UnixStream::connect(&args.socket)
         .await
         .with_context(|| format!("failed to connect to UDS {}", args.socket.display()))?;
-    let (mut reader, mut writer) = stream.into_split();
+    let (read_half, mut writer) = stream.into_split();
+    let mut reader = IpcReader::new(read_half);
 
     let reason = run_pipeline_on_ipc(
         &mut reader,

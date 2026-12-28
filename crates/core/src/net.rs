@@ -319,12 +319,14 @@ impl TransportStatsInner {
                     .fetch_max(gap_ms, Ordering::Relaxed);
             }
 
-            if let Some(prev_seq) = tracker.last_seq {
-                if seq > prev_seq + 1 {
+            if let Some(prev_seq) = tracker.last_seq
+                && let Some(expected_next) = prev_seq.checked_add(1)
+            {
+                if seq > expected_next {
                     self.rx_seq_gaps
-                        .fetch_add(seq - prev_seq - 1, Ordering::Relaxed);
+                        .fetch_add(seq - expected_next, Ordering::Relaxed);
                     self.rx_needs_keyframe.store(true, Ordering::Relaxed);
-                } else if seq == prev_seq + 1
+                } else if seq == expected_next
                     && within_active_stream
                     && let Some(prev_pts) = tracker.last_pts_ns
                     && pts_ns > prev_pts
@@ -2298,6 +2300,13 @@ mod tests {
         stats.record_rx_ipc_drop();
         assert!(stats.take_rx_needs_keyframe());
         assert!(!stats.take_rx_needs_keyframe());
+
+        // Peer-controlled seq = u64::MAX must not overflow or corrupt rx_seq_gaps.
+        let overflow_stats = TransportStatsInner::new();
+        overflow_stats.record_rx_frame(u64::MAX, 200_000_000, true, 500, false);
+        overflow_stats.record_rx_frame(0, 216_000_000, false, 500, false);
+        assert!(!overflow_stats.take_rx_needs_keyframe());
+        assert_eq!(overflow_stats.rx_seq_gaps.load(Ordering::Relaxed), 0);
     }
 
     #[test]

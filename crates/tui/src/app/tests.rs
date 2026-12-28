@@ -560,6 +560,7 @@ async fn viewer_close_preserves_peer_share_until_stopped_or_peer_stops() {
     let share = ActivePeerShare {
         codec: CodecChoice::hw(Codec::Hevc),
         fps: 60,
+        viewer_open: true,
     };
     app.contacts.get_mut(&peer_id).unwrap().peer_share = Some(share);
     app.active_video_peer = Some(peer_id);
@@ -570,7 +571,13 @@ async fn viewer_close_preserves_peer_share_until_stopped_or_peer_stops() {
     .await;
 
     assert_eq!(app.worker.mode(), ShareMode::Idle);
-    assert_eq!(app.contacts[&peer_id].peer_share, Some(share));
+    assert_eq!(
+        app.contacts[&peer_id].peer_share,
+        Some(ActivePeerShare {
+            viewer_open: false,
+            ..share
+        })
+    );
     assert!(app.active_timeline().iter().any(|item| matches!(
         item,
         TimelineItem::Notice {
@@ -626,6 +633,7 @@ async fn quality_fps_commands_stats_and_stale_worker_gen_filtering() {
     app.contacts.get_mut(&peer_id).unwrap().peer_share = Some(ActivePeerShare {
         codec: CodecChoice::hw(Codec::Hevc),
         fps: 30,
+        viewer_open: true,
     });
     app.execute_input("/fps 60").await;
     assert!(app.active_timeline().iter().any(|item| matches!(
@@ -978,6 +986,7 @@ async fn peer_rx_codec_failed_records_failed_decoder_and_renegotiates() {
     app.contacts.get_mut(&peer_id).unwrap().peer_share = Some(ActivePeerShare {
         codec: CodecChoice::hw(Codec::Av1),
         fps: 60,
+        viewer_open: true,
     });
     app.handle_net_event(NetEvent::PeerStartedShare {
         peer_id,
@@ -1476,6 +1485,85 @@ async fn timeline_pending_uri_and_session_rejected_are_bounded() {
         app.reject_pending_request(p);
     }
     assert_eq!(app.session_rejected.len(), MAX_SESSION_REJECTED);
+
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_peer_share_cannot_force_reopen_or_hijack_other_viewer() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    let bob = add_test_contact(&mut app, "bob", ConnState::DirectP2p);
+
+    // 1. User was viewing Alice, then closed Alice's viewer window (`ViewerClosed`).
+    app.contacts.get_mut(&alice).unwrap().peer_share = Some(ActivePeerShare {
+        codec: CodecChoice::hw(Codec::H264),
+        fps: 30,
+        viewer_open: true,
+    });
+    app.active_video_peer = Some(alice);
+    app.worker
+        .set_mode_for_test(ShareMode::Viewing, Some(CodecChoice::hw(Codec::H264)));
+    let cur_gen = app.worker.active_gen();
+    app.handle_worker_event(WorkerEvent::ViewerClosed {
+        worker_gen: cur_gen,
+    })
+    .await;
+    assert_eq!(app.worker.mode(), ShareMode::Idle);
+    assert_eq!(app.active_video_peer, None);
+    assert_eq!(app.contacts[&alice].peer_share.map(|s| s.viewer_open), Some(false));
+
+    // Alice sends a new StartShare while viewer is closed -> must update metadata ONLY, never
+    // force-reopen the viewer or claim active_video_peer.
+    app.handle_net_event(NetEvent::PeerStartedShare {
+        peer_id: alice,
+        codec: CodecChoice::sw(Codec::H264),
+        fps: 24,
+        width: 1920,
+        height: 1080,
+    })
+    .await;
+    assert_eq!(app.worker.mode(), ShareMode::Idle);
+    assert_eq!(app.active_video_peer, None);
+    assert_eq!(
+        app.contacts[&alice].peer_share,
+        Some(ActivePeerShare {
+            codec: CodecChoice::sw(Codec::H264),
+            fps: 24,
+            viewer_open: false,
+        })
+    );
+
+    // 2. Now user is actively viewing Bob. A StartShare from Alice must NOT hijack Bob's viewer.
+    app.contacts.get_mut(&bob).unwrap().peer_share = Some(ActivePeerShare {
+        codec: CodecChoice::hw(Codec::Hevc),
+        fps: 60,
+        viewer_open: true,
+    });
+    app.active_video_peer = Some(bob);
+    app.worker
+        .set_mode_for_test(ShareMode::Viewing, Some(CodecChoice::hw(Codec::Hevc)));
+
+    app.handle_net_event(NetEvent::PeerStartedShare {
+        peer_id: alice,
+        codec: CodecChoice::hw(Codec::H264),
+        fps: 60,
+        width: 1920,
+        height: 1080,
+    })
+    .await;
+    assert_eq!(app.worker.mode(), ShareMode::Viewing);
+    assert_eq!(app.active_video_peer, Some(bob));
+    assert_eq!(app.worker.active_choice(), Some(CodecChoice::hw(Codec::Hevc)));
+    assert_eq!(
+        app.contacts[&alice].peer_share,
+        Some(ActivePeerShare {
+            codec: CodecChoice::hw(Codec::H264),
+            fps: 60,
+            viewer_open: false,
+        })
+    );
 
     app.p2p.shutdown().await;
 }

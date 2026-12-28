@@ -5,7 +5,7 @@ use gander_core::bitrate::{
     BitrateInput, BitratePlan, QualityPreset, TransportPath, compute_bitrate, gop_size_for_fps,
 };
 use gander_core::codec::{Codec, CodecChoice};
-use gander_core::ipc::{IpcMessage, StreamInfo, WorkerStats, read_ipc_msg, write_ipc_msg};
+use gander_core::ipc::{IpcMessage, IpcReader, StreamInfo, WorkerStats, write_ipc_msg};
 use gander_core::protocol::FRAME_FLAG_KEYFRAME;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -1026,7 +1026,7 @@ fn tx_frames_count(counter: &Option<Arc<AtomicU64>>) -> u64 {
 /// Unlike [`run_ipc_pipeline_loop`], bus errors are returned to the caller instead of immediately
 /// writing `IpcMessage::Error` so Linux TX can transparently retry transient portal startup races.
 pub async fn run_pipeline_on_ipc<R, W>(
-    reader: &mut R,
+    reader: &mut IpcReader<R>,
     writer: &mut W,
     pipeline: gst::Pipeline,
     mut opts: PipelineRunOpts,
@@ -1102,7 +1102,7 @@ where
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => break,
-                    ipc_res = read_ipc_msg(reader) => {
+                    ipc_res = reader.read_msg() => {
                         match ipc_res {
                             Ok(Some(IpcMessage::Stop)) | Ok(None) | Err(_) => {
                                 return PipelineStopReason::Stopped;
@@ -1254,7 +1254,7 @@ where
                         return PipelineStopReason::Stopped;
                     }
                 }
-                ipc_res = read_ipc_msg(reader) => {
+                ipc_res = reader.read_msg() => {
                     match ipc_res {
                         Ok(Some(IpcMessage::Stop)) | Ok(None) | Err(_) => {
                             return PipelineStopReason::Stopped;
@@ -1393,7 +1393,7 @@ pub async fn run_ipc_pipeline_loop_with_telemetry(
     telemetry: Option<Arc<PipelineTelemetry>>,
 ) -> Result<()> {
     #[cfg(unix)]
-    let (mut reader, mut writer) = {
+    let (reader, mut writer) = {
         let stream = UnixStream::connect(socket_path)
             .await
             .with_context(|| format!("failed to connect to UDS {}", socket_path.display()))?;
@@ -1401,13 +1401,14 @@ pub async fn run_ipc_pipeline_loop_with_telemetry(
     };
 
     #[cfg(windows)]
-    let (mut reader, mut writer) = {
+    let (reader, mut writer) = {
         let client = connect_named_pipe(socket_path).await?;
         tokio::io::split(client)
     };
 
+    let mut ipc_reader = IpcReader::new(reader);
     let reason = run_pipeline_on_ipc(
-        &mut reader,
+        &mut ipc_reader,
         &mut writer,
         pipeline,
         PipelineRunOpts {
@@ -1459,6 +1460,7 @@ async fn connect_named_pipe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gander_core::ipc::read_ipc_msg;
 
     #[test]
     fn force_keyframe_sends_upstream_on_appsink() {
@@ -1537,7 +1539,7 @@ mod tests {
         gst::init().unwrap();
         let (peer_stream, worker_stream) = tokio::io::duplex(64 * 1024);
         let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
-        let (mut worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
 
         let pipeline = gst::parse::launch(
             "videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=60/1 ! \
@@ -1553,6 +1555,7 @@ mod tests {
         let started = tokio::time::Instant::now();
 
         let worker_task = tokio::spawn(async move {
+            let mut worker_reader = IpcReader::new(worker_reader);
             run_pipeline_on_ipc(
                 &mut worker_reader,
                 &mut worker_writer,
@@ -1608,7 +1611,7 @@ mod tests {
         gst::init().unwrap();
         let (peer_stream, worker_stream) = tokio::io::duplex(64 * 1024);
         let (_peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
-        let (mut worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
 
         let pipeline = gst::parse::launch(
             "videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=60/1 ! \
@@ -1622,6 +1625,7 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let worker_task = tokio::spawn(async move {
+            let mut worker_reader = IpcReader::new(worker_reader);
             run_pipeline_on_ipc(
                 &mut worker_reader,
                 &mut worker_writer,
@@ -1689,13 +1693,14 @@ mod tests {
 
         let (peer_stream, worker_stream) = tokio::io::duplex(256 * 1024);
         let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
-        let (mut worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
         let (tx, rx) = mpsc::channel(16);
         let telemetry = Arc::new(PipelineTelemetry::new_tx());
         let appsink = attach_appsink_telemetry(&pipeline, Codec::H264, tx, telemetry).unwrap();
         let enc_el = pipeline.by_name("enc").unwrap();
 
         let worker_task = tokio::spawn(async move {
+            let mut worker_reader = IpcReader::new(worker_reader);
             run_pipeline_on_ipc(
                 &mut worker_reader,
                 &mut worker_writer,

@@ -288,18 +288,32 @@ impl App {
                 }
                 // Consent guard: only accept video start if we already accepted this peer's offer
                 // (or are already viewing this peer and they switched codec/fps).
-                let accepted = self
-                    .contacts
-                    .get(&peer_id)
-                    .is_some_and(|c| c.peer_share.is_some())
-                    || (self.worker.mode() == ShareMode::Viewing
-                        && self.active_video_peer == Some(peer_id));
-                if !accepted {
+                let existing_share = self.contacts.get(&peer_id).and_then(|c| c.peer_share);
+                let currently_viewing_peer = self.worker.mode() == ShareMode::Viewing
+                    && self.active_video_peer == Some(peer_id);
+                if existing_share.is_none() && !currently_viewing_peer {
                     return;
                 }
                 // Ignore a stale `StartShare` for an HW decoder that already failed locally
                 // while we are waiting for the sender's fallback `StartShare`.
                 if codec.rx_hw && self.runtime_failed_hw_decoders.contains(&codec.codec) {
+                    return;
+                }
+                // Never hijack another peer's active viewer or force-reopen a viewer the user
+                // closed (`viewer_open == false`); update cached share metadata only.
+                let viewing_other = self.worker.mode() == ShareMode::Viewing
+                    && self
+                        .active_video_peer
+                        .is_some_and(|active| active != peer_id);
+                let wants_viewer =
+                    currently_viewing_peer || existing_share.is_some_and(|s| s.viewer_open);
+                if viewing_other || !wants_viewer {
+                    if let Some(c) = self.contacts.get_mut(&peer_id)
+                        && let Some(share) = c.peer_share.as_mut()
+                    {
+                        share.codec = codec;
+                        share.fps = fps;
+                    }
                     return;
                 }
                 if self.worker.mode() != ShareMode::Viewing
@@ -327,7 +341,11 @@ impl App {
                         Ok(()) => {
                             self.active_video_peer = Some(peer_id);
                             if let Some(c) = self.contacts.get_mut(&peer_id) {
-                                c.peer_share = Some(ActivePeerShare { codec, fps });
+                                c.peer_share = Some(ActivePeerShare {
+                                    codec,
+                                    fps,
+                                    viewer_open: true,
+                                });
                             }
                             let alias = self.contact_alias(peer_id);
                             self.push_notice_for_peer(
@@ -358,7 +376,11 @@ impl App {
                     }
                 } else {
                     if let Some(c) = self.contacts.get_mut(&peer_id) {
-                        c.peer_share = Some(ActivePeerShare { codec, fps });
+                        c.peer_share = Some(ActivePeerShare {
+                            codec,
+                            fps,
+                            viewer_open: true,
+                        });
                     }
                     self.p2p.reset_stats(peer_id);
                     let _ = self.p2p.send_request_keyframe(peer_id);
@@ -688,8 +710,15 @@ impl App {
                 self.reset_worker_progress();
                 let video_peer = self.active_video_peer.take();
                 let still_sharing = video_peer
-                    .and_then(|id| self.contacts.get(&id))
-                    .is_some_and(|c| c.peer_share.is_some());
+                    .and_then(|id| self.contacts.get_mut(&id))
+                    .is_some_and(|c| {
+                        if let Some(share) = c.peer_share.as_mut() {
+                            share.viewer_open = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 if still_sharing {
                     if let Some(pid) = video_peer {
                         self.push_notice_for_peer(

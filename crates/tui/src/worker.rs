@@ -398,7 +398,7 @@ impl VideoWorkerManager {
             return;
         }
         if let Some(tx) = &self.ipc_tx {
-            let _ = tx.send(IpcMessage::RequestKeyframe).await;
+            let _ = tx.try_send(IpcMessage::RequestKeyframe);
         }
     }
 
@@ -423,7 +423,9 @@ impl VideoWorkerManager {
     /// Gracefully stop the active worker, wait briefly for exit, kill if needed, and remove `.sock`.
     pub async fn stop(&mut self) {
         if let Some(tx) = self.ipc_tx.take() {
-            let _ = tx.send(IpcMessage::Stop).await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), tx.send(IpcMessage::Stop))
+                .await;
+            drop(tx);
         }
         if let Some(mut child) = self.child.take()
             && tokio::time::timeout(Duration::from_millis(800), child.wait())
@@ -603,6 +605,32 @@ mod tests {
         mgr.socket_path = Some(pipe);
         mgr.mode = ShareMode::Viewing;
         mgr.stop().await;
+        assert_eq!(mgr.mode(), ShareMode::Idle);
+    }
+
+    #[tokio::test]
+    async fn worker_stop_and_request_keyframe_do_not_deadlock_on_full_ipc_tx() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_roots(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("run"),
+        );
+        let (mut mgr, _ev_rx) = VideoWorkerManager::new(paths);
+
+        // Create a 1-slot ipc_tx and saturate it while keeping the receiver alive and unread.
+        let (tx, _stuck_rx) = mpsc::channel(1);
+        tx.try_send(IpcMessage::RequestKeyframe).unwrap();
+        mgr.ipc_tx = Some(tx);
+        mgr.mode = ShareMode::Sharing;
+
+        tokio::time::timeout(Duration::from_millis(200), mgr.request_keyframe())
+            .await
+            .expect("request_keyframe must not block on full ipc_tx");
+
+        tokio::time::timeout(Duration::from_millis(500), mgr.stop())
+            .await
+            .expect("stop must not deadlock on full ipc_tx");
         assert_eq!(mgr.mode(), ShareMode::Idle);
     }
 }
