@@ -133,6 +133,39 @@ fn cli_id_add_and_contacts_roundtrip() {
     let cfg_c = std::fs::read_to_string(tmp_c.path().join("cfg/gander/config.toml")).unwrap();
     assert!(cfg_c.contains(&peer_a));
     assert!(cfg_c.contains("pending_invite_token"));
+
+    // 8. `--invite` rejects unknown flags instead of minting an invite with alias "--bogus",
+    //    and `--join <new_uri>` updates the pending token on an existing contact.
+    let inv_bad = Command::new(gander_bin())
+        .args(["--invite", "--bogus"])
+        .env("XDG_CONFIG_HOME", tmp_a.path().join("cfg"))
+        .env("XDG_DATA_HOME", tmp_a.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(!inv_bad.status.success());
+
+    let inv_out2 = Command::new(gander_bin())
+        .args(["--invite", "bob2"])
+        .env("XDG_CONFIG_HOME", tmp_a.path().join("cfg"))
+        .env("XDG_DATA_HOME", tmp_a.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(inv_out2.status.success());
+    let invite_uri2 = String::from_utf8(inv_out2.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let join_existing = Command::new(gander_bin())
+        .args(["--join", &invite_uri2])
+        .env("XDG_CONFIG_HOME", tmp_c.path().join("cfg"))
+        .env("XDG_DATA_HOME", tmp_c.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(
+        join_existing.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&join_existing.stderr)
+    );
 }
 
 #[test]

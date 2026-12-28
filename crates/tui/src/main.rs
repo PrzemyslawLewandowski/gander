@@ -217,20 +217,30 @@ async fn main() -> Result<()> {
             bail!("--add requires an <endpoint_id> [alias] argument");
         }
         [flag, rest @ ..] if flag == "--invite" => {
+            if rest.iter().any(|t| t == "--help" || t == "-h") {
+                print_help();
+                return Ok(());
+            }
+            let mut alias: Option<&str> = None;
+            let mut email: Option<&str> = None;
+            for tok in rest {
+                if tok.starts_with('-') {
+                    bail!("unknown option '{tok}' for --invite (usage: gander --invite [alias] [email])");
+                }
+                if tok.contains('@') && email.is_none() {
+                    email = Some(tok.as_str());
+                } else if alias.is_none() {
+                    alias = Some(tok.as_str());
+                } else {
+                    bail!("too many arguments for --invite (usage: gander --invite [alias] [email])");
+                }
+            }
+
             let paths = AppPaths::resolve()?;
             let local_id = load_or_create_secret_key(&paths)?.public();
             let cfg = AppConfig::load_or_init(&paths)?;
             let mut store = InviteStore::load_or_init(&paths)?;
 
-            let mut alias: Option<&str> = None;
-            let mut email: Option<&str> = None;
-            for tok in rest {
-                if tok.contains('@') && email.is_none() {
-                    email = Some(tok.as_str());
-                } else if alias.is_none() {
-                    alias = Some(tok.as_str());
-                }
-            }
             let (entry, uri) = store.create_invite(
                 local_id,
                 cfg.display_name.as_deref(),
@@ -256,18 +266,30 @@ async fn main() -> Result<()> {
             let paths = AppPaths::resolve()?;
             let local_id = load_or_create_secret_key(&paths)?.public();
             let parsed = decode_invite_uri(uri)?;
+            if parsed.peer_id == local_id {
+                bail!("cannot join your own invite link");
+            }
             let mut cfg = AppConfig::load_or_init(&paths)?;
-            let entry = cfg.add_contact(
-                &paths,
-                local_id,
-                parsed.peer_id,
-                parsed.name.as_deref(),
-                Some(parsed.token),
-            )?;
-            println!(
-                "Joined invite from '{}' ({}) — launch `gander` to connect.",
-                entry.alias, parsed.peer_id
-            );
+            if let Some(existing) = cfg.find_contact(parsed.peer_id) {
+                let alias = existing.alias.clone();
+                cfg.set_pending_invite_token(&paths, parsed.peer_id, Some(parsed.token))?;
+                println!(
+                    "Updated pending invite token for '{alias}' ({}) — launch `gander` to connect.",
+                    parsed.peer_id
+                );
+            } else {
+                let entry = cfg.add_contact(
+                    &paths,
+                    local_id,
+                    parsed.peer_id,
+                    parsed.name.as_deref(),
+                    Some(parsed.token),
+                )?;
+                println!(
+                    "Joined invite from '{}' ({}) — launch `gander` to connect.",
+                    entry.alias, parsed.peer_id
+                );
+            }
             Ok(())
         }
         [flag] if flag == "--join" => {

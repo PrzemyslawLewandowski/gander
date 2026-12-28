@@ -1,5 +1,7 @@
 use crate::ds::ControlOutcome;
-use crate::ds::chrome::{KEY_ENTER, KEY_ESC, KEY_TAB, KeyHint, ModalFrame, ModalIntent};
+use crate::ds::chrome::{
+    KEY_ENTER, KEY_ESC, KEY_TAB, KeyHint, ModalFrame, ModalIntent, sanitize_terminal_inline,
+};
 use crate::ds::list::row_marker;
 use crate::ds::text_input::TextInputState;
 use crate::ds::theme::Theme;
@@ -243,8 +245,9 @@ impl FormModalState {
         if let Some(err) = &self.error
             && lines.len() < inner.height as usize
         {
+            let safe_err = sanitize_terminal_inline(err);
             lines.push(Line::from(Span::styled(
-                format!("  ! {err}"),
+                format!("  ! {safe_err}"),
                 Style::default()
                     .fg(theme.palette.danger)
                     .add_modifier(Modifier::BOLD),
@@ -356,6 +359,27 @@ mod tests {
                     .unwrap();
                 assert!(cursor.is_some());
             }
+        }
+    }
+
+    #[test]
+    fn form_sanitizes_escape_sequences_in_error_text() {
+        let theme = Theme::from_preset(ThemePreset::NordicDark);
+        let mut form = sample_form();
+        form.set_error("invalid \x1b]52;c;AAAA\x07\x1b[31minput\u{009b}2J");
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let _ = form.render(f, f.area(), &theme);
+            })
+            .unwrap();
+        for cell in terminal.backend().buffer().content() {
+            assert!(
+                !cell.symbol().chars().any(|c| c.is_control()),
+                "form error leaked control char: {:?}",
+                cell.symbol()
+            );
         }
     }
 }

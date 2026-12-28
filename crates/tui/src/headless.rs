@@ -45,6 +45,7 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
 
     let mut active_peer = config
         .active_contact_id()
+        .filter(|id| stores.contains_key(id))
         .or_else(|| peers.first().map(|p| p.peer_id));
 
     let blocked_peers = config.parsed_blocked_peers();
@@ -319,9 +320,23 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
                         let alias_opt = tokens.next();
                         match EndpointId::from_str(id_str) {
                             Ok(pid) => {
+                                if pid == local_id {
+                                    emit(json!({ "event": "error", "message": "cannot add your own EndpointId as a contact" }));
+                                    continue;
+                                }
+                                if config.find_contact(pid).is_some() {
+                                    emit(json!({ "event": "error", "message": format!("contact {pid} is already in your contact list") }));
+                                    continue;
+                                }
+                                let store = match ChatStore::open_for_peer(&paths, pid) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        emit(json!({ "event": "error", "message": format!("{e:#}") }));
+                                        continue;
+                                    }
+                                };
                                 match config.add_contact(&paths, local_id, pid, alias_opt, None) {
                                     Ok(entry) => {
-                                        let store = ChatStore::open_for_peer(&paths, pid)?;
                                         stores.insert(pid, store);
                                         conn_states.entry(pid).or_insert(ConnState::Offline);
                                         if active_peer.is_none() {

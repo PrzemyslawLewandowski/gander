@@ -161,7 +161,7 @@ impl<T> ConfirmDialogState<T> {
             lines.push(
                 Line::from(vec![
                     row_marker(is_sel, effective, theme),
-                    Span::styled(item.label.clone(), label_style),
+                    Span::styled(sanitize_terminal_inline(&item.label), label_style),
                 ])
                 .style(row_style),
             );
@@ -228,6 +228,35 @@ mod tests {
                 let mut terminal = Terminal::new(backend).unwrap();
                 terminal.draw(|f| dlg.render(f, f.area(), &theme)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn confirm_sanitizes_escape_sequences_in_option_labels() {
+        use crate::ds::theme::ThemePreset;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let theme = Theme::from_preset(ThemePreset::NordicDark);
+        let mut dlg = ConfirmDialogState::new(
+            "Confirm",
+            None,
+            ModalIntent::Caution,
+            vec![ConfirmItem {
+                label: "Accept \x1b]52;c;AAAA\x07\x1b[31mPeer\u{009b}2J".into(),
+                action: "ok",
+                destructive: false,
+            }],
+        );
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| dlg.render(f, f.area(), &theme)).unwrap();
+        for cell in terminal.backend().buffer().content() {
+            assert!(
+                !cell.symbol().chars().any(|c| c.is_control()),
+                "confirm option leaked control char: {:?}",
+                cell.symbol()
+            );
         }
     }
 }

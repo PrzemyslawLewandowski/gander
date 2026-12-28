@@ -33,13 +33,18 @@ const NOTIFICATION_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 pub fn extract_copy_target(body: &str) -> (&str, bool) {
     for token in body.split_whitespace() {
         let trimmed_start = token.trim_start_matches(['(', '[', '<', '"', '\'']);
-        if trimmed_start.starts_with("https://") || trimmed_start.starts_with("http://") {
-            let url = trimmed_start.trim_end_matches(|c: char| {
-                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '>' | '"' | '\'')
-            });
-            if url.len() > "http://".len() {
-                return (url, true);
-            }
+        let scheme_len = if trimmed_start.starts_with("https://") {
+            "https://".len()
+        } else if trimmed_start.starts_with("http://") {
+            "http://".len()
+        } else {
+            continue;
+        };
+        let url = trimmed_start.trim_end_matches(|c: char| {
+            matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '>' | '"' | '\'')
+        });
+        if url.len() > scheme_len {
+            return (url, true);
         }
     }
     (body, false)
@@ -410,6 +415,25 @@ fn macos_url_handler_applescript(exe_str: &str) -> String {
     )
 }
 
+/// Escape an executable path for a double-quoted argument inside a Freedesktop `.desktop`
+/// `Exec=` entry (escaping `Exec` reserved chars `"`, `` ` ``, `$`, `\` at both the `.desktop`
+/// string layer and `Exec` quoting layer, plus `%` -> `%%` field-code escaping).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn escape_desktop_exec_arg(exe: &str) -> String {
+    let mut out = String::with_capacity(exe.len());
+    for ch in exe.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\\\"),
+            '"' => out.push_str(r#"\\""#),
+            '$' => out.push_str(r"\\$"),
+            '`' => out.push_str(r"\\`"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Strip Windows verbatim `\\?\` / `\\?\UNC\` prefixes returned by `std::fs::canonicalize` so
 /// `ShellExecute` / browser URI handlers can launch `shell\open\command` cleanly.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -439,7 +463,7 @@ pub fn register_url_handler(exe_path: &Path) -> Result<String> {
         std::fs::create_dir_all(&apps_dir)
             .with_context(|| format!("failed to create {}", apps_dir.display()))?;
         let desktop_path = apps_dir.join("gander-url-handler.desktop");
-        let escaped_exe = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_exe = escape_desktop_exec_arg(&exe_str);
         let contents = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
@@ -685,6 +709,27 @@ mod tests {
         assert_eq!(
             strip_windows_verbatim_prefix(r"C:\Program Files\gander\gander.exe"),
             r"C:\Program Files\gander\gander.exe"
+        );
+    }
+
+    #[test]
+    fn desktop_exec_escaping_and_bare_https_url_check() {
+        assert_eq!(
+            escape_desktop_exec_arg(r#"/opt/100% "$HOME"/`gander`\bin"#),
+            r#"/opt/100%% \\"\\$HOME\\"/\\`gander\\`\\\\bin"#
+        );
+
+        assert_eq!(
+            extract_copy_target("bare https:// only"),
+            ("bare https:// only", false)
+        );
+        assert_eq!(
+            extract_copy_target("bare http:// only"),
+            ("bare http:// only", false)
+        );
+        assert_eq!(
+            extract_copy_target("see https://example.com/path."),
+            ("https://example.com/path", true)
         );
     }
 }
