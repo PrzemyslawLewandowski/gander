@@ -220,10 +220,18 @@ impl AppConfig {
         match toml::from_str::<Self>(&raw) {
             Ok(cfg) => Ok(cfg),
             Err(e) => {
-                warn!(
-                    "incompatible or invalid config.toml at {} ({e}); recreating default config",
-                    path.display()
-                );
+                let backup_path = backup_invalid_config(&path, raw.as_bytes());
+                match backup_path {
+                    Ok(bak) => warn!(
+                        "incompatible or invalid config.toml at {} ({e}); backed up to {} and recreating default config",
+                        path.display(),
+                        bak.display()
+                    ),
+                    Err(bak_err) => warn!(
+                        "incompatible or invalid config.toml at {} ({e}); failed creating backup ({bak_err}); recreating default config",
+                        path.display()
+                    ),
+                }
                 write_private_file(&path, DEFAULT_CONFIG_TEMPLATE.as_bytes())?;
                 Ok(Self::default())
             }
@@ -528,6 +536,21 @@ impl AppConfig {
         let rendered = toml::to_string_pretty(self).context("failed to serialize AppConfig")?;
         write_private_file(&paths.config_toml_path(), rendered.as_bytes())
     }
+}
+
+fn backup_invalid_config(config_path: &std::path::Path, raw_bytes: &[u8]) -> Result<std::path::PathBuf> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut candidate = config_path.with_file_name(format!("config.toml.bak.{ts}"));
+    let mut suffix = 2u32;
+    while candidate.exists() {
+        candidate = config_path.with_file_name(format!("config.toml.bak.{ts}-{suffix}"));
+        suffix += 1;
+    }
+    write_private_file(&candidate, raw_bytes)?;
+    Ok(candidate)
 }
 
 /// Load the local Ed25519 `SecretKey` from `~/.config/gander/secret.key`, or generate and persist

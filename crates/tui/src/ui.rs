@@ -3,6 +3,7 @@ use crate::commands::SlashCommand;
 use crate::ds::badge::{BadgeIntent, badge_span, status_dot};
 use crate::ds::chrome::{
     KEY_ARROWS, KEY_ENTER, KEY_ESC, KEY_TAB, KeyHint, ModalFrame, ModalIntent,
+    sanitize_terminal_inline, sanitize_terminal_multiline,
 };
 use crate::ds::list::{SelectableListState, row_marker};
 use crate::ds::theme::Theme;
@@ -128,7 +129,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         left_spans.push(status_dot(online, state_intent, theme));
         left_spans.push(Span::raw(" "));
         left_spans.push(Span::styled(
-            view.alias.clone(),
+            sanitize_terminal_inline(&view.alias),
             theme.text_primary().add_modifier(Modifier::BOLD),
         ));
         left_spans.push(Span::raw(" "));
@@ -157,10 +158,11 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
 
     match app.worker.mode() {
         ShareMode::Sharing => {
-            let who = app
-                .active_video_peer
-                .map(|id| app.contact_alias(id))
-                .unwrap_or_else(|| "peer".into());
+            let who = sanitize_terminal_inline(
+                &app.active_video_peer
+                    .map(|id| app.contact_alias(id))
+                    .unwrap_or_else(|| "peer".into()),
+            );
             left_spans.push(sep.clone());
             left_spans.push(badge_span(
                 format!("SHARING {who}{bitrate_suffix}"),
@@ -169,10 +171,11 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
         ShareMode::Viewing => {
-            let who = app
-                .active_video_peer
-                .map(|id| app.contact_alias(id))
-                .unwrap_or_else(|| "peer".into());
+            let who = sanitize_terminal_inline(
+                &app.active_video_peer
+                    .map(|id| app.contact_alias(id))
+                    .unwrap_or_else(|| "peer".into()),
+            );
             left_spans.push(sep.clone());
             left_spans.push(badge_span(
                 format!("VIEWING {who}{bitrate_suffix}"),
@@ -182,7 +185,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         }
         ShareMode::Idle => {
             if let Some(offer) = app.outgoing_share_offer {
-                let who = app.contact_alias(offer.peer_id);
+                let who = sanitize_terminal_inline(&app.contact_alias(offer.peer_id));
                 left_spans.push(sep.clone());
                 left_spans.push(badge_span(
                     format!("RINGING {who}"),
@@ -192,9 +195,10 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             } else if let Some(view) = app.active_view()
                 && view.peer_share.is_some()
             {
+                let safe_alias = sanitize_terminal_inline(&view.alias);
                 left_spans.push(sep.clone());
                 left_spans.push(badge_span(
-                    format!("{} sharing: /view", view.alias),
+                    format!("{safe_alias} sharing: /view"),
                     BadgeIntent::Warn,
                     theme,
                 ));
@@ -205,6 +209,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     // Ambient background badges (only rendered when non-empty).
     let offers = app.incoming_share_offers();
     if let Some((_, first_alias)) = offers.first() {
+        let safe_first = sanitize_terminal_inline(first_alias);
         let extra = if offers.len() > 1 {
             format!(" +{}", offers.len() - 1)
         } else {
@@ -212,7 +217,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         };
         left_spans.push(sep.clone());
         left_spans.push(badge_span(
-            format!("CALL: {first_alias}{extra}"),
+            format!("CALL: {safe_first}{extra}"),
             BadgeIntent::Media,
             theme,
         ));
@@ -222,9 +227,10 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     if unread_total > 0
         && let Some(alias) = latest_unread
     {
+        let safe_alias = sanitize_terminal_inline(alias);
         left_spans.push(sep.clone());
         left_spans.push(badge_span(
-            format!("+{unread_total}: {alias}"),
+            format!("+{unread_total}: {safe_alias}"),
             BadgeIntent::Warn,
             theme,
         ));
@@ -279,11 +285,12 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
 
     let peer_label = app
         .active_alias()
-        .map(|a| truncate_ellipsis(a, 12))
+        .map(|a| truncate_ellipsis(&sanitize_terminal_inline(a), 12))
         .unwrap_or_else(|| "peer".to_string());
     let col_w = peer_label.chars().count().max(4) + 1;
     let me_col = format!("{:<width$}", "me", width = col_w);
     let peer_col = format!("{:<width$}", peer_label, width = col_w);
+    let cont_pad = " ".repeat(6 + col_w);
 
     let viewport_h = area.height as usize;
     let window_items = (viewport_h * 4 + scroll_from_bottom).max(120);
@@ -296,6 +303,8 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
             TimelineItem::Chat(msg_idx) => {
                 if let Some(msg) = messages.get(*msg_idx) {
                     let hhmm = format_local_hhmm(msg.ts);
+                    let body_lines = sanitize_terminal_multiline(&msg.body);
+                    let last_idx = body_lines.len().saturating_sub(1);
                     match msg.sender {
                         Sender::Me => {
                             let (status_glyph, status_color) = if msg.acked {
@@ -303,32 +312,54 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
                             } else {
                                 (theme.glyphs.ack_pending, theme.palette.warn)
                             };
-                            lines.push(Line::from(vec![
-                                Span::styled(format!("{hhmm} "), theme.text_muted()),
-                                Span::styled(
-                                    me_col.clone(),
-                                    Style::default()
-                                        .fg(theme.palette.accent)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(msg.body.clone(), theme.text_primary()),
-                                Span::styled(
-                                    format!(" {status_glyph}"),
-                                    Style::default().fg(status_color),
-                                ),
-                            ]));
+                            for (i, line_text) in body_lines.into_iter().enumerate() {
+                                let mut spans = if i == 0 {
+                                    vec![
+                                        Span::styled(format!("{hhmm} "), theme.text_muted()),
+                                        Span::styled(
+                                            me_col.clone(),
+                                            Style::default()
+                                                .fg(theme.palette.accent)
+                                                .add_modifier(Modifier::BOLD),
+                                        ),
+                                        Span::styled(line_text, theme.text_primary()),
+                                    ]
+                                } else {
+                                    vec![
+                                        Span::raw(cont_pad.clone()),
+                                        Span::styled(line_text, theme.text_primary()),
+                                    ]
+                                };
+                                if i == last_idx {
+                                    spans.push(Span::styled(
+                                        format!(" {status_glyph}"),
+                                        Style::default().fg(status_color),
+                                    ));
+                                }
+                                lines.push(Line::from(spans));
+                            }
                         }
                         Sender::Peer => {
-                            lines.push(Line::from(vec![
-                                Span::styled(format!("{hhmm} "), theme.text_muted()),
-                                Span::styled(
-                                    peer_col.clone(),
-                                    Style::default()
-                                        .fg(theme.palette.ok)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(msg.body.clone(), theme.text_primary()),
-                            ]));
+                            for (i, line_text) in body_lines.into_iter().enumerate() {
+                                let spans = if i == 0 {
+                                    vec![
+                                        Span::styled(format!("{hhmm} "), theme.text_muted()),
+                                        Span::styled(
+                                            peer_col.clone(),
+                                            Style::default()
+                                                .fg(theme.palette.ok)
+                                                .add_modifier(Modifier::BOLD),
+                                        ),
+                                        Span::styled(line_text, theme.text_primary()),
+                                    ]
+                                } else {
+                                    vec![
+                                        Span::raw(cont_pad.clone()),
+                                        Span::styled(line_text, theme.text_primary()),
+                                    ]
+                                };
+                                lines.push(Line::from(spans));
+                            }
                         }
                     }
                 }
@@ -349,10 +380,10 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
                             .add_modifier(Modifier::BOLD),
                     ),
                 };
-                for subline in text.lines() {
+                for subline in sanitize_terminal_multiline(text) {
                     lines.push(Line::from(vec![
                         Span::styled(prefix, style),
-                        Span::styled(subline.to_string(), style),
+                        Span::styled(subline, style),
                     ]));
                 }
             }
@@ -369,7 +400,7 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
         .sum();
 
     let max_scroll = total_visual_lines.saturating_sub(viewport_h);
-    let scroll_y = max_scroll.saturating_sub(scroll_from_bottom) as u16;
+    let scroll_y = u16::try_from(max_scroll.saturating_sub(scroll_from_bottom)).unwrap_or(u16::MAX);
 
     let para = Paragraph::new(lines)
         .style(theme.base())
@@ -382,7 +413,8 @@ fn render_separator(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let w = area.width as usize;
     let line = if let Some(toast) = app.active_toast() {
-        let label = format!(" {} {toast} ", theme.glyphs.ack_ok);
+        let safe_toast = sanitize_terminal_inline(toast);
+        let label = format!(" {} {safe_toast} ", theme.glyphs.ack_ok);
         let label_len = label.chars().count();
         let left_rule = w.saturating_sub(label_len);
         Line::from(vec![
@@ -405,7 +437,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let (prompt_spans, prompt_char_len) = if let Some(alias) = app.active_alias() {
         let (online, _, intent) = conn_badge(app.active_conn_state());
-        let short_alias = truncate_ellipsis(alias, 16);
+        let short_alias = truncate_ellipsis(&sanitize_terminal_inline(alias), 16);
         let sep = format!(" {} ", theme.glyphs.prompt_sep);
         let len = 2 + short_alias.chars().count() + sep.chars().count();
         (
@@ -611,12 +643,13 @@ fn render_contact_picker(
                     ..
                 } => {
                     let (online, path_lbl, state_intent) = conn_badge(*conn_state);
+                    let safe_alias = sanitize_terminal_inline(alias);
                     let mut spans = vec![
                         row_marker(is_sel, ModalIntent::Navigation, theme),
                         status_dot(online, state_intent, theme),
                         Span::raw(" "),
                         Span::styled(
-                            format!("{:<14}", truncate_ellipsis(alias, 14)),
+                            format!("{:<14}", truncate_ellipsis(&safe_alias, 14)),
                             row_style,
                         ),
                     ];
@@ -624,8 +657,9 @@ fn render_contact_picker(
                     if let Some(adv) = advertised_name
                         && !adv.eq_ignore_ascii_case(alias)
                     {
+                        let safe_adv = sanitize_terminal_inline(adv);
                         spans.push(Span::styled(
-                            format!("({}) ", truncate_ellipsis(adv, 12)),
+                            format!("({}) ", truncate_ellipsis(&safe_adv, 12)),
                             theme.text_muted(),
                         ));
                     }
@@ -668,7 +702,8 @@ fn render_contact_picker(
                     if avail_preview >= 6
                         && let Some(text) = preview
                     {
-                        let snippet = truncate_ellipsis(text, avail_preview);
+                        let safe_preview = sanitize_terminal_inline(text);
+                        let snippet = truncate_ellipsis(&safe_preview, avail_preview);
                         let snip_len = snippet.chars().count();
                         spans.push(Span::styled(snippet, theme.text_muted()));
                         let pad = w.saturating_sub(used + snip_len + right_w);
@@ -689,7 +724,7 @@ fn render_contact_picker(
                     let short_id = AppConfig::short_id_prefix(*peer_id);
                     let label = advertised_name
                         .as_deref()
-                        .map(|n| format!("{n} ({short_id}…)"))
+                        .map(|n| format!("{} ({short_id}…)", sanitize_terminal_inline(n)))
                         .unwrap_or_else(|| format!("{short_id}…"));
                     lines.push(
                         Line::from(vec![

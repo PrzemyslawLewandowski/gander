@@ -42,6 +42,7 @@ use gander_core::net::{
     ConnState, NetEvent, P2pConfig, P2pHandle, P2pNode, PeerDialSpec, SendVideoOutcome,
 };
 use gander_core::paths::AppPaths;
+use gander_core::protocol::VideoFrame;
 use gander_core::storage::{ChatMessage, ChatStore, delete_peer_history, now_unix_secs};
 use n0_future::StreamExt;
 use ratatui::Terminal;
@@ -58,6 +59,13 @@ pub const SHARE_OFFER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Minimum spacing between automatic recovery keyframe requests on TX or RX frame drops.
 const KEYFRAME_RECOVERY_COOLDOWN: Duration = Duration::from_millis(500);
+const REMOTE_TUNING_FPS_COOLDOWN: Duration = Duration::from_secs(2);
+const VIDEO_RX_QUEUE_CAP: usize = 32;
+
+pub enum BgTaskEvent {
+    Toast(String),
+    Notice(NoticeLevel, String),
+}
 
 /// Maximum number of unique unknown peers held in the pending contact requests inbox.
 pub const MAX_PENDING_REQUESTS: usize = 20;
@@ -188,6 +196,8 @@ pub struct App {
     pub worker_stats: Option<WorkerStats>,
     pub last_local_keyframe_req: Option<Instant>,
     pub last_remote_keyframe_req: Option<Instant>,
+    pub last_remote_fps_change: Option<Instant>,
+    pub bg_tx: tokio::sync::mpsc::UnboundedSender<BgTaskEvent>,
     pub pending_requests: Vec<PendingRequest>,
     pub session_rejected: HashSet<EndpointId>,
     pub modal: ActiveModal,
@@ -1253,9 +1263,14 @@ impl App {
                 ParsedCommand::Id => {
                     let id = self.p2p.local_id().to_string();
                     self.push_notice(NoticeLevel::Info, format!("Local EndpointId: {id}"));
-                    if copy_to_clipboard(&id).await.is_ok() {
-                        self.set_toast("Copied EndpointId to clipboard");
-                    }
+                    let bg_tx = self.bg_tx.clone();
+                    tokio::spawn(async move {
+                        if copy_to_clipboard(&id).await.is_ok() {
+                            let _ = bg_tx.send(BgTaskEvent::Toast(
+                                "Copied EndpointId to clipboard".into(),
+                            ));
+                        }
+                    });
                     self.set_active_scroll_from_bottom(0);
                 }
                 ParsedCommand::Add(arg) => {
@@ -1620,44 +1635,52 @@ impl App {
         ) {
             Ok((entry, uri)) => {
                 let snippet = build_invite_snippet(&uri, display_name.as_deref());
-                let copied = copy_to_clipboard(&snippet).await.is_ok();
                 let lbl_note = entry
                     .label
                     .as_deref()
                     .map(|l| format!(" for '{l}'"))
                     .unwrap_or_default();
-                let clip_note = if copied {
-                    " (invite snippet copied to clipboard)"
-                } else {
-                    ""
-                };
                 self.push_notice(
                     NoticeLevel::Info,
                     format!(
-                        "Created single-use invite [{}]{lbl_note} (expires in 7d){clip_note}:\n{uri}",
+                        "Created single-use invite [{}]{lbl_note} (expires in 7d):\n{uri}",
                         entry.short_id
                     ),
                 );
-                if let Some(addr) = email {
-                    let subject = match &display_name {
-                        Some(n) => format!("{n} invited you to gander"),
-                        None => "Invitation to chat on gander".to_string(),
-                    };
-                    match open_mailto(addr, &subject, &snippet).await {
-                        Ok(()) => {
-                            self.set_toast(format!("Opened mail draft for {addr}"));
+                let bg_tx = self.bg_tx.clone();
+                let email_owned = email.map(str::to_owned);
+                let subject = match &display_name {
+                    Some(n) => format!("{n} invited you to gander"),
+                    None => "Invitation to chat on gander".to_string(),
+                };
+                tokio::spawn(async move {
+                    let copied = copy_to_clipboard(&snippet).await.is_ok();
+                    if let Some(addr) = email_owned {
+                        match open_mailto(&addr, &subject, &snippet).await {
+                            Ok(()) => {
+                                let _ = bg_tx.send(BgTaskEvent::Toast(format!(
+                                    "Opened mail draft for {addr}"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = bg_tx.send(BgTaskEvent::Notice(
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "Could not open mail client ({e}); invite is in your clipboard."
+                                    ),
+                                ));
+                                if copied {
+                                    let _ = bg_tx.send(BgTaskEvent::Toast(
+                                        "Invite copied to clipboard".into(),
+                                    ));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            self.push_notice(
-                                NoticeLevel::Warning,
-                                format!("Could not open mail client ({e}); invite is in your clipboard."),
-                            );
-                            self.set_toast("Invite copied to clipboard");
-                        }
+                    } else if copied {
+                        let _ = bg_tx
+                            .send(BgTaskEvent::Toast("Invite copied to clipboard".into()));
                     }
-                } else if copied {
-                    self.set_toast("Invite copied to clipboard");
-                }
+                });
             }
             Err(e) => {
                 self.push_notice(
@@ -2131,18 +2154,24 @@ impl App {
         };
         let (target, is_url) = extract_copy_target(&latest.body);
         let owned = target.to_string();
-        match copy_to_clipboard(&owned).await {
-            Ok(()) => {
-                self.set_toast(if is_url {
-                    "Copied URL to clipboard"
-                } else {
-                    "Copied message to clipboard"
-                });
+        let bg_tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            match copy_to_clipboard(&owned).await {
+                Ok(()) => {
+                    let _ = bg_tx.send(BgTaskEvent::Toast(if is_url {
+                        "Copied URL to clipboard".into()
+                    } else {
+                        "Copied message to clipboard".into()
+                    }));
+                }
+                Err(e) => {
+                    let _ = bg_tx.send(BgTaskEvent::Notice(
+                        NoticeLevel::Error,
+                        format!("Clipboard error: {e}"),
+                    ));
+                }
             }
-            Err(e) => {
-                self.push_notice(NoticeLevel::Error, format!("Clipboard error: {e}"));
-            }
-        }
+        });
     }
 
     /// Call-style screen sharing initiation / stop:
@@ -3607,12 +3636,18 @@ impl App {
                 fps,
                 ..
             } => {
-                // Consent guard: only accept video start if we already accepted this peer's offer.
-                let accepted = self.active_video_peer == Some(peer_id)
-                    || self
-                        .contacts
-                        .get(&peer_id)
-                        .is_some_and(|c| c.peer_share.is_some());
+                // Never allow an incoming `StartShare` to hijack an active outgoing TX share.
+                if self.worker.mode() == ShareMode::Sharing {
+                    return;
+                }
+                // Consent guard: only accept video start if we already accepted this peer's offer
+                // (or are already viewing this peer and they switched codec/fps).
+                let accepted = self
+                    .contacts
+                    .get(&peer_id)
+                    .is_some_and(|c| c.peer_share.is_some())
+                    || (self.worker.mode() == ShareMode::Viewing
+                        && self.active_video_peer == Some(peer_id));
                 if !accepted {
                     return;
                 }
@@ -3660,6 +3695,13 @@ impl App {
                         Err(e) => {
                             let reason = format!("{e}");
                             if !self.handle_rx_hw_startup_failure(peer_id, codec, &reason) {
+                                if self.active_video_peer == Some(peer_id) {
+                                    self.active_video_peer = None;
+                                }
+                                if let Some(c) = self.contacts.get_mut(&peer_id) {
+                                    c.peer_share = None;
+                                }
+                                let _ = self.p2p.send_stop_share(peer_id);
                                 self.push_notice_for_peer(
                                     peer_id,
                                     NoticeLevel::Error,
@@ -3819,32 +3861,21 @@ impl App {
                         } else {
                             None
                         };
-                        if wire_fps == 0 || requested.is_some() {
-                            self.apply_local_fps(requested, true).await;
+                        if (wire_fps == 0 || requested.is_some()) && requested != self.session_fps {
+                            let now = Instant::now();
+                            let allowed = self.last_remote_fps_change.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= REMOTE_TUNING_FPS_COOLDOWN
+                            });
+                            if allowed {
+                                self.last_remote_fps_change = Some(now);
+                                self.apply_local_fps(requested, true).await;
+                            }
                         }
                     }
                 }
             }
             NetEvent::IncomingVideoFrame { peer_id, frame } => {
-                if self.active_video_peer == Some(peer_id) {
-                    if !self
-                        .worker
-                        .send_frame_to_viewer(frame.pts_ns, frame.flags, frame.data)
-                        .await
-                    {
-                        self.p2p.record_rx_ipc_drop(peer_id);
-                    }
-                    if self.p2p.take_rx_needs_keyframe(peer_id) {
-                        let now = Instant::now();
-                        let allow = self
-                            .last_remote_keyframe_req
-                            .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_RECOVERY_COOLDOWN);
-                        if allow {
-                            self.last_remote_keyframe_req = Some(now);
-                            let _ = self.p2p.send_request_keyframe(peer_id);
-                        }
-                    }
-                }
+                self.handle_incoming_video_frame(peer_id, frame).await;
             }
             NetEvent::ContactRequest {
                 peer_id: remote,
@@ -3928,6 +3959,35 @@ impl App {
                     self.push_notice(NoticeLevel::Warning, message);
                 }
             }
+        }
+    }
+
+    pub async fn handle_incoming_video_frame(&mut self, peer_id: EndpointId, frame: VideoFrame) {
+        if self.active_video_peer == Some(peer_id) {
+            if !self
+                .worker
+                .send_frame_to_viewer(frame.pts_ns, frame.flags, frame.data)
+                .await
+            {
+                self.p2p.record_rx_ipc_drop(peer_id);
+            }
+            if self.p2p.take_rx_needs_keyframe(peer_id) {
+                let now = Instant::now();
+                let allow = self
+                    .last_remote_keyframe_req
+                    .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_RECOVERY_COOLDOWN);
+                if allow {
+                    self.last_remote_keyframe_req = Some(now);
+                    let _ = self.p2p.send_request_keyframe(peer_id);
+                }
+            }
+        }
+    }
+
+    pub fn handle_bg_task_event(&mut self, ev: BgTaskEvent) {
+        match ev {
+            BgTaskEvent::Toast(msg) => self.set_toast(msg),
+            BgTaskEvent::Notice(level, msg) => self.push_notice(level, msg),
         }
     }
 
@@ -4108,7 +4168,11 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
     })
     .await?;
 
+    let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(VIDEO_RX_QUEUE_CAP);
+    p2p.set_video_sink(video_tx);
+
     let (worker, mut worker_rx) = VideoWorkerManager::new(paths.clone());
+    let (bg_tx, mut bg_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let (_ctrl_server, mut ctrl_rx) = match ControlIpcServer::bind(&paths).await {
         Ok((srv, rx)) => (Some(srv), Some(rx)),
@@ -4172,6 +4236,8 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         worker_stats: None,
         last_local_keyframe_req: None,
         last_remote_keyframe_req: None,
+        last_remote_fps_change: None,
+        bg_tx,
         pending_requests: Vec::new(),
         session_rejected: HashSet::new(),
         modal: ActiveModal::None,
@@ -4205,8 +4271,10 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         &mut terminal,
         &mut app,
         &mut net_rx,
+        &mut video_rx,
         &mut worker_rx,
         &mut ctrl_rx,
+        &mut bg_rx,
     )
     .await;
 
@@ -4218,18 +4286,25 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
     run_res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
     net_rx: &mut UnboundedReceiver<NetEvent>,
+    video_rx: &mut tokio::sync::mpsc::Receiver<(EndpointId, VideoFrame)>,
     worker_rx: &mut UnboundedReceiver<WorkerEvent>,
     ctrl_rx: &mut Option<UnboundedReceiver<ControlIpcRequest>>,
+    bg_rx: &mut UnboundedReceiver<BgTaskEvent>,
 ) -> Result<()> {
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut dirty = true;
 
     loop {
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        if dirty {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            dirty = false;
+        }
         if app.should_quit {
             break;
         }
@@ -4237,22 +4312,46 @@ async fn run_event_loop(
         tokio::select! {
             maybe_ev = term_events.next() => {
                 match maybe_ev {
-                    Some(Ok(Event::Key(key))) => app.handle_key(key).await,
-                    Some(Ok(Event::FocusGained)) => app.terminal_focused = true,
-                    Some(Ok(Event::FocusLost)) => app.terminal_focused = false,
-                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Ok(Event::Key(key))) => {
+                        app.handle_key(key).await;
+                        dirty = true;
+                    }
+                    Some(Ok(Event::FocusGained)) => {
+                        app.terminal_focused = true;
+                        dirty = true;
+                    }
+                    Some(Ok(Event::FocusLost)) => {
+                        app.terminal_focused = false;
+                        dirty = true;
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        dirty = true;
+                    }
                     Some(Err(e)) => {
                         app.push_notice(NoticeLevel::Error, format!("Terminal input error: {e}"));
+                        dirty = true;
                     }
                     None => break,
                     _ => {}
                 }
             }
+            Some((peer_id, frame)) = video_rx.recv() => {
+                // Forward video frames without triggering full TUI redraws at 30-120 fps.
+                app.handle_incoming_video_frame(peer_id, frame).await;
+            }
             Some(net_ev) = net_rx.recv() => {
+                let needs_draw = !matches!(net_ev, NetEvent::IncomingVideoFrame { .. });
                 app.handle_net_event(net_ev).await;
+                if needs_draw {
+                    dirty = true;
+                }
             }
             Some(worker_ev) = worker_rx.recv() => {
+                let needs_draw = !matches!(worker_ev, WorkerEvent::CapturedFrame { .. });
                 app.handle_worker_event(worker_ev).await;
+                if needs_draw {
+                    dirty = true;
+                }
             }
             Some(ctrl_req) = async {
                 match ctrl_rx.as_mut() {
@@ -4261,12 +4360,25 @@ async fn run_event_loop(
                 }
             } => {
                 app.handle_control_ipc(ctrl_req);
+                dirty = true;
+            }
+            Some(bg_ev) = bg_rx.recv() => {
+                app.handle_bg_task_event(bg_ev);
+                dirty = true;
             }
             _ = tick.tick() => {
                 if app.toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
                     app.toast = None;
+                    dirty = true;
                 }
+                let had_offer = app.outgoing_share_offer.is_some();
                 app.expire_stale_share_offer().await;
+                if had_offer && app.outgoing_share_offer.is_none() {
+                    dirty = true;
+                }
+                if app.config.tui.show_live_bitrate && app.worker.mode() != ShareMode::Idle {
+                    dirty = true;
+                }
             }
         }
     }
@@ -4322,6 +4434,7 @@ mod tests {
         .await
         .unwrap();
         let (worker, _wrx) = VideoWorkerManager::new(paths.clone());
+        let (bg_tx, _bg_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let theme = Theme::from_config(config.tui.theme);
         App {
@@ -4350,6 +4463,8 @@ mod tests {
             worker_stats: None,
             last_local_keyframe_req: None,
             last_remote_keyframe_req: None,
+            last_remote_fps_change: None,
+            bg_tx,
             pending_requests: Vec::new(),
             session_rejected: HashSet::new(),
             modal: ActiveModal::None,
@@ -5477,6 +5592,109 @@ mod tests {
         app.handle_key(key(KeyCode::Enter)).await;
         draw_matrix(&mut app);
         app.handle_key(key(KeyCode::Esc)).await;
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unsolicited_peer_started_share_cannot_hijack_active_tx_share() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let peer = SecretKey::generate().public();
+        app.pair_peer(peer, Some("alice"));
+
+        let tx_choice = CodecChoice::hw(Codec::H264);
+        app.active_video_peer = Some(peer);
+        app.worker.set_mode_for_test(ShareMode::Sharing, Some(tx_choice));
+
+        // Peer sends an unconsented StartShare while we are sharing to them.
+        app.handle_net_event(NetEvent::PeerStartedShare {
+            peer_id: peer,
+            codec: CodecChoice::sw(Codec::H264),
+            fps: 30,
+            width: 1920,
+            height: 1080,
+        })
+        .await;
+
+        assert_eq!(
+            app.worker.mode(),
+            ShareMode::Sharing,
+            "unsolicited PeerStartedShare must not hijack an active outgoing TX share"
+        );
+        assert_eq!(app.worker.active_choice(), Some(tx_choice));
+        assert!(app.contacts[&peer].peer_share.is_none());
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peer_requested_tuning_debounces_rapid_fps_changes() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let peer = SecretKey::generate().public();
+        app.pair_peer(peer, Some("alice"));
+
+        app.active_video_peer = Some(peer);
+        app.worker
+            .set_mode_for_test(ShareMode::Sharing, Some(CodecChoice::hw(Codec::H264)));
+        app.last_remote_fps_change = Some(Instant::now());
+        app.session_fps = Some(30);
+
+        // Within REMOTE_TUNING_FPS_COOLDOWN, a rapid FPS flip from the peer is ignored
+        // rather than repeatedly killing and respawning gander-video-worker.
+        app.handle_net_event(NetEvent::PeerRequestedTuning {
+            peer_id: peer,
+            quality: None,
+            fps: Some(60),
+        })
+        .await;
+        assert_eq!(app.session_fps, Some(30));
+        assert_eq!(app.worker.mode(), ShareMode::Sharing);
+
+        app.p2p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ui_draw_sanitizes_peer_escape_sequences() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(&tmp).await;
+        let peer = SecretKey::generate().public();
+        app.pair_peer(peer, Some("alice"));
+        if let Some(view) = app.contacts.get_mut(&peer) {
+            view.advertised_name = Some("\x1b]0;pwn\x07Alice\x1b[31m".into());
+        }
+        app.handle_net_event(NetEvent::IncomingChat {
+            peer_id: peer,
+            id: Uuid::now_v7(),
+            ts: now_unix_secs(),
+            body: "\x1b]52;c;AAAA\x07hello\r\x1b[2J\nsecond\u{009b}31m".into(),
+        })
+        .await;
+        app.modal = ActiveModal::Confirm(ConfirmModalState::new(
+            "\x1b[31mTitle\x07",
+            Some("Detail \x1b]52;c;BBBB\x07 safe".into()),
+            vec![ConfirmOption {
+                label: "Cancel".into(),
+                action: ConfirmAction::Cancel,
+            }],
+        ));
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        for cell in buf.content() {
+            assert!(
+                !cell.symbol().chars().any(|c| c.is_control()),
+                "rendered cell contained control character: {:?}",
+                cell.symbol()
+            );
+        }
 
         app.p2p.shutdown().await;
     }

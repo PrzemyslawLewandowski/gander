@@ -324,11 +324,61 @@ impl InviteVerifier for SharedInviteStore {
     }
 }
 
+struct FileLockGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_pending_uri_lock(dir: &std::path::Path) -> Result<FileLockGuard> {
+    let lock_path = dir.join("pending_uri_invites.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
+            Ok(_) => return Ok(FileLockGuard { path: lock_path }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(10));
+                if stale {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "timed out acquiring lockfile {}",
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to acquire {}", lock_path.display()));
+            }
+        }
+    }
+}
+
 /// Queue a validated `gander://invite/...` URI for interactive confirmation on the next TUI launch
 /// (used when a GUI mail client clicks a link while no `gander` TUI is running).
 pub fn queue_pending_uri_invite(paths: &AppPaths, uri: &str) -> Result<()> {
     let _ = decode_invite_uri(uri)?;
     paths.ensure_dirs()?;
+    let _lock = acquire_pending_uri_lock(&paths.config_dir)?;
     let path = paths.pending_uri_invites_path();
     let mut queued: Vec<String> = if path.exists() {
         std::fs::read_to_string(&path)
@@ -347,14 +397,52 @@ pub fn queue_pending_uri_invite(paths: &AppPaths, uri: &str) -> Result<()> {
 }
 
 /// Drain all queued `gander://invite/...` URIs from disk so the TUI can prompt the user to confirm.
+///
+/// Atomically renames the queue file under lock before reading so concurrent CLI URI clicks cannot
+/// be lost between read and unlink.
 pub fn drain_pending_uri_invites(paths: &AppPaths) -> Result<Vec<String>> {
     let path = paths.pending_uri_invites_path();
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let _ = std::fs::remove_file(&path);
-    let queued: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-    Ok(queued)
+    paths.ensure_dirs()?;
+    let draining_path = paths.config_dir.join(format!(
+        "pending_uri_invites.draining.{}.{}.json",
+        std::process::id(),
+        now_unix_secs()
+    ));
+    {
+        let _lock = acquire_pending_uri_lock(&paths.config_dir)?;
+        match std::fs::rename(&path, &draining_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to atomically claim {} for draining",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    let raw = std::fs::read_to_string(&draining_path)
+        .with_context(|| format!("failed to read {}", draining_path.display()))?;
+    match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(queued) => {
+            let _ = std::fs::remove_file(&draining_path);
+            Ok(queued)
+        }
+        Err(e) => {
+            let corrupt_path = paths
+                .config_dir
+                .join(format!("pending_uri_invites.corrupt.{}.json", now_unix_secs()));
+            let _ = std::fs::rename(&draining_path, &corrupt_path);
+            warn!(
+                "corrupt pending_uri_invites.json ({e}); preserved at {}",
+                corrupt_path.display()
+            );
+            Ok(Vec::new())
+        }
+    }
 }

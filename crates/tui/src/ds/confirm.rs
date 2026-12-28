@@ -1,5 +1,7 @@
 use crate::ds::ControlOutcome;
-use crate::ds::chrome::{KEY_ARROWS, KEY_ENTER, KEY_ESC, KeyHint, ModalFrame, ModalIntent};
+use crate::ds::chrome::{
+    KEY_ARROWS, KEY_ENTER, KEY_ESC, KeyHint, ModalFrame, ModalIntent, sanitize_terminal_inline,
+};
 use crate::ds::list::{SelectableListState, row_marker};
 use crate::ds::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -118,8 +120,9 @@ impl<T> ConfirmDialogState<T> {
         if let Some(detail) = &self.detail
             && inner.height >= 2
         {
+            let safe_detail = sanitize_terminal_inline(detail);
             lines.push(Line::from(Span::styled(
-                format!("  {detail}"),
+                format!("  {safe_detail}"),
                 theme.text_secondary(),
             )));
             if inner.height >= 3 {

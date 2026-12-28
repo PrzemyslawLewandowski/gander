@@ -18,12 +18,29 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 /// Maximum number of queued outgoing video frames per peer before stale delta frames are dropped.
 const VIDEO_TX_QUEUE_CAP: usize = 32;
+
+/// Maximum number of queued outgoing control messages per peer session.
+const CONTROL_TX_QUEUE_CAP: usize = 256;
+
+/// Global cap on concurrent incoming QUIC handshakes accepted before policy checks.
+const MAX_CONCURRENT_INCOMING_CONNS: usize = 128;
+
+/// Global cap on concurrent unknown-peer bounded `PeerHello` peeks (Sybil protection).
+const MAX_CONCURRENT_UNAUTH_PEEKS: usize = 32;
+
+/// Maximum entries tracked in the unknown-peer peek cooldown map.
+const MAX_PEEK_LIMITER_ENTRIES: usize = 1024;
+
+/// Timeout applied to the authenticated `run_session` control + video stream handshake.
+const SESSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+type VideoSinkSlot = Arc<RwLock<Option<mpsc::Sender<(EndpointId, VideoFrame)>>>>;
 
 /// Timeout applied when peeking `PeerHello` from an unknown peer.
 const UNAUTH_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -666,9 +683,17 @@ pub struct P2pHandle {
     endpoint: Endpoint,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     fast_paths: Arc<RwLock<HashMap<EndpointId, PeerFastPath>>>,
+    video_sink: VideoSinkSlot,
 }
 
 impl P2pHandle {
+    /// Route incoming video frames to a dedicated bounded channel instead of the unbounded
+    /// `NetEvent` stream. When the channel is full, overflow frames are dropped immediately and
+    /// `rx_needs_keyframe` is latched so the receiver requests a recovery IDR without OOM.
+    pub fn set_video_sink(&self, tx: mpsc::Sender<(EndpointId, VideoFrame)>) {
+        *self.video_sink.write().expect("video_sink lock poisoned") = Some(tx);
+    }
+
     pub fn local_id(&self) -> EndpointId {
         self.endpoint.id()
     }
@@ -941,11 +966,13 @@ impl P2pNode {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let fast_paths = Arc::new(RwLock::new(HashMap::new()));
+        let video_sink: VideoSinkSlot = Arc::new(RwLock::new(None));
 
         let handle = P2pHandle {
             endpoint: endpoint.clone(),
             cmd_tx,
             fast_paths: Arc::clone(&fast_paths),
+            video_sink: Arc::clone(&video_sink),
         };
 
         tokio::spawn(run_node_supervisor(
@@ -960,6 +987,7 @@ impl P2pNode {
             cmd_rx,
             event_tx,
             fast_paths,
+            video_sink,
         ));
 
         Ok((handle, event_rx))
@@ -1001,7 +1029,7 @@ struct ActiveSession {
     conn: Connection,
     is_initiator: bool,
     started_at: Instant,
-    ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
+    ctrl_tx: mpsc::Sender<ControlMessage>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1033,6 +1061,7 @@ async fn run_node_supervisor(
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
     fast_paths: Arc<RwLock<HashMap<EndpointId, PeerFastPath>>>,
+    video_sink: VideoSinkSlot,
 ) {
     let local_id = endpoint.id();
     let policy = Arc::new(RwLock::new(PeerPolicy {
@@ -1056,17 +1085,25 @@ async fn run_node_supervisor(
         let peek_limiter: Arc<Mutex<HashMap<EndpointId, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_peeks: Arc<Mutex<HashSet<EndpointId>>> = Arc::new(Mutex::new(HashSet::new()));
+        let incoming_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING_CONNS));
+        let unauth_peek_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UNAUTH_PEEKS));
 
         tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
+                let Ok(incoming_permit) = Arc::clone(&incoming_sem).try_acquire_owned() else {
+                    debug!("incoming connection accept queue saturated; dropping connection");
+                    continue;
+                };
                 let policy = Arc::clone(&policy);
                 let conn_tx = conn_tx.clone();
                 let event_tx = event_tx.clone();
                 let verifier = verifier.clone();
                 let peek_limiter = Arc::clone(&peek_limiter);
                 let active_peeks = Arc::clone(&active_peeks);
+                let unauth_peek_sem = Arc::clone(&unauth_peek_sem);
 
                 tokio::spawn(async move {
+                    let _incoming_permit = incoming_permit;
                     let conn = match incoming.await {
                         Ok(c) => c,
                         Err(e) => {
@@ -1100,7 +1137,13 @@ async fn run_node_supervisor(
                         return;
                     }
 
-                    // Rate-limit bounded peeks per unknown peer.
+                    let Ok(_peek_permit) = unauth_peek_sem.try_acquire_owned() else {
+                        debug!("global unknown-peer peek cap reached; dropping {remote}");
+                        conn.close(VarInt::from_u32(5), b"busy");
+                        return;
+                    };
+
+                    // Rate-limit bounded peeks per unknown peer with bounded map eviction.
                     {
                         let mut active = active_peeks.lock().await;
                         if active.contains(&remote) {
@@ -1109,8 +1152,14 @@ async fn run_node_supervisor(
                         }
                         let mut limiter = peek_limiter.lock().await;
                         let now = Instant::now();
-                        if limiter.len() > 1024 {
+                        if limiter.len() >= MAX_PEEK_LIMITER_ENTRIES {
                             limiter.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+                            if limiter.len() >= MAX_PEEK_LIMITER_ENTRIES
+                                && let Some(oldest) =
+                                    limiter.iter().min_by_key(|(_, t)| *t).map(|(k, _)| *k)
+                            {
+                                limiter.remove(&oldest);
+                            }
                         }
                         if let Some(prev) = limiter.get(&remote)
                             && now.duration_since(*prev) < UNAUTH_PEEK_COOLDOWN
@@ -1162,10 +1211,19 @@ async fn run_node_supervisor(
                                 (remote_hello.invite_token.as_deref(), verifier.as_ref())
                                 && let Some(redeemed) = ver.verify_and_consume(token)
                             {
-                                {
+                                let blocked_concurrently = {
                                     let mut guard = policy.write().expect("policy lock poisoned");
-                                    guard.blocked.remove(&remote);
-                                    guard.allowed.insert(remote);
+                                    if guard.blocked.contains(&remote) {
+                                        true
+                                    } else {
+                                        guard.allowed.insert(remote);
+                                        false
+                                    }
+                                };
+                                if blocked_concurrently {
+                                    conn.close(VarInt::from_u32(1), b"blocked");
+                                    let _ = event_tx.send(NetEvent::BlockedAttempt(remote));
+                                    return;
                                 }
                                 let _ = conn_tx.send(IncomingConn::InboundInviteRedeemed {
                                     peer_id: remote,
@@ -1189,18 +1247,10 @@ async fn run_node_supervisor(
                         Ok(Err(e)) => {
                             debug!("unknown peer {remote} failed bounded hello peek: {e}");
                             conn.close(VarInt::from_u32(1), b"unauthorized");
-                            let _ = event_tx.send(NetEvent::ContactRequest {
-                                peer_id: remote,
-                                display_name: None,
-                            });
                         }
                         Err(_) => {
                             debug!("unknown peer {remote} timed out during bounded hello peek");
                             conn.close(VarInt::from_u32(1), b"unauthorized");
-                            let _ = event_tx.send(NetEvent::ContactRequest {
-                                peer_id: remote,
-                                display_name: None,
-                            });
                         }
                     }
                 });
@@ -1299,8 +1349,9 @@ async fn run_node_supervisor(
                     Some(SessionCommand::Control { peer_id, msg }) => {
                         if let Some(entry) = peers.get(&peer_id)
                             && let Some(sess) = entry.active.as_ref()
+                            && let Err(e) = sess.ctrl_tx.try_send(msg)
                         {
-                            let _ = sess.ctrl_tx.send(msg);
+                            warn!("dropping outgoing control message for {peer_id}: {e}");
                         }
                     }
                     Some(SessionCommand::AddPeer { peer_id, invite_token }) => {
@@ -1485,7 +1536,7 @@ async fn run_node_supervisor(
                 let session_id = next_session_id;
                 next_session_id += 1;
 
-                let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+                let (ctrl_tx, ctrl_rx) = mpsc::channel(CONTROL_TX_QUEUE_CAP);
                 let (vid_tx, vid_rx) = mpsc::channel(VIDEO_TX_QUEUE_CAP);
                 {
                     let mut guard = fast_paths.write().expect("fast_paths lock poisoned");
@@ -1511,6 +1562,7 @@ async fn run_node_supervisor(
                 let caps_clone = local_caps.clone();
                 let vcfg_clone = video_config.clone();
                 let ev_clone = event_tx.clone();
+                let video_sink_clone = Arc::clone(&video_sink);
                 let stats_clone = Arc::clone(&entry.stats);
                 let done_tx = session_done_tx.clone();
                 let ready_tx = ready_tx.clone();
@@ -1530,6 +1582,7 @@ async fn run_node_supervisor(
                         ctrl_rx,
                         vid_rx,
                         ev_clone,
+                        video_sink_clone,
                         stats_clone,
                         ready_tx,
                     )
@@ -1618,7 +1671,11 @@ fn spawn_peer_dialer(
             if last_attempt.elapsed() < Duration::from_secs(2) {
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
-                    _ = connected_rx.changed(), if *connected_rx.borrow() => {}
+                    res = connected_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(10));
                 if *connected_rx.borrow() {
@@ -1639,7 +1696,12 @@ fn spawn_peer_dialer(
             let dial_fut = endpoint.connect(target, ALPN);
             let dial_res = tokio::select! {
                 res = tokio::time::timeout(Duration::from_secs(10), dial_fut) => Some(res),
-                _ = connected_rx.changed(), if *connected_rx.borrow() => None,
+                res = connected_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    None
+                }
             };
 
             match dial_res {
@@ -1702,6 +1764,34 @@ async fn peek_unknown_peer_hello(conn: &Connection) -> Result<(SendStream, RecvS
     Ok((ctrl_send, ctrl_recv, remote_hello))
 }
 
+enum SessionTaskOutcome {
+    /// Task ended cleanly without implying the QUIC session/control channel should close
+    /// (e.g. peer finished `STREAM_VIDEO`).
+    Continue,
+    /// Task ended and the session should tear down (e.g. `STREAM_CONTROL` closed).
+    Terminate,
+}
+
+fn deliver_incoming_video(
+    peer_id: EndpointId,
+    frame: VideoFrame,
+    video_sink: &VideoSinkSlot,
+    event_tx: &mpsc::UnboundedSender<NetEvent>,
+    stats: &TransportStatsInner,
+) {
+    let sink = video_sink
+        .read()
+        .expect("video_sink lock poisoned")
+        .clone();
+    if let Some(tx) = sink {
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send((peer_id, frame)) {
+            stats.record_rx_ipc_drop();
+        }
+    } else {
+        let _ = event_tx.send(NetEvent::IncomingVideoFrame { peer_id, frame });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     peer_id: EndpointId,
@@ -1710,87 +1800,93 @@ async fn run_session(
     pre: Option<PreHandshake>,
     local_hello: PeerHello,
     video_config: VideoConfig,
-    mut ctrl_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    mut ctrl_out_rx: mpsc::Receiver<ControlMessage>,
     mut vid_out_rx: mpsc::Receiver<VideoFrame>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
+    video_sink: VideoSinkSlot,
     stats: Arc<TransportStatsInner>,
     ready_tx: mpsc::UnboundedSender<EndpointId>,
 ) -> Result<()> {
     stats.set_max_datagram_size(conn.max_datagram_size());
 
-    // 1. Auth-before-video handshake on STREAM_CONTROL, then open/accept STREAM_VIDEO.
-    let (mut ctrl_send, mut ctrl_recv, mut vid_send, mut vid_recv, remote_hello) = if is_initiator {
-        let (mut cs, mut cr) = conn
-            .open_bi()
-            .await
-            .context("failed to open control bi-stream")?;
-        cs.write_all(&[STREAM_CONTROL]).await?;
-        write_control_msg(&mut cs, &ControlMessage::Hello(local_hello.clone())).await?;
+    // 1. Auth-before-video handshake on STREAM_CONTROL, then open/accept STREAM_VIDEO (bounded).
+    let (mut ctrl_send, mut ctrl_recv, mut vid_send, mut vid_recv, remote_hello) =
+        tokio::time::timeout(SESSION_HANDSHAKE_TIMEOUT, async {
+            if is_initiator {
+                let (mut cs, mut cr) = conn
+                    .open_bi()
+                    .await
+                    .context("failed to open control bi-stream")?;
+                cs.write_all(&[STREAM_CONTROL]).await?;
+                write_control_msg(&mut cs, &ControlMessage::Hello(local_hello.clone())).await?;
 
-        let remote_hello = match read_control_msg(&mut cr).await? {
-            Some(ControlMessage::Hello(hello)) => hello,
-            other => bail!("expected PeerHello response, got {other:?}"),
-        };
+                let remote_hello = match read_control_msg(&mut cr).await? {
+                    Some(ControlMessage::Hello(hello)) => hello,
+                    other => bail!("expected PeerHello response, got {other:?}"),
+                };
 
-        let (mut vs, vr) = conn
-            .open_bi()
-            .await
-            .context("failed to open video bi-stream")?;
-        vs.write_all(&[STREAM_VIDEO]).await?;
-        vs.flush().await?;
+                let (mut vs, vr) = conn
+                    .open_bi()
+                    .await
+                    .context("failed to open video bi-stream")?;
+                vs.write_all(&[STREAM_VIDEO]).await?;
+                vs.flush().await?;
 
-        (cs, cr, vs, vr, remote_hello)
-    } else {
-        let (mut cs, cr, remote_hello) = match pre {
-            Some(PreHandshake {
-                ctrl_send,
-                ctrl_recv,
-                remote_hello,
-            }) => (ctrl_send, ctrl_recv, remote_hello),
-            None => {
-                let (cs, mut cr) = conn
+                Ok((cs, cr, vs, vr, remote_hello))
+            } else {
+                let (mut cs, cr, remote_hello) = match pre {
+                    Some(PreHandshake {
+                        ctrl_send,
+                        ctrl_recv,
+                        remote_hello,
+                    }) => (ctrl_send, ctrl_recv, remote_hello),
+                    None => {
+                        let (cs, mut cr) = conn
+                            .accept_bi()
+                            .await
+                            .context("failed to accept control bi-stream")?;
+                        let mut tag = [0u8; 1];
+                        cr.read_exact(&mut tag)
+                            .await
+                            .context("failed reading control stream tag")?;
+                        if tag[0] != STREAM_CONTROL {
+                            bail!(
+                                "expected STREAM_CONTROL (0x{:02x}) first, got 0x{:02x}",
+                                STREAM_CONTROL,
+                                tag[0]
+                            );
+                        }
+                        let remote_hello = match read_control_msg(&mut cr).await? {
+                            Some(ControlMessage::Hello(hello)) => hello,
+                            other => bail!("expected PeerHello first, got {other:?}"),
+                        };
+                        (cs, cr, remote_hello)
+                    }
+                };
+
+                write_control_msg(&mut cs, &ControlMessage::Hello(local_hello.clone())).await?;
+
+                let (vs, mut vr) = conn
                     .accept_bi()
                     .await
-                    .context("failed to accept control bi-stream")?;
+                    .context("failed to accept video bi-stream")?;
                 let mut tag = [0u8; 1];
-                cr.read_exact(&mut tag)
+                vr.read_exact(&mut tag)
                     .await
-                    .context("failed reading control stream tag")?;
-                if tag[0] != STREAM_CONTROL {
+                    .context("failed reading video stream tag")?;
+                if tag[0] != STREAM_VIDEO {
                     bail!(
-                        "expected STREAM_CONTROL (0x{:02x}) first, got 0x{:02x}",
-                        STREAM_CONTROL,
+                        "expected STREAM_VIDEO (0x{:02x}), got 0x{:02x}",
+                        STREAM_VIDEO,
                         tag[0]
                     );
                 }
-                let remote_hello = match read_control_msg(&mut cr).await? {
-                    Some(ControlMessage::Hello(hello)) => hello,
-                    other => bail!("expected PeerHello first, got {other:?}"),
-                };
-                (cs, cr, remote_hello)
+
+                Ok((cs, cr, vs, vr, remote_hello))
             }
-        };
-
-        write_control_msg(&mut cs, &ControlMessage::Hello(local_hello.clone())).await?;
-
-        let (vs, mut vr) = conn
-            .accept_bi()
-            .await
-            .context("failed to accept video bi-stream")?;
-        let mut tag = [0u8; 1];
-        vr.read_exact(&mut tag)
-            .await
-            .context("failed reading video stream tag")?;
-        if tag[0] != STREAM_VIDEO {
-            bail!(
-                "expected STREAM_VIDEO (0x{:02x}), got 0x{:02x}",
-                STREAM_VIDEO,
-                tag[0]
-            );
-        }
-
-        (cs, cr, vs, vr, remote_hello)
-    };
+        })
+        .await
+        .context("session handshake timed out")??;
 
     let negotiated = negotiate(&local_hello.caps, &remote_hello.caps, &video_config);
     let _ = ready_tx.send(peer_id);
@@ -1808,8 +1904,8 @@ async fn run_session(
         display_name: remote_hello.display_name,
     });
 
-    // 2–7. Run all session I/O tasks in a JoinSet so every task is aborted cleanly on exit.
-    let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+    // 2–8. Run all session I/O tasks in a JoinSet so every task is aborted cleanly on exit.
+    let mut tasks: tokio::task::JoinSet<Result<SessionTaskOutcome>> = tokio::task::JoinSet::new();
 
     // 2. Live path monitor task (Relay <-> Connected P2P transitions).
     {
@@ -1828,8 +1924,7 @@ async fn run_session(
                     });
                 }
             }
-            std::future::pending::<()>().await;
-            Ok(())
+            Ok(SessionTaskOutcome::Continue)
         });
     }
 
@@ -1839,7 +1934,7 @@ async fn run_session(
             write_control_msg(&mut ctrl_send, &msg).await?;
         }
         let _ = ctrl_send.finish();
-        Ok(())
+        Ok(SessionTaskOutcome::Terminate)
     });
 
     // 4. Control reader task.
@@ -1905,7 +2000,7 @@ async fn run_session(
                     }
                 }
             }
-            Ok(())
+            Ok(SessionTaskOutcome::Terminate)
         });
     }
 
@@ -1922,21 +2017,22 @@ async fn run_session(
                 stats.record_tx_sent(encoded_len, is_kf, write_ms);
             }
             let _ = vid_send.finish();
-            Ok(())
+            Ok(SessionTaskOutcome::Continue)
         });
     }
 
     // 6. Video stream reader task.
     {
         let event_tx = event_tx.clone();
+        let video_sink = Arc::clone(&video_sink);
         let stats = Arc::clone(&stats);
         tasks.spawn(async move {
             while let Some(frame) = read_video_frame(&mut vid_recv).await? {
                 let len = frame.encoded_len() as u64;
                 stats.record_rx_frame(frame.seq, frame.pts_ns, frame.is_keyframe(), len, false);
-                let _ = event_tx.send(NetEvent::IncomingVideoFrame { peer_id, frame });
+                deliver_incoming_video(peer_id, frame, &video_sink, &event_tx, &stats);
             }
-            Ok(())
+            Ok(SessionTaskOutcome::Continue)
         });
     }
 
@@ -1944,6 +2040,7 @@ async fn run_session(
     {
         let conn = conn.clone();
         let event_tx = event_tx.clone();
+        let video_sink = Arc::clone(&video_sink);
         let stats = Arc::clone(&stats);
         tasks.spawn(async move {
             loop {
@@ -1958,7 +2055,7 @@ async fn run_session(
                             len,
                             true,
                         );
-                        let _ = event_tx.send(NetEvent::IncomingVideoFrame { peer_id, frame });
+                        deliver_incoming_video(peer_id, frame, &video_sink, &event_tx, &stats);
                     }
                     Err(e) => {
                         debug!("ignoring invalid video datagram from {peer_id}: {e}");
@@ -2036,15 +2133,19 @@ async fn run_session(
         });
     }
 
-    let res = tokio::select! {
-        maybe_res = tasks.join_next() => {
-            match maybe_res {
-                Some(Ok(r)) => r,
-                Some(Err(join_err)) => Err(join_err.into()),
-                None => Ok(()),
+    let res = loop {
+        tokio::select! {
+            maybe_res = tasks.join_next() => {
+                match maybe_res {
+                    Some(Ok(Ok(SessionTaskOutcome::Continue))) => continue,
+                    Some(Ok(Ok(SessionTaskOutcome::Terminate))) => break Ok(()),
+                    Some(Ok(Err(e))) => break Err(e),
+                    Some(Err(join_err)) => break Err(join_err.into()),
+                    None => break Ok(()),
+                }
             }
+            err = conn.closed() => break Err(err.into()),
         }
-        err = conn.closed() => Err(err.into()),
     };
 
     tasks.abort_all();

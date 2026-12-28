@@ -9,6 +9,7 @@ use gander_core::paths::AppPaths;
 use gander_core::protocol::{
     ALPN, ControlMessage, PeerHello, STREAM_CONTROL, read_control_msg, write_control_msg,
 };
+use gander_core::Uuid;
 use gander_core::storage::ChatStore;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, SecretKey};
@@ -16,6 +17,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 async fn recv_until<F, T>(rx: &mut UnboundedReceiver<NetEvent>, timeout_secs: u64, mut pred: F) -> T
@@ -706,6 +708,316 @@ async fn real_shared_invite_store_one_step_p2p_auto_accept_and_replay_rejection(
     .await;
 
     node_c.shutdown().await;
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_unknown_peer_does_not_emit_contact_request() {
+    let key_a = SecretKey::generate();
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: Vec::new(),
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    // Unknown peer connects and sends invalid stream tag instead of PeerHello.
+    let scanner_ep = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let conn = scanner_ep.connect(node_a.local_addr(), ALPN).await.unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let _ = send.write_all(&[0xff, 0x00, 0x00]).await;
+    let _ = send.finish();
+
+    // Connection should be rejected cleanly without emitting a spurious ContactRequest.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .is_ok()
+    );
+    let unexpected = tokio::time::timeout(Duration::from_millis(250), rx_a.recv()).await;
+    assert!(
+        !matches!(unexpected, Ok(Some(NetEvent::ContactRequest { .. }))),
+        "malformed unknown peer must not generate ContactRequest, got {unexpected:?}"
+    );
+
+    scanner_ep.close().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn bounded_video_sink_drops_overflow_and_preserves_chat() {
+    let key_a = SecretKey::generate();
+    let key_b = SecretKey::generate();
+    let id_a = key_a.public();
+    let id_b = key_b.public();
+
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: vec![PeerDialSpec::new(id_b)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    let (node_b, mut rx_b) = P2pNode::spawn(P2pConfig {
+        secret_key: key_b,
+        peers: vec![PeerDialSpec::new(id_a)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Bob".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    // Attach a capacity-1 bounded video sink on B and do not drain it yet.
+    let (vid_tx, mut vid_rx) = tokio::sync::mpsc::channel(1);
+    node_b.set_video_sink(vid_tx);
+    node_a.connect_addr(node_b.local_addr());
+
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_b => Some(()),
+        _ => None,
+    })
+    .await;
+    recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_a => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Send 8 frames from A -> B; capacity-1 sink must drop overflow and latch rx_needs_keyframe.
+    for i in 0..8u64 {
+        let payload = Bytes::from(vec![(i as u8).wrapping_add(1); 4096]);
+        let _ = node_a
+            .send_video_frame(id_b, i * 33_000_000, if i == 0 { 1 } else { 0 }, payload)
+            .await;
+    }
+
+    // Chat message on STREAM_CONTROL must still arrive promptly despite full video sink.
+    let msg_id = Uuid::now_v7();
+    node_a
+        .send_chat(id_b, msg_id, 1_700_000_123, "still responsive".into())
+        .unwrap();
+    let got_body = recv_until(&mut rx_b, 10, |ev| match ev {
+        NetEvent::IncomingChat {
+            peer_id, id, body, ..
+        } if peer_id == id_a && id == msg_id => Some(body),
+        NetEvent::IncomingVideoFrame { .. } => {
+            panic!("video frames should route to bounded video_sink, not NetEvent")
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(got_body, "still responsive");
+
+    // Wait briefly for all 8 video frames to hit B's full sink.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while node_b.stats(id_a).rx_ipc_dropped == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        node_b.stats(id_a).rx_ipc_dropped > 0,
+        "expected bounded video sink overflow to record rx_ipc_dropped"
+    );
+    assert!(
+        node_b.take_rx_needs_keyframe(id_a),
+        "expected bounded video sink overflow to latch rx_needs_keyframe"
+    );
+    assert!(vid_rx.try_recv().is_ok());
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn clean_video_stream_eof_keeps_control_session_alive() {
+    use gander_core::protocol::{
+        ControlMessage, PeerHello, STREAM_CONTROL, STREAM_VIDEO, read_control_msg,
+        write_control_msg,
+    };
+
+    let key_a = SecretKey::generate();
+    let key_raw = SecretKey::generate();
+    let id_raw = key_raw.public();
+
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: vec![PeerDialSpec::new(id_raw)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    let raw_ep = Endpoint::builder(presets::Minimal)
+        .secret_key(key_raw)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let conn = raw_ep.connect(node_a.local_addr(), ALPN).await.unwrap();
+
+    // Perform standard control + video stream handshake as initiator.
+    let (mut cs, mut cr) = conn.open_bi().await.unwrap();
+    cs.write_all(&[STREAM_CONTROL]).await.unwrap();
+    write_control_msg(
+        &mut cs,
+        &ControlMessage::Hello(PeerHello {
+            caps: Capabilities::default(),
+            display_name: Some("RawPeer".into()),
+            invite_token: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = read_control_msg(&mut cr).await.unwrap();
+
+    let (mut vs, _vr) = conn.open_bi().await.unwrap();
+    vs.write_all(&[STREAM_VIDEO]).await.unwrap();
+    vs.flush().await.unwrap();
+
+    recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_raw => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Cleanly finish STREAM_VIDEO and verify STREAM_CONTROL stays alive.
+    vs.finish().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let msg_id = Uuid::now_v7();
+    write_control_msg(
+        &mut cs,
+        &ControlMessage::ChatMsg {
+            id: msg_id,
+            ts: 1_700_000_555,
+            body: "chat survives video EOF".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let body = recv_until(&mut rx_a, 10, |ev| match ev {
+        NetEvent::IncomingChat {
+            peer_id, id, body, ..
+        } if peer_id == id_raw && id == msg_id => Some(body),
+        NetEvent::ConnStateChanged {
+            peer_id,
+            state: ConnState::Offline,
+        } if peer_id == id_raw => {
+            panic!("clean STREAM_VIDEO EOF must not tear down the control session")
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(body, "chat survives video EOF");
+
+    raw_ep.close().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn inbound_connection_cancels_dial_backoff_and_reaches_session_ready() {
+    let key_a = SecretKey::generate();
+    let key_b = SecretKey::generate();
+    let id_a = key_a.public();
+    let id_b = key_b.public();
+
+    // Start A dialing B with an unreachable dummy hint so A enters active dial/backoff.
+    let (node_a, mut rx_a) = P2pNode::spawn(P2pConfig {
+        secret_key: key_a,
+        peers: vec![PeerDialSpec::new(id_b)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Alice".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+
+    // Let A start its outbound dial attempt (which would stall up to 10s without cancellation).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Now B comes online and dials A inbound.
+    let (node_b, mut rx_b) = P2pNode::spawn(P2pConfig {
+        secret_key: key_b,
+        peers: vec![PeerDialSpec::new(id_a)],
+        blocked_peers: HashSet::new(),
+        display_name: Some("Bob".into()),
+        local_caps: Capabilities::default(),
+        video_config: VideoConfig::default(),
+        use_n0_preset: false,
+        relay_mode: None,
+        enable_mdns: false,
+        invite_verifier: None,
+    })
+    .await
+    .unwrap();
+    node_b.connect_addr(node_a.local_addr());
+
+    // Both sides should settle into SessionReady quickly without A's stale dial interrupting.
+    recv_until(&mut rx_a, 5, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_b => Some(()),
+        _ => None,
+    })
+    .await;
+    recv_until(&mut rx_b, 5, |ev| match ev {
+        NetEvent::SessionReady { peer_id, .. } if peer_id == id_a => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Verify the session stays healthy (not torn down by a lingering dialer attempt).
+    let msg_id = Uuid::now_v7();
+    node_b
+        .send_chat(id_a, msg_id, 1_700_000_777, "inbound ok".into())
+        .unwrap();
+    let got = recv_until(&mut rx_a, 5, |ev| match ev {
+        NetEvent::IncomingChat {
+            peer_id, id, body, ..
+        } if peer_id == id_b && id == msg_id => Some(body),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, "inbound ok");
+
     node_b.shutdown().await;
     node_a.shutdown().await;
 }

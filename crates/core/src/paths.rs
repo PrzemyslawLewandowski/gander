@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use iroh::EndpointId;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Resolved filesystem locations for gander's configuration, persistent data, and runtime sockets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,31 +204,75 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Write bytes atomically to `path` with `0o600` permissions on Unix.
+///
+/// Uses a unique sibling temp file opened with `create_new(true)` (and `0o600` mode at creation
+/// on Unix) to prevent symlink following, pre-`chmod` permission windows, and concurrent `.tmp`
+/// path collisions.
 pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
 
-    let tmp_path = path.with_extension("tmp");
-    std::fs::write(&tmp_path, contents)
-        .with_context(|| format!("failed to write temporary file {}", tmp_path.display()))?;
+    let pid = std::process::id();
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gander");
+    let tmp_path = path.with_file_name(format!(".{base_name}.tmp.{pid}.{seq}"));
 
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to set 0600 permissions on {}", tmp_path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
     }
+
+    let mut file = open_opts
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create temporary file {}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(contents).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e)
+            .with_context(|| format!("failed to write temporary file {}", tmp_path.display()));
+    }
+    drop(file);
 
     #[cfg(windows)]
     {
-        // On Windows, `std::fs::rename` fails if the destination file already exists.
+        // On Windows, `std::fs::rename` fails if the destination exists. Move the existing file
+        // to a backup sibling first so we can restore it if the final rename fails.
         if path.exists() {
-            let _ = std::fs::remove_file(path);
+            let bak_path = path.with_file_name(format!(".{base_name}.bak.{pid}.{seq}"));
+            let _ = std::fs::remove_file(&bak_path);
+            if let Err(e) = std::fs::rename(path, &bak_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to stage existing {} before atomic replace",
+                        path.display()
+                    )
+                });
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::rename(&bak_path, path);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e).with_context(|| {
+                    format!("failed to move {} into {}", tmp_path.display(), path.display())
+                });
+            }
+            let _ = std::fs::remove_file(&bak_path);
+            return Ok(());
         }
     }
 
-    std::fs::rename(&tmp_path, path)
-        .with_context(|| format!("failed to move {} into {}", tmp_path.display(), path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!("failed to move {} into {}", tmp_path.display(), path.display())
+        });
+    }
     Ok(())
 }

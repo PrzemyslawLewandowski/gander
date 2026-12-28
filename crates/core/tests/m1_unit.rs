@@ -443,10 +443,28 @@ bitrate_kbps = 4000
     assert!(disk_after.contains("contacts = []"));
     assert!(!disk_after.contains("peer_endpoint_id"));
 
-    // 4. Corrupt TOML also drops & recreates cleanly.
-    std::fs::write(paths.config_toml_path(), "[[[broken toml").unwrap();
+    // 4. Corrupt TOML backs up the original file before recreating cleanly.
+    let broken_toml = "[[[broken toml\ndisplay_name = \"keep-me\"\n";
+    std::fs::write(paths.config_toml_path(), broken_toml).unwrap();
     let recovered = AppConfig::load_or_init(&paths).unwrap();
     assert_eq!(recovered, AppConfig::default());
+    let backups: Vec<_> = std::fs::read_dir(&paths.config_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("config.toml.bak.")
+        })
+        .collect();
+    assert!(
+        backups.iter().any(|e| {
+            std::fs::read_to_string(e.path())
+                .map(|s| s == broken_toml)
+                .unwrap_or(false)
+        }),
+        "corrupt config.toml must be backed up before recreating default"
+    );
 
     assert!(paths.tui_log_path().ends_with("gander.log"));
     assert!(paths.worker_log_path().ends_with("video-worker.log"));
@@ -876,14 +894,55 @@ async fn invite_uri_store_single_use_expiry_revoke_and_control_ipc() {
     assert_eq!(drained, vec![uri.clone()]);
     assert!(drain_pending_uri_invites(&paths).unwrap().is_empty());
 
-    // 5. Real local single-instance ControlIpcServer round-trip.
+    // 5. Real local single-instance ControlIpcServer round-trip & stalled-client resilience.
     let (server, mut rx) = ControlIpcServer::bind(&paths).await.unwrap();
+    #[cfg(unix)]
+    let _stalled = tokio::net::UnixStream::connect(paths.control_socket_path())
+        .await
+        .unwrap();
     let reply = send_control_request(&paths, &ControlIpcRequest::OpenInvite { uri: uri.clone() })
         .await
         .unwrap();
     assert_eq!(reply, ControlIpcResponse::Accepted);
     let got = rx.recv().await.unwrap();
     assert_eq!(got, ControlIpcRequest::OpenInvite { uri });
+
+    // 6. Concurrent pending URI queue writes + corrupt-queue preservation.
+    let mut handles = Vec::new();
+    let mut expected_uris = Vec::new();
+    for i in 0..4 {
+        let (_, u) = reloaded
+            .create_invite(local_id, None, Some(&format!("peer-{i}")), 60)
+            .unwrap();
+        expected_uris.push(u.clone());
+        let p = paths.clone();
+        handles.push(std::thread::spawn(move || {
+            queue_pending_uri_invite(&p, &u).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let mut drained_all = drain_pending_uri_invites(&paths).unwrap();
+    drained_all.sort();
+    expected_uris.sort();
+    assert_eq!(drained_all, expected_uris);
+
+    std::fs::write(paths.pending_uri_invites_path(), "{corrupt json").unwrap();
+    assert!(drain_pending_uri_invites(&paths).unwrap().is_empty());
+    let corrupt_preserved = std::fs::read_dir(&paths.config_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("pending_uri_invites.corrupt.")
+        });
+    assert!(
+        corrupt_preserved,
+        "corrupt pending_uri_invites.json should be preserved instead of silently deleted"
+    );
+
     drop(server);
 }
 

@@ -31,11 +31,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
     GetWindowPlacement, HWND_TOP, IDC_ARROW, IsWindow, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetProcessDPIAware, SetWindowLongPtrW,
-    SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_CLOSE,
-    WM_DESTROY, WM_KEYDOWN, WM_NCCREATE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetProcessDPIAware,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_NCCREATE, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
+
+/// Posted by the RX worker thread after `pipeline.set_state(Null)` completes so `DestroyWindow`
+/// runs only after `d3d12videosink` / `d3d11videosink` have released the `HWND`.
+const WM_APP_WORKER_DONE: u32 = WM_APP + 1;
 
 pub fn run_windows(args: WorkerArgs) -> Result<()> {
     gst::init()?;
@@ -278,12 +283,19 @@ fn wide_null(s: &str) -> Vec<u16> {
 }
 
 /// Toggle borderless fullscreen on the monitor containing `hwnd` (matching macOS `F` behavior).
-unsafe fn toggle_fullscreen(hwnd: HWND, state: &mut ViewerState) {
+///
+/// Uses raw pointer field accesses scoped strictly outside Win32 calls (`SetWindowLongPtrW`,
+/// `SetWindowPos`, `SetWindowPlacement`) so no `&mut ViewerState` reference is ever live across
+/// synchronous re-entrant `viewer_wnd_proc` invocations.
+unsafe fn toggle_fullscreen(hwnd: HWND, state_ptr: *mut ViewerState) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        if !state.is_fullscreen {
-            state.saved_placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-            let _ = GetWindowPlacement(hwnd, &mut state.saved_placement);
+        let is_fullscreen = (*state_ptr).is_fullscreen;
+        if !is_fullscreen {
+            let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+            placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let _ = GetWindowPlacement(hwnd, &mut placement);
+            (*state_ptr).saved_placement = placement;
 
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -291,6 +303,7 @@ unsafe fn toggle_fullscreen(hwnd: HWND, state: &mut ViewerState) {
             if GetMonitorInfoW(monitor, &mut mi) != 0 {
                 let r = mi.rcMonitor;
                 let new_style = (style & !WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE;
+                (*state_ptr).is_fullscreen = true;
                 SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
                 SetWindowPos(
                     hwnd,
@@ -301,12 +314,13 @@ unsafe fn toggle_fullscreen(hwnd: HWND, state: &mut ViewerState) {
                     r.bottom - r.top,
                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
                 );
-                state.is_fullscreen = true;
             }
         } else {
+            let saved = (*state_ptr).saved_placement;
             let new_style = (style & !WS_POPUP) | WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+            (*state_ptr).is_fullscreen = false;
             SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
-            let _ = SetWindowPlacement(hwnd, &state.saved_placement);
+            let _ = SetWindowPlacement(hwnd, &saved);
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -316,7 +330,6 @@ unsafe fn toggle_fullscreen(hwnd: HWND, state: &mut ViewerState) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
-            state.is_fullscreen = false;
         }
     }
 }
@@ -340,13 +353,15 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let vk = wparam as u16;
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
                 if !ptr.is_null() {
-                    let state = &mut *ptr;
                     if vk == VK_ESCAPE {
-                        state.notify_closed();
-                        DestroyWindow(hwnd);
+                        (*ptr).notify_closed();
+                        // Hide immediately but defer `DestroyWindow` until `WM_APP_WORKER_DONE`
+                        // so `d3d12videosink`/`d3d11videosink` finish `State::Null` with a live
+                        // message pump and valid HWND.
+                        ShowWindow(hwnd, SW_HIDE);
                         return 0;
                     } else if vk == VK_F {
-                        toggle_fullscreen(hwnd, state);
+                        toggle_fullscreen(hwnd, ptr);
                         return 0;
                     }
                 }
@@ -357,6 +372,10 @@ unsafe extern "system" fn viewer_wnd_proc(
                 if !ptr.is_null() {
                     (*ptr).notify_closed();
                 }
+                ShowWindow(hwnd, SW_HIDE);
+                0
+            }
+            WM_APP_WORKER_DONE => {
                 DestroyWindow(hwnd);
                 0
             }
@@ -451,7 +470,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
         }
 
         ShowWindow(hwnd, SW_SHOW);
-        toggle_fullscreen(hwnd, &mut state);
+        toggle_fullscreen(hwnd, &mut *state as *mut ViewerState);
         let _ = SetForegroundWindow(hwnd);
         hwnd
     };
@@ -465,11 +484,24 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
         }
     }
 
+    struct PostWorkerDone(SendHwnd);
+    impl Drop for PostWorkerDone {
+        fn drop(&mut self) {
+            unsafe {
+                let h = self.0.as_hwnd();
+                if IsWindow(h) != 0 {
+                    let _ = PostMessageW(h, WM_APP_WORKER_DONE, 0, 0);
+                }
+            }
+        }
+    }
+
     let send_hwnd = SendHwnd::from_hwnd(hwnd);
     let worker_thread = std::thread::spawn(move || {
+        let _notify_done = PostWorkerDone(send_hwnd);
         let rt = tokio::runtime::Runtime::new().context("tokio runtime")?;
         let (_tx, rx) = mpsc::channel(1);
-        let res = rt.block_on(run_ipc_pipeline_loop_with_telemetry(
+        rt.block_on(run_ipc_pipeline_loop_with_telemetry(
             &args.socket,
             pipeline,
             None,
@@ -479,14 +511,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
             None,
             None,
             Some(telemetry),
-        ));
-        unsafe {
-            let h = send_hwnd.as_hwnd();
-            if IsWindow(h) != 0 {
-                let _ = PostMessageW(h, WM_CLOSE, 0, 0);
-            }
-        }
-        res
+        ))
     });
 
     unsafe {

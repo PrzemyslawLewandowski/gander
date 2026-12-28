@@ -12,6 +12,96 @@ pub const KEY_TAB: &str = "tab";
 pub const KEY_SPACE: &str = "spc";
 pub const KEY_LR: &str = "←→";
 
+/// Strip ANSI/VT escape sequences (CSI, OSC, and 2-byte ESC sequences) and replace any remaining
+/// control characters (including C0, DEL, C1, `\r`, `\n`, `\t`) with spaces so untrusted peer text
+/// cannot inject terminal escape sequences or corrupt single-line layout.
+pub fn sanitize_terminal_inline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                // CSI: ESC [ ... <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL | ST | C1 ST)
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' || ch == '\u{009c}' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // DCS / SOS / PM / APC string sequences terminated by ST
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\u{009c}' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte Fe/Fs/Fp ESC sequence
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            // 8-bit C1 CSI
+            '\u{009b}' => {
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 OSC / DCS / SOS / PM / APC
+            '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}' => {
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' || ch == '\u{009c}' {
+                        break;
+                    }
+                    if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            ch if ch.is_control() => out.push(' '),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Sanitize potentially multi-line peer text by splitting on `\n` (stripping `\r`) and running
+/// [`sanitize_terminal_inline`] on every line. Always returns at least one line.
+pub fn sanitize_terminal_multiline(input: &str) -> Vec<String> {
+    let mut lines: Vec<String> = input
+        .split('\n')
+        .map(|part| sanitize_terminal_inline(part.strip_suffix('\r').unwrap_or(part)))
+        .collect();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 /// Semantic intent governing modal chrome border, title, and active marker colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalIntent {
@@ -132,6 +222,8 @@ impl<'a> ModalFrame<'a> {
 
         frame.render_widget(Clear, geom.outer);
         let intent_color = theme.intent_color(self.intent);
+        let safe_title = sanitize_terminal_inline(&self.title);
+        let safe_meta = self.meta.as_deref().map(sanitize_terminal_inline);
 
         if !geom.collapsed {
             let mut block = Block::bordered()
@@ -139,13 +231,13 @@ impl<'a> ModalFrame<'a> {
                 .border_style(Style::default().fg(intent_color))
                 .style(theme.overlay())
                 .title_top(Line::from(Span::styled(
-                    format!(" {} ", self.title),
+                    format!(" {safe_title} "),
                     Style::default()
                         .fg(intent_color)
                         .add_modifier(Modifier::BOLD),
                 )));
 
-            if let Some(meta) = &self.meta {
+            if let Some(meta) = &safe_meta {
                 block = block.title_top(
                     Line::from(Span::styled(format!(" {meta} "), theme.text_muted()))
                         .right_aligned(),
@@ -167,9 +259,8 @@ impl<'a> ModalFrame<'a> {
                 width: geom.outer.width,
                 height: 1,
             };
-            let title_text = format!(" {} ", self.title);
-            let meta_text = self
-                .meta
+            let title_text = format!(" {safe_title} ");
+            let meta_text = safe_meta
                 .as_deref()
                 .map(|m| format!(" {m} "))
                 .unwrap_or_default();
@@ -274,5 +365,18 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn sanitize_terminal_strips_csi_osc_and_control_chars() {
+        let evil = "\x1b]52;c;SGVsbG8=\x07hello\x1b[31m world\u{009b}2J\r\t\x00!\nnext";
+        let inline = sanitize_terminal_inline(evil);
+        assert!(!inline.chars().any(|c| c.is_control()), "got: {inline:?}");
+        assert!(!inline.contains("52;c;"));
+        assert!(!inline.contains("[31m"));
+        assert!(inline.contains("hello world"));
+
+        let multi = sanitize_terminal_multiline("line1\x1b]0;spoof\x1b\\\r\n\x1b[2Jline2");
+        assert_eq!(multi, vec!["line1".to_string(), "line2".to_string()]);
     }
 }

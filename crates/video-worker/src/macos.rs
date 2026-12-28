@@ -11,11 +11,11 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_video::prelude::*;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSResponder,
-    NSScreen, NSView, NSWindow, NSWindowStyleMask,
+    NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSRect};
 use std::cell::RefCell;
@@ -152,6 +152,22 @@ define_class!(
 
     unsafe impl NSObjectProtocol for GanderVideoView {}
 
+    unsafe impl NSWindowDelegate for GanderVideoView {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, sender: &NSWindow) -> bool {
+            self.notify_closed();
+            // Hide the window but keep the NSView alive until `osxvideosink` finishes
+            // `pipeline.set_state(Null)` in the worker thread.
+            sender.orderOut(None);
+            false
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            self.notify_closed();
+        }
+    }
+
     impl GanderVideoView {
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
@@ -163,11 +179,9 @@ define_class!(
             let key_code = event.keyCode();
             // macOS virtual key codes: 53 = Esc, 3 = F
             if key_code == 53 {
-                if let Some(tx) = self.ivars().close_tx.borrow().as_ref() {
-                    let _ = tx.send(());
-                }
+                self.notify_closed();
                 if let Some(win) = self.window() {
-                    win.close();
+                    win.orderOut(None);
                 }
             } else if key_code == 3 {
                 if let Some(win) = self.window() {
@@ -175,17 +189,16 @@ define_class!(
                 }
             }
         }
-
-        #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, _notification: &NSNotification) {
-            if let Some(tx) = self.ivars().close_tx.borrow().as_ref() {
-                let _ = tx.send(());
-            }
-        }
     }
 );
 
 impl GanderVideoView {
+    fn notify_closed(&self) {
+        if let Some(tx) = self.ivars().close_tx.borrow_mut().take() {
+            let _ = tx.send(());
+        }
+    }
+
     fn new(mtm: MainThreadMarker, frame: NSRect, close_tx: mpsc::UnboundedSender<()>) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(ViewerIvars {
             close_tx: RefCell::new(Some(close_tx)),
@@ -240,6 +253,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
         )
     };
     window.setContentView(Some(&view));
+    window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
     let _ = window.makeFirstResponder(Some(&view));
     window.makeKeyAndOrderFront(None);
 
@@ -256,7 +270,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let (_tx, rx) = mpsc::channel(1);
-        let _ = rt.block_on(run_ipc_pipeline_loop_with_telemetry(
+        match rt.block_on(run_ipc_pipeline_loop_with_telemetry(
             &args.socket,
             pipeline,
             None,
@@ -266,8 +280,13 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
             None,
             None,
             Some(telemetry),
-        ));
-        std::process::exit(0);
+        )) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("gander-video-worker macOS RX error: {e:#}");
+                std::process::exit(1);
+            }
+        }
     });
 
     app.run();

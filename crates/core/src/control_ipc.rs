@@ -2,13 +2,15 @@ use crate::paths::AppPaths;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::debug;
 
 const MAX_CONTROL_IPC_LEN: usize = 16 * 1024;
 const CONTROL_IPC_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONCURRENT_CONTROL_IPC: usize = 16;
 
 /// Request sent from a transient CLI invocation (e.g. OS `gander://` URI click) to a running TUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,17 +113,117 @@ pub struct ControlIpcServer {
     task: tokio::task::JoinHandle<()>,
 }
 
+async fn handle_control_connection<S>(
+    mut stream: S,
+    tx: mpsc::UnboundedSender<ControlIpcRequest>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req: Result<Option<ControlIpcRequest>> =
+        match tokio::time::timeout(CONTROL_IPC_TIMEOUT, read_frame(&mut stream)).await {
+            Ok(res) => res,
+            Err(_) => {
+                debug!("control IPC server read timed out");
+                return;
+            }
+        };
+
+    match req {
+        Ok(Some(r)) => {
+            let resp = if tx.send(r).is_ok() {
+                ControlIpcResponse::Accepted
+            } else {
+                ControlIpcResponse::Error {
+                    message: "TUI event loop closed".into(),
+                }
+            };
+            let _ = tokio::time::timeout(CONTROL_IPC_TIMEOUT, write_frame(&mut stream, &resp))
+                .await;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            debug!("control IPC read error: {e}");
+            let _ = tokio::time::timeout(
+                CONTROL_IPC_TIMEOUT,
+                write_frame(
+                    &mut stream,
+                    &ControlIpcResponse::Error {
+                        message: format!("{e}"),
+                    },
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+#[cfg(unix)]
+struct BindLockGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for BindLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+async fn acquire_unix_bind_lock(socket_path: &std::path::Path) -> Result<BindLockGuard> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock_path = socket_path.with_extension("sock.lock");
+    let deadline = tokio::time::Instant::now() + CONTROL_IPC_TIMEOUT;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)
+        {
+            Ok(_) => return Ok(BindLockGuard { path: lock_path }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(5));
+                if stale {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    bail!(
+                        "another gander instance is currently binding {}",
+                        socket_path.display()
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to create bind lock {}", lock_path.display()));
+            }
+        }
+    }
+}
+
 impl ControlIpcServer {
     /// Bind the profile's single-instance control socket / named pipe and spawn its accept loop.
     pub async fn bind(paths: &AppPaths) -> Result<(Self, mpsc::UnboundedReceiver<ControlIpcRequest>)> {
         paths.ensure_dirs()?;
         let socket_path = paths.control_socket_path();
         let (tx, rx) = mpsc::unbounded_channel();
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_IPC));
 
         #[cfg(unix)]
         let task = {
             use std::os::unix::fs::PermissionsExt;
             use tokio::net::{UnixListener, UnixStream};
+
+            // Serialize stale-socket detection, unlink, and bind across concurrent TUI starts.
+            let _bind_lock = acquire_unix_bind_lock(&socket_path).await?;
 
             if socket_path.exists() {
                 // Probe whether another live gander TUI owns this socket before removing stale file.
@@ -146,36 +248,18 @@ impl ControlIpcServer {
                 &socket_path,
                 std::fs::Permissions::from_mode(0o600),
             );
+            drop(_bind_lock);
 
             tokio::spawn(async move {
-                while let Ok((mut stream, _)) = listener.accept().await {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        debug!("control IPC server saturated; dropping incoming connection");
+                        continue;
+                    };
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        let req: Result<Option<ControlIpcRequest>> =
-                            read_frame(&mut stream).await;
-                        match req {
-                            Ok(Some(r)) => {
-                                let resp = if tx.send(r).is_ok() {
-                                    ControlIpcResponse::Accepted
-                                } else {
-                                    ControlIpcResponse::Error {
-                                        message: "TUI event loop closed".into(),
-                                    }
-                                };
-                                let _ = write_frame(&mut stream, &resp).await;
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                debug!("control IPC read error: {e}");
-                                let _ = write_frame(
-                                    &mut stream,
-                                    &ControlIpcResponse::Error {
-                                        message: format!("{e}"),
-                                    },
-                                )
-                                .await;
-                            }
-                        }
+                        let _permit = permit;
+                        handle_control_connection(stream, tx).await;
                     });
                 }
             })
@@ -198,7 +282,7 @@ impl ControlIpcServer {
                     if server.connect().await.is_err() {
                         break;
                     }
-                    let mut conn = server;
+                    let conn = server;
                     server = match ServerOptions::new()
                         .reject_remote_clients(true)
                         .create(&pipe_path)
@@ -206,32 +290,14 @@ impl ControlIpcServer {
                         Ok(next) => next,
                         Err(_) => break,
                     };
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        debug!("control IPC pipe server saturated; dropping incoming connection");
+                        continue;
+                    };
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        let req: Result<Option<ControlIpcRequest>> = read_frame(&mut conn).await;
-                        match req {
-                            Ok(Some(r)) => {
-                                let resp = if tx.send(r).is_ok() {
-                                    ControlIpcResponse::Accepted
-                                } else {
-                                    ControlIpcResponse::Error {
-                                        message: "TUI event loop closed".into(),
-                                    }
-                                };
-                                let _ = write_frame(&mut conn, &resp).await;
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                debug!("control pipe read error: {e}");
-                                let _ = write_frame(
-                                    &mut conn,
-                                    &ControlIpcResponse::Error {
-                                        message: format!("{e}"),
-                                    },
-                                )
-                                .await;
-                            }
-                        }
+                        let _permit = permit;
+                        handle_control_connection(conn, tx).await;
                     });
                 }
             })

@@ -1,9 +1,32 @@
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+/// Constant PowerShell script for Windows toast notifications. Title and body are passed via
+/// process environment variables and inserted via `XmlDocument::CreateTextNode`, so untrusted
+/// peer text (including Unicode smart quotes U+2018..U+201B) is never lexed by PowerShell or XML.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const WINDOWS_TOAST_PS_SCRIPT: &str = "\
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\"></text><text id=\"2\"></text></binding></visual></toast>'); \
+$nodes = $xml.GetElementsByTagName('text'); \
+[void]$nodes.Item(0).AppendChild($xml.CreateTextNode($env:GANDER_TOAST_TITLE)); \
+[void]$nodes.Item(1).AppendChild($xml.CreateTextNode($env:GANDER_TOAST_BODY)); \
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)";
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MACOS_NOTIFY_APPLESCRIPT: &str =
+    "on run argv\n  display notification (item 2 of argv) with title (item 1 of argv)\nend run";
+
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+const NOTIFICATION_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Extract the first HTTP(S) URL from `body`, or fall back to the full message body.
 /// Returns `(target_text, is_url)`.
@@ -115,99 +138,103 @@ async fn pipe_to_command(program: &str, args: &[&str], input: &str) -> Result<()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("failed to spawn `{program}`"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
+    let io_res = tokio::time::timeout(CLIPBOARD_CMD_TIMEOUT, async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).await?;
+            stdin.shutdown().await?;
+        }
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>(status)
+    })
+    .await
+    .with_context(|| format!("`{program}` timed out after {CLIPBOARD_CMD_TIMEOUT:?}"))??;
 
-    let status = child.wait().await?;
-    if !status.success() {
-        bail!("`{program}` exited with status {status}");
+    if !io_res.success() {
+        bail!("`{program}` exited with status {io_res}");
     }
     Ok(())
 }
 
+fn sanitize_notification_text(input: &str, max_chars: usize) -> String {
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect()
+}
+
+/// Send a native desktop notification and await completion (bounded by timeout).
+pub async fn send_notification(title: &str, body: &str) {
+    let clean_title = sanitize_notification_text(title, 80);
+    let preview = sanitize_notification_text(body, 160);
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("notify-send");
+        cmd.args(["--app-name=gander", "--", &clean_title, &preview])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(NOTIFICATION_CMD_TIMEOUT, cmd.status()).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("osascript");
+        cmd.args([
+            "-e",
+            MACOS_NOTIFY_APPLESCRIPT,
+            "--",
+            &clean_title,
+            &preview,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+        let _ = tokio::time::timeout(NOTIFICATION_CMD_TIMEOUT, cmd.status()).await;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            WINDOWS_TOAST_PS_SCRIPT,
+        ])
+        .env("GANDER_TOAST_TITLE", &clean_title)
+        .env("GANDER_TOAST_BODY", &preview)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+        let _ = tokio::time::timeout(NOTIFICATION_CMD_TIMEOUT, cmd.status()).await;
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (&clean_title, &preview);
+    }
+}
+
 /// Fire-and-forget native desktop notification when the terminal is unfocused.
 pub fn send_notification_async(title: &str, body: &str) {
-    let clean_title: String = title
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(80)
-        .collect();
-    let preview: String = body
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(160)
-        .collect();
-
+    let title = title.to_owned();
+    let body = body.to_owned();
     tokio::spawn(async move {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("notify-send")
-                .args(["--app-name=gander", &clean_title, &preview])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            let esc_body = preview.replace('\\', "\\\\").replace('"', "\\\"");
-            let esc_title = clean_title.replace('\\', "\\\\").replace('"', "\\\"");
-            let script =
-                format!("display notification \"{esc_body}\" with title \"{esc_title}\"");
-            let _ = Command::new("osascript")
-                .args(["-e", &script])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let escape_xml = |s: &str| {
-                s.replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;")
-                    .replace('"', "&quot;")
-                    .replace('\'', "&apos;")
-            };
-            let title_escaped = escape_xml(&clean_title);
-            let xml_escaped = escape_xml(&preview);
-            // PowerShell single-quoted string literal: only single quotes need doubling,
-            // and `&apos;` contains none, keeping the payload safe from shell interpolation.
-            let ps_script = format!(
-                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-                 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
-                 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-                 $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{title_escaped}</text><text id=\"2\">{xml_escaped}</text></binding></visual></toast>'); \
-                 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
-            );
-            let _ = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    &ps_script,
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
+        send_notification(&title, &body).await;
     });
 }
 
@@ -283,11 +310,12 @@ pub fn percent_encode_rfc6068(input: &str) -> String {
 }
 
 /// Build an RFC 6068 `mailto:` URI with percent-encoded subject and body.
+/// Strips URI query/fragment/path delimiters from `email` to prevent header injection.
 pub fn build_mailto_url(email: &str, subject: &str, body: &str) -> String {
     let clean_email: String = email
         .trim()
         .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .filter(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '?' | '&' | '#' | '/' | '\\'))
         .collect();
     let enc_subject = percent_encode_rfc6068(subject);
     let enc_body = percent_encode_rfc6068(body);
@@ -368,6 +396,18 @@ pub async fn open_mailto(email: &str, subject: &str, body: &str) -> Result<()> {
         let _ = url;
         bail!("mailto: launch is not supported on this platform")
     }
+}
+
+/// Build the AppleScript `on open location` handler used inside macOS `GanderHandler.app` so
+/// LaunchServices `kAEGetURL` AppleEvents forward `gander://` URIs to the `gander` binary.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_url_handler_applescript(exe_str: &str) -> String {
+    let escaped_exe = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "on open location this_URL\n\
+         \tdo shell script quoted form of \"{escaped_exe}\" & \" \" & quoted form of this_URL\n\
+         end open location\n"
+    )
 }
 
 /// Register the OS `gander://` URI scheme handler pointing at `exe_path` (user-scoped, no sudo).
@@ -462,48 +502,49 @@ pub fn register_url_handler(exe_path: &Path) -> Result<String> {
 
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = std::env::var_os("HOME").context("HOME is not set")?;
-        let app_dir = std::path::PathBuf::from(home)
-            .join("Applications")
-            .join("GanderHandler.app");
-        let contents_dir = app_dir.join("Contents");
-        let macos_dir = contents_dir.join("MacOS");
-        std::fs::create_dir_all(&macos_dir)?;
+        let apps_dir = std::path::PathBuf::from(home).join("Applications");
+        std::fs::create_dir_all(&apps_dir)?;
+        let app_dir = apps_dir.join("GanderHandler.app");
+        if app_dir.exists() {
+            let _ = std::fs::remove_dir_all(&app_dir);
+        }
 
-        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key>
-  <string>gander-handler</string>
-  <key>CFBundleIdentifier</key>
-  <string>com.gander.urlhandler</string>
-  <key>CFBundleName</key>
-  <string>GanderHandler</string>
-  <key>LSBackgroundOnly</key>
-  <true/>
-  <key>CFBundleURLTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleURLName</key>
-      <string>gander P2P Invite</string>
-      <key>CFBundleURLSchemes</key>
-      <array>
-        <string>gander</string>
-      </array>
-    </dict>
-  </array>
-</dict>
-</plist>
-"#;
-        std::fs::write(contents_dir.join("Info.plist"), plist)?;
-        let launcher_path = macos_dir.join("gander-handler");
-        let escaped_exe = exe_str.replace('\'', "'\\''");
-        let script = format!("#!/bin/sh\nexec '{escaped_exe}' \"$@\"\n");
-        std::fs::write(&launcher_path, script)?;
-        std::fs::set_permissions(&launcher_path, std::fs::Permissions::from_mode(0o755))?;
+        // Compile an AppleScript applet so macOS LaunchServices delivers `kAEGetURL` AppleEvents
+        // (`on open location`) instead of launching a shell script with empty argv.
+        let script = macos_url_handler_applescript(&exe_str);
+        let compile_status = std::process::Command::new("osacompile")
+            .args(["-o", &app_dir.to_string_lossy(), "-e", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("failed to execute `osacompile` to build GanderHandler.app")?;
+        if !compile_status.success() {
+            bail!("`osacompile` exited with status {compile_status}");
+        }
+
+        let plist_path = app_dir.join("Contents").join("Info.plist");
+        let plist_str = plist_path.to_string_lossy().into_owned();
+        for plist_cmd in [
+            "Delete :CFBundleIdentifier",
+            "Add :CFBundleIdentifier string com.gander.urlhandler",
+            "Delete :LSBackgroundOnly",
+            "Add :LSBackgroundOnly bool true",
+            "Delete :CFBundleURLTypes",
+            "Add :CFBundleURLTypes array",
+            "Add :CFBundleURLTypes:0 dict",
+            "Add :CFBundleURLTypes:0:CFBundleURLName string gander P2P Invite",
+            "Add :CFBundleURLTypes:0:CFBundleURLSchemes array",
+            "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string gander",
+        ] {
+            let _ = std::process::Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", plist_cmd, &plist_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
 
         let _ = std::process::Command::new(
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
@@ -569,5 +610,51 @@ pub fn unregister_url_handler() -> Result<String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         bail!("gander:// URI handler unregistration is not supported on this platform")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_scripts_never_interpolate_untrusted_text() {
+        // Windows PowerShell toast script must be constant, load title/body from env vars,
+        // and use XmlDocument::CreateTextNode so Unicode smart quotes (U+2018..U+201B) or XML
+        // payloads can never break out into PowerShell code.
+        assert!(WINDOWS_TOAST_PS_SCRIPT.contains("$env:GANDER_TOAST_TITLE"));
+        assert!(WINDOWS_TOAST_PS_SCRIPT.contains("$env:GANDER_TOAST_BODY"));
+        assert!(WINDOWS_TOAST_PS_SCRIPT.contains("CreateTextNode"));
+        assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("{title"));
+        assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("{xml"));
+
+        // macOS AppleScript must pass title/body via argv rather than string interpolation.
+        assert!(MACOS_NOTIFY_APPLESCRIPT.contains("on run argv"));
+        assert!(MACOS_NOTIFY_APPLESCRIPT.contains("item 1 of argv"));
+        assert!(MACOS_NOTIFY_APPLESCRIPT.contains("item 2 of argv"));
+    }
+
+    #[test]
+    fn build_mailto_url_strips_uri_delimiters_from_email() {
+        let url = build_mailto_url(
+            "bob@example.com?cc=evil@attacker.test&attach=/etc/passwd#frag",
+            "Hello",
+            "Join me",
+        );
+        // Only a single `?` should appear (before `subject=`), preventing header/parameter injection.
+        assert_eq!(url.matches('?').count(), 1, "unexpected extra `?` in {url}");
+        assert!(!url.contains("?cc="));
+        assert!(!url.contains("&attach="));
+        assert!(!url.contains('#'));
+        assert!(url.starts_with("mailto:bob@example.com"));
+        assert!(url.contains("?subject=Hello&body=Join%20me"));
+    }
+
+    #[test]
+    fn macos_url_handler_applescript_uses_open_location_and_quoted_form() {
+        let script = macos_url_handler_applescript(r#"/Users/alice/My "Bin"/gander"#);
+        assert!(script.contains("on open location this_URL"));
+        assert!(script.contains("quoted form of this_URL"));
+        assert!(script.contains(r#"/Users/alice/My \"Bin\"/gander"#));
     }
 }

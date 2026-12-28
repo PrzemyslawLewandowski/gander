@@ -109,7 +109,8 @@ pub async fn probe_capabilities() -> Capabilities {
     cmd.arg("--probe")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     apply_worker_env(&mut cmd);
 
     match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
@@ -185,6 +186,12 @@ impl VideoWorkerManager {
     #[cfg(test)]
     pub fn active_gen(&self) -> u64 {
         self.active_gen
+    }
+
+    #[cfg(test)]
+    pub fn set_mode_for_test(&mut self, mode: ShareMode, choice: Option<CodecChoice>) {
+        self.mode = mode;
+        self.active_choice = choice;
     }
 
     pub fn is_current_gen(&self, worker_gen: u64) -> bool {
@@ -304,9 +311,14 @@ impl VideoWorkerManager {
             .stderr(worker_stderr)
             .kill_on_drop(true);
         apply_worker_env(&mut cmd);
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn {}", bin.display()))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&sock_path);
+                return Err(e).with_context(|| format!("failed to spawn {}", bin.display()));
+            }
+        };
 
         let accept_timeout = if mode == ShareMode::Sharing {
             Duration::from_secs(60)
@@ -435,6 +447,20 @@ impl VideoWorkerManager {
     }
 }
 
+impl Drop for VideoWorkerManager {
+    fn drop(&mut self) {
+        if let Some(task) = self.bridge_task.take() {
+            task.abort();
+        }
+        if let Some(path) = self.socket_path.take() {
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(path);
+            #[cfg(not(unix))]
+            let _ = path;
+        }
+    }
+}
+
 async fn run_ipc_bridge<S>(
     worker_gen: u64,
     stream: S,
@@ -445,7 +471,7 @@ async fn run_ipc_bridge<S>(
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
 
-    let write_task = tokio::spawn(async move {
+    let mut write_task = tokio::spawn(async move {
         while let Some(msg) = ipc_rx.recv().await {
             let is_stop = matches!(msg, IpcMessage::Stop);
             if write_ipc_msg(&mut writer, &msg).await.is_err() || is_stop {
@@ -454,7 +480,7 @@ async fn run_ipc_bridge<S>(
         }
     });
 
-    let read_task = tokio::spawn(async move {
+    let mut read_task = tokio::spawn(async move {
         loop {
             match read_ipc_msg(&mut reader).await {
                 Ok(Some(IpcMessage::VideoFrame {
@@ -501,8 +527,12 @@ async fn run_ipc_bridge<S>(
     });
 
     tokio::select! {
-        _ = write_task => {}
-        _ = read_task => {}
+        _ = &mut write_task => {
+            read_task.abort();
+        }
+        _ = &mut read_task => {
+            write_task.abort();
+        }
     };
 }
 
@@ -532,6 +562,29 @@ mod tests {
 
         assert!(!sock.exists());
         assert_eq!(mgr.mode(), ShareMode::Idle);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_drop_cleans_up_socket_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_roots(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("run"),
+        );
+        paths.ensure_dirs().unwrap();
+
+        let sock = paths.worker_socket_path(9999, 2);
+        std::fs::write(&sock, b"").unwrap();
+        assert!(sock.exists());
+
+        {
+            let (mut mgr, _rx) = VideoWorkerManager::new(paths);
+            mgr.socket_path = Some(sock.clone());
+            mgr.mode = ShareMode::Viewing;
+        }
+        assert!(!sock.exists(), "Drop must remove lingering worker socket");
     }
 
     #[cfg(windows)]

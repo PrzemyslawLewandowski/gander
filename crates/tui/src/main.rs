@@ -20,7 +20,6 @@ use std::fs::OpenOptions;
 use std::io::IsTerminal;
 use std::str::FromStr;
 use std::sync::Mutex;
-use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 fn init_file_logging(paths: &AppPaths) {
@@ -149,11 +148,11 @@ async fn main() -> Result<()> {
         let who = parsed
             .name
             .unwrap_or_else(|| AppConfig::short_id_prefix(parsed.peer_id));
-        platform::send_notification_async(
+        platform::send_notification(
             "gander · invite received",
             &format!("Invite from {who} received — open gander to confirm"),
-        );
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        )
+        .await;
         println!("Queued invite from {who} — open gander to confirm.");
         return Ok(());
     }
