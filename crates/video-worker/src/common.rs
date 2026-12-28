@@ -1132,14 +1132,21 @@ where
                             tx_frames_sent: tx_frames_count(&opts.tx_frame_counter),
                         };
                     }
-                    Some(()) = async {
+                    maybe_stop = async {
                         match opts.extra_stop_rx.as_mut() {
                             Some(rx) => rx.recv().await,
                             None => std::future::pending::<Option<()>>().await,
                         }
                     } => {
-                        let _ = write_ipc_msg(writer, &IpcMessage::ViewerClosed).await;
-                        return PipelineStopReason::ViewerClosed;
+                        match maybe_stop {
+                            Some(()) => {
+                                let _ = write_ipc_msg(writer, &IpcMessage::ViewerClosed).await;
+                                return PipelineStopReason::ViewerClosed;
+                            }
+                            None => {
+                                opts.extra_stop_rx = None;
+                            }
+                        }
                     }
                 }
             }
@@ -1244,14 +1251,21 @@ where
                         }
                     }
                 }
-                Some(info) = async {
+                maybe_info = async {
                     match opts.stream_info_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending::<Option<StreamInfo>>().await,
                     }
                 } => {
-                    if write_ipc_msg(writer, &IpcMessage::StreamInfo(info)).await.is_err() {
-                        return PipelineStopReason::Stopped;
+                    match maybe_info {
+                        Some(info) => {
+                            if write_ipc_msg(writer, &IpcMessage::StreamInfo(info)).await.is_err() {
+                                return PipelineStopReason::Stopped;
+                            }
+                        }
+                        None => {
+                            opts.stream_info_rx = None;
+                        }
                     }
                 }
                 ipc_res = reader.read_msg() => {
@@ -1330,14 +1344,21 @@ where
                         tx_frames_sent: tx_frames_count(&opts.tx_frame_counter),
                     };
                 }
-                Some(()) = async {
+                maybe_stop = async {
                     match opts.extra_stop_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending::<Option<()>>().await,
                     }
                 } => {
-                    let _ = write_ipc_msg(writer, &IpcMessage::ViewerClosed).await;
-                    return PipelineStopReason::ViewerClosed;
+                    match maybe_stop {
+                        Some(()) => {
+                            let _ = write_ipc_msg(writer, &IpcMessage::ViewerClosed).await;
+                            return PipelineStopReason::ViewerClosed;
+                        }
+                        None => {
+                            opts.extra_stop_rx = None;
+                        }
+                    }
                 }
             }
         }

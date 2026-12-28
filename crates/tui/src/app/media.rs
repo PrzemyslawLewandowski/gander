@@ -727,11 +727,14 @@ impl App {
                 self.set_toast(format!("FPS: {next_effective}"));
             }
             Err(e) => {
+                self.active_video_peer = None;
+                let _ = self.p2p.send_stop_share(video_peer);
                 self.push_notice_for_peer(
                     video_peer,
                     NoticeLevel::Error,
                     format!("Failed restarting TX worker at {next_effective} fps: {e}"),
                 );
+                self.set_toast("Screen share stopped");
             }
         }
     }
@@ -759,7 +762,7 @@ impl App {
             self.tx_stream_info = None;
             self.worker_stats = None;
             self.reset_worker_progress();
-            let _ = self
+            match self
                 .worker
                 .start(
                     ShareMode::Sharing,
@@ -769,8 +772,22 @@ impl App {
                     TransportPath::from(conn_state),
                     self.session_quality,
                 )
-                .await;
-            self.set_toast("Re-prompted screen picker");
+                .await
+            {
+                Ok(()) => {
+                    self.set_toast("Re-prompted screen picker");
+                }
+                Err(e) => {
+                    self.active_video_peer = None;
+                    let _ = self.p2p.send_stop_share(video_peer);
+                    self.push_notice_for_peer(
+                        video_peer,
+                        NoticeLevel::Error,
+                        format!("Failed restarting screen picker: {e}"),
+                    );
+                    self.set_toast("Screen share stopped");
+                }
+            }
         } else {
             self.push_notice(
                 NoticeLevel::Info,

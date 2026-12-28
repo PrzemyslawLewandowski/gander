@@ -183,39 +183,50 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                 .await
                 .context("failed to create Wayland screencast session")?;
 
-            proxy
-                .select_sources(
-                    &session,
-                    CursorMode::Embedded,
-                    SourceType::Monitor | SourceType::Window,
-                    false,
-                    saved_token.as_deref(),
-                    PersistMode::ExplicitlyRevoked,
-                )
-                .await
-                .context("Wayland portal select_sources failed")?;
+            let stream_res: Result<_> = async {
+                proxy
+                    .select_sources(
+                        &session,
+                        CursorMode::Embedded,
+                        SourceType::Monitor | SourceType::Window,
+                        false,
+                        saved_token.as_deref(),
+                        PersistMode::ExplicitlyRevoked,
+                    )
+                    .await
+                    .context("Wayland portal select_sources failed")?;
 
-            let response = proxy
-                .start(&session, None)
-                .await
-                .context("Wayland portal start failed")?
-                .response()
-                .context("Wayland portal screencast cancelled or denied")?;
+                let response = proxy
+                    .start(&session, None)
+                    .await
+                    .context("Wayland portal start failed")?
+                    .response()
+                    .context("Wayland portal screencast cancelled or denied")?;
 
-            if let Some(new_token) = response.restore_token() {
-                let _ = write_private_file(&token_path, format!("{new_token}\n").as_bytes());
+                if let Some(new_token) = response.restore_token() {
+                    let _ = write_private_file(&token_path, format!("{new_token}\n").as_bytes());
+                }
+
+                let stream = response
+                    .streams()
+                    .first()
+                    .context("Wayland portal returned no video streams")?;
+                let node_id = stream.pipe_wire_node_id();
+                let pw_fd = proxy
+                    .open_pipe_wire_remote(&session)
+                    .await
+                    .context("failed to open PipeWire remote fd")?;
+                Ok((node_id, pw_fd))
             }
+            .await;
 
-            let stream = response
-                .streams()
-                .first()
-                .context("Wayland portal returned no video streams")?;
-            let node_id = stream.pipe_wire_node_id();
-            let pw_fd = proxy
-                .open_pipe_wire_remote(&session)
-                .await
-                .context("failed to open PipeWire remote fd")?;
-            Ok((proxy, session, node_id, pw_fd))
+            match stream_res {
+                Ok((node_id, pw_fd)) => Ok((proxy, session, node_id, pw_fd)),
+                Err(err) => {
+                    let _ = session.close().await;
+                    Err(err)
+                }
+            }
         }
         .await;
 

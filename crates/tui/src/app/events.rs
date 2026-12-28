@@ -784,15 +784,24 @@ impl App {
                         if !fell_back && let Some(peer_id) = video_peer {
                             let _ = self.p2p.send_stop_share(peer_id);
                         }
-                    } else if let (Some(peer_id), Some(failed_choice)) =
-                        (video_peer, active_choice)
-                        && rx_frames == 0
-                        && failed_choice.rx_hw
-                    {
-                        let reason = last_err
-                            .as_deref()
-                            .unwrap_or("video worker exited before first frame");
-                        self.handle_rx_hw_startup_failure(peer_id, failed_choice, reason);
+                    } else if let Some(peer_id) = video_peer {
+                        let fell_back = if let Some(failed_choice) = active_choice
+                            && rx_frames == 0
+                            && failed_choice.rx_hw
+                        {
+                            let reason = last_err
+                                .as_deref()
+                                .unwrap_or("video worker exited before first frame");
+                            self.handle_rx_hw_startup_failure(peer_id, failed_choice, reason)
+                        } else {
+                            false
+                        };
+                        if !fell_back
+                            && let Some(c) = self.contacts.get_mut(&peer_id)
+                            && let Some(share) = c.peer_share.as_mut()
+                        {
+                            share.viewer_open = false;
+                        }
                     }
                 }
             }

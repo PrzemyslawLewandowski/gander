@@ -366,8 +366,8 @@ fn pad_to_width(s: &str, target_cols: usize) -> String {
     }
 }
 
-fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
-    let theme = &app.theme;
+fn render_viewport(frame: &mut Frame, area: Rect, app: &mut App) {
+    let theme = app.theme.clone();
     let timeline = app.active_timeline();
     let messages = app.messages();
     let scroll_from_bottom = app.active_scroll_from_bottom();
@@ -483,7 +483,9 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     let total_visual_lines: usize = lines.iter().map(|l| wrapped_line_count(l, width)).sum();
 
     let max_scroll = total_visual_lines.saturating_sub(viewport_h);
-    let scroll_y = u16::try_from(max_scroll.saturating_sub(scroll_from_bottom)).unwrap_or(u16::MAX);
+    let clamped_scroll = scroll_from_bottom.min(max_scroll);
+    app.set_active_scroll_from_bottom(clamped_scroll);
+    let scroll_y = u16::try_from(max_scroll.saturating_sub(clamped_scroll)).unwrap_or(u16::MAX);
 
     let para = Paragraph::new(lines)
         .style(theme.base())

@@ -1181,33 +1181,43 @@ async fn run_node_supervisor(
 
                             if let (Some(token), Some(ver)) =
                                 (remote_hello.invite_token.as_deref(), verifier.as_ref())
-                                && let Some(redeemed) = ver.verify_and_consume(token)
                             {
-                                let blocked_concurrently = {
-                                    let mut guard = policy.write().expect("policy lock poisoned");
-                                    if guard.blocked.contains(&remote) {
-                                        true
-                                    } else {
-                                        guard.allowed.insert(remote);
-                                        false
+                                let ver = Arc::clone(ver);
+                                let token = token.to_string();
+                                let redeemed = tokio::task::spawn_blocking(move || {
+                                    ver.verify_and_consume(&token)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(redeemed) = redeemed {
+                                    let blocked_concurrently = {
+                                        let mut guard =
+                                            policy.write().expect("policy lock poisoned");
+                                        if guard.blocked.contains(&remote) {
+                                            true
+                                        } else {
+                                            guard.allowed.insert(remote);
+                                            false
+                                        }
+                                    };
+                                    if blocked_concurrently {
+                                        conn.close(VarInt::from_u32(1), b"blocked");
+                                        let _ = event_tx.send(NetEvent::BlockedAttempt(remote));
+                                        return;
                                     }
-                                };
-                                if blocked_concurrently {
-                                    conn.close(VarInt::from_u32(1), b"blocked");
-                                    let _ = event_tx.send(NetEvent::BlockedAttempt(remote));
+                                    let _ = conn_tx.send(IncomingConn::InboundInviteRedeemed {
+                                        peer_id: remote,
+                                        conn,
+                                        pre: PreHandshake {
+                                            ctrl_send,
+                                            ctrl_recv,
+                                            remote_hello,
+                                        },
+                                        label: redeemed.label,
+                                    });
                                     return;
                                 }
-                                let _ = conn_tx.send(IncomingConn::InboundInviteRedeemed {
-                                    peer_id: remote,
-                                    conn,
-                                    pre: PreHandshake {
-                                        ctrl_send,
-                                        ctrl_recv,
-                                        remote_hello,
-                                    },
-                                    label: redeemed.label,
-                                });
-                                return;
                             }
 
                             conn.close(VarInt::from_u32(4), b"pending-approval");

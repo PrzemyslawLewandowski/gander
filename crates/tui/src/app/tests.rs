@@ -1650,3 +1650,63 @@ async fn viewport_autoscroll_shows_last_word_of_word_wrapped_messages() {
 
     app.p2p.shutdown().await;
 }
+
+#[tokio::test]
+async fn rx_worker_exit_without_fallback_clears_viewer_open_and_viewport_clamps_scroll() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    app.switch_to_contact(alice);
+
+    // 1. RX worker exiting after frames decoded (no HW fallback) must clear `viewer_open`.
+    app.contacts.get_mut(&alice).unwrap().peer_share = Some(ActivePeerShare {
+        codec: CodecChoice::sw(Codec::H264),
+        fps: 30,
+        viewer_open: true,
+    });
+    app.active_video_peer = Some(alice);
+    app.active_rx_frames_decoded = 5;
+    app.worker
+        .set_mode_for_test(ShareMode::Viewing, Some(CodecChoice::sw(Codec::H264)));
+    let cur_gen = app.worker.active_gen();
+    app.handle_worker_event(WorkerEvent::Exited {
+        worker_gen: cur_gen,
+    })
+    .await;
+    assert_eq!(app.worker.mode(), ShareMode::Idle);
+    assert_eq!(app.active_video_peer, None);
+    assert_eq!(
+        app.contacts[&alice].peer_share.map(|s| s.viewer_open),
+        Some(false)
+    );
+
+    // Subsequent StartShare must NOT unexpectedly reopen the viewer.
+    app.handle_net_event(NetEvent::PeerStartedShare {
+        peer_id: alice,
+        codec: CodecChoice::sw(Codec::H264),
+        fps: 24,
+        width: 1280,
+        height: 720,
+    })
+    .await;
+    assert_eq!(app.worker.mode(), ShareMode::Idle);
+    assert_eq!(app.active_video_peer, None);
+
+    // 2. Scrolling up past `max_scroll` is clamped during draw so Down works immediately.
+    app.handle_key(key(KeyCode::PageUp)).await;
+    app.handle_key(key(KeyCode::PageUp)).await;
+    assert!(app.active_scroll_from_bottom() > 0);
+    let backend = TestBackend::new(60, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(
+        app.active_scroll_from_bottom(),
+        0,
+        "short history must clamp scroll_from_bottom back to 0"
+    );
+
+    app.p2p.shutdown().await;
+}

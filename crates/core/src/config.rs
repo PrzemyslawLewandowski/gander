@@ -388,6 +388,7 @@ impl AppConfig {
             bail!("contact {peer_id} is already in your contact list");
         }
 
+        let snapshot = self.clone();
         let id_str = peer_id.to_string();
         self.blocked_peers
             .retain(|b| !matches_endpoint_id(b, peer_id));
@@ -403,7 +404,7 @@ impl AppConfig {
         if self.active_contact.is_none() {
             self.active_contact = Some(id_str);
         }
-        self.save(paths)?;
+        self.save_or_rollback(paths, snapshot)?;
         Ok(entry)
     }
 
@@ -414,18 +415,19 @@ impl AppConfig {
         peer_id: EndpointId,
         token: Option<String>,
     ) -> Result<bool> {
-        let Some(entry) = self
+        let Some(idx) = self
             .contacts
-            .iter_mut()
-            .find(|c| matches_endpoint_id(&c.id, peer_id))
+            .iter()
+            .position(|c| matches_endpoint_id(&c.id, peer_id))
         else {
             return Ok(false);
         };
-        if entry.pending_invite_token == token {
+        if self.contacts[idx].pending_invite_token == token {
             return Ok(false);
         }
-        entry.pending_invite_token = token;
-        self.save(paths)?;
+        let snapshot = self.clone();
+        self.contacts[idx].pending_invite_token = token;
+        self.save_or_rollback(paths, snapshot)?;
         Ok(true)
     }
 
@@ -440,6 +442,7 @@ impl AppConfig {
 
     /// Remove a contact from `config.toml`. Returns `true` if a contact was removed.
     pub fn remove_contact(&mut self, paths: &AppPaths, peer_id: EndpointId) -> Result<bool> {
+        let snapshot = self.clone();
         let before = self.contacts.len();
         self.contacts.retain(|c| !matches_endpoint_id(&c.id, peer_id));
         if self.contacts.len() == before {
@@ -452,7 +455,7 @@ impl AppConfig {
         {
             self.active_contact = self.contacts.first().map(|c| c.id.clone());
         }
-        self.save(paths)?;
+        self.save_or_rollback(paths, snapshot)?;
         Ok(true)
     }
 
@@ -477,6 +480,7 @@ impl AppConfig {
         }) {
             bail!("alias '{normalized}' is already used by another contact");
         }
+        let snapshot = self.clone();
         if let Some(entry) = self
             .contacts
             .iter_mut()
@@ -484,7 +488,7 @@ impl AppConfig {
         {
             entry.alias = normalized.clone();
         }
-        self.save(paths)?;
+        self.save_or_rollback(paths, snapshot)?;
         Ok(normalized)
     }
 
@@ -494,8 +498,9 @@ impl AppConfig {
         paths: &AppPaths,
         peer_id: Option<EndpointId>,
     ) -> Result<()> {
+        let snapshot = self.clone();
         self.active_contact = peer_id.map(|id| id.to_string());
-        self.save(paths)
+        self.save_or_rollback(paths, snapshot)
     }
 
     /// Persist the optional local display name advertised in `PeerHello`.
@@ -511,8 +516,9 @@ impl AppConfig {
                     .context("invalid display name: must be non-empty without control characters")?,
             ),
         };
+        let snapshot = self.clone();
         self.display_name = normalized.clone();
-        self.save(paths)?;
+        self.save_or_rollback(paths, snapshot)?;
         Ok(normalized)
     }
 
@@ -526,6 +532,7 @@ impl AppConfig {
         if peer_id == local_id {
             bail!("cannot block your own EndpointId");
         }
+        let snapshot = self.clone();
         let target = peer_id.to_string();
         let removed_contact = {
             let before = self.contacts.len();
@@ -547,21 +554,30 @@ impl AppConfig {
             self.blocked_peers.push(target);
         }
         if !already_blocked || removed_contact {
-            self.save(paths)?;
+            self.save_or_rollback(paths, snapshot)?;
         }
         Ok(!already_blocked)
     }
 
     /// Remove a peer from the permanent blocklist.
     pub fn unblock_peer(&mut self, paths: &AppPaths, peer_id: EndpointId) -> Result<bool> {
+        let snapshot = self.clone();
         let before = self.blocked_peers.len();
         self.blocked_peers
             .retain(|b| !matches_endpoint_id(b, peer_id));
         if self.blocked_peers.len() == before {
             return Ok(false);
         }
-        self.save(paths)?;
+        self.save_or_rollback(paths, snapshot)?;
         Ok(true)
+    }
+
+    fn save_or_rollback(&mut self, paths: &AppPaths, snapshot: Self) -> Result<()> {
+        if let Err(e) = self.save(paths) {
+            *self = snapshot;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Save configuration atomically to `config.toml`.

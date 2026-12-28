@@ -30,11 +30,7 @@ pub fn run_macos(args: WorkerArgs) -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(run_tx(args))
         }
-        WorkerMode::Rx => gst::macos_main(move || {
-            if let Err(e) = run_rx_main_thread(args) {
-                eprintln!("gander-video-worker macOS RX error: {e:#}");
-            }
-        }),
+        WorkerMode::Rx => gst::macos_main(move || run_rx_main_thread(args)),
     }
 }
 

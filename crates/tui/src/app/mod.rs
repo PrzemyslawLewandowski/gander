@@ -277,7 +277,7 @@ impl App {
             .map_or(self.global_scroll_from_bottom, |v| v.scroll_from_bottom)
     }
 
-    pub(super) fn set_active_scroll_from_bottom(&mut self, val: usize) {
+    pub(crate) fn set_active_scroll_from_bottom(&mut self, val: usize) {
         if let Some(v) = self.active_view_mut() {
             v.scroll_from_bottom = val;
         } else {

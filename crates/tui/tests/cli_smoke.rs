@@ -166,6 +166,25 @@ fn cli_id_add_and_contacts_roundtrip() {
         "stderr: {}",
         String::from_utf8_lossy(&join_existing.stderr)
     );
+
+    // 9. On Unix, `--id` works without `HOME` when all `XDG_*` dirs are explicitly set.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let tmp_no_home = TempDir::new().unwrap();
+        let no_home = Command::new(gander_bin())
+            .arg("--id")
+            .env_remove("HOME")
+            .env("XDG_CONFIG_HOME", tmp_no_home.path().join("cfg"))
+            .env("XDG_DATA_HOME", tmp_no_home.path().join("data"))
+            .env("XDG_RUNTIME_DIR", tmp_no_home.path().join("run"))
+            .output()
+            .unwrap();
+        assert!(
+            no_home.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&no_home.stderr)
+        );
+    }
 }
 
 #[test]

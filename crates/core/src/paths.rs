@@ -71,18 +71,23 @@ impl AppPaths {
         {
             let home = std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .context("HOME environment variable is not set")?;
+                .map(PathBuf::from);
 
-            let config_base = std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".config"));
+            let config_base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                Some(dir) => PathBuf::from(dir),
+                None => home
+                    .as_ref()
+                    .map(|h| h.join(".config"))
+                    .context("neither XDG_CONFIG_HOME nor HOME environment variable is set")?,
+            };
 
-            let data_base = std::env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".local").join("share"));
+            let data_base = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                Some(dir) => PathBuf::from(dir),
+                None => home
+                    .as_ref()
+                    .map(|h| h.join(".local").join("share"))
+                    .context("neither XDG_DATA_HOME nor HOME environment variable is set")?,
+            };
 
             let config_dir = config_base.join("gander");
             let data_dir = data_base.join("gander");

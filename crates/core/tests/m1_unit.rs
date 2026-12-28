@@ -1209,3 +1209,46 @@ async fn ipc_reader_is_cancel_safe_across_partial_reads_in_select() {
     );
     assert_eq!(ipc_reader.read_msg().await.unwrap(), None);
 }
+
+#[test]
+fn app_config_rolls_back_in_memory_state_when_save_fails() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_roots(
+        tmp.path().join("cfg"),
+        tmp.path().join("data"),
+        tmp.path().join("run"),
+    );
+    let local_id = SecretKey::generate().public();
+    let peer1 = SecretKey::generate().public();
+    let peer2 = SecretKey::generate().public();
+
+    let mut cfg = AppConfig::load_or_init(&paths).unwrap();
+    cfg.add_contact(&paths, local_id, peer1, Some("alice"), None)
+        .unwrap();
+    let before = cfg.clone();
+
+    // Block persistence by replacing config.toml with a directory.
+    let cfg_path = paths.config_toml_path();
+    std::fs::remove_file(&cfg_path).unwrap();
+    std::fs::create_dir(&cfg_path).unwrap();
+
+    assert!(
+        cfg.add_contact(&paths, local_id, peer2, Some("bob"), None)
+            .is_err()
+    );
+    assert_eq!(cfg, before);
+
+    assert!(cfg.rename_contact(&paths, peer1, "alison").is_err());
+    assert_eq!(cfg, before);
+
+    assert!(cfg.remove_contact(&paths, peer1).is_err());
+    assert_eq!(cfg, before);
+
+    assert!(cfg.block_peer(&paths, local_id, peer1).is_err());
+    assert_eq!(cfg, before);
+
+    assert!(cfg.set_display_name(&paths, Some("Me")).is_err());
+    assert_eq!(cfg, before);
+
+    std::fs::remove_dir(&cfg_path).unwrap();
+}
