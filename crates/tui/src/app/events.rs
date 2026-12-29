@@ -708,6 +708,24 @@ impl App {
             }
             WorkerEvent::StreamInfo { worker_gen, info } => {
                 if self.worker.is_current_gen(worker_gen) {
+                    if self.worker.mode() == ShareMode::Sharing
+                        && let Some(requested_fps) = self.worker.active_fps()
+                        && info.fps > 0
+                        && info.fps < requested_fps
+                        && self.fps_cap_notified_gen != Some(worker_gen)
+                    {
+                        self.fps_cap_notified_gen = Some(worker_gen);
+                        let msg = format!(
+                            "Display/portal caps capture at {} fps (requested {requested_fps} fps).",
+                            info.fps
+                        );
+                        if let Some(pid) = self.active_video_peer {
+                            self.push_notice_for_peer(pid, NoticeLevel::Warning, msg);
+                        } else {
+                            self.push_notice(NoticeLevel::Warning, msg);
+                        }
+                        self.set_toast(format!("Capped at {} fps", info.fps));
+                    }
                     self.tx_stream_info = Some(info);
                 }
             }

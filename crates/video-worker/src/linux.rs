@@ -44,6 +44,34 @@ pub(crate) fn is_transient_pipewire_startup_error(err: &str) -> bool {
     lower.contains("pipewiresrc") && lower.contains("target not found")
 }
 
+pub(crate) fn is_pipewire_format_negotiation_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("pipewiresrc")
+        && (lower.contains("no more input formats") || lower.contains("no more output formats"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxFpsCap {
+    /// Request `max-framerate={fps}/1` directly from `pipewiresrc` so the compositor skips
+    /// extra frames before copying them.
+    PipeWireMaxFps(u32),
+    /// Omit the strict `max-framerate` filter on `pipewiresrc` (after PipeWire rejects
+    /// `max-framerate={fps}/1`) and cap downstream with `videorate` drop-only.
+    VideoRateDropOnly(u32),
+    /// Fallback when `videorate` is not installed.
+    Unconstrained,
+}
+
+fn format_pipewire_fps_cap(cap: LinuxFpsCap) -> String {
+    match cap {
+        LinuxFpsCap::PipeWireMaxFps(fps) => format!("video/x-raw,max-framerate={fps}/1 ! "),
+        LinuxFpsCap::VideoRateDropOnly(fps) => {
+            format!("video/x-raw ! videorate drop-only=true max-rate={fps} ! ")
+        }
+        LinuxFpsCap::Unconstrained => "video/x-raw ! ".to_string(),
+    }
+}
+
 async fn sleep_or_stop(
     reader: &mut IpcReader<OwnedReadHalf>,
     delay: Duration,
@@ -72,7 +100,7 @@ fn format_linux_hw_tx_pipeline(
     node_id: u32,
     enc: &str,
     parse: &str,
-    fps: u32,
+    fps_cap: LinuxFpsCap,
     max_height: u32,
     has_cuda_convertscale: bool,
     raw_format: Option<&str>,
@@ -113,10 +141,11 @@ fn format_linux_hw_tx_pipeline(
             base
         }
     };
+    let cap_str = format_pipewire_fps_cap(fps_cap);
 
     format!(
         "pipewiresrc name=pwsrc fd={fd} path={node_id} always-copy=true do-timestamp=true ! \
-         video/x-raw,max-framerate={fps}/1 ! {pre_enc} ! {TX_PRE_ENC_QUEUE} ! \
+         {cap_str}{pre_enc} ! {TX_PRE_ENC_QUEUE} ! \
          {enc} name=enc ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8"
     )
 }
@@ -182,6 +211,8 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
     let paths = AppPaths::resolve()?;
     let token_path = paths.wayland_token_path();
     let mut ipc_pair: Option<(IpcReader<OwnedReadHalf>, OwnedWriteHalf)> = None;
+    let mut fps_cap = LinuxFpsCap::PipeWireMaxFps(args.fps);
+    let mut used_fps_fallback = false;
 
     for attempt in 0..=MAX_PIPEWIRE_STARTUP_RETRIES {
         let saved_token = std::fs::read_to_string(&token_path)
@@ -306,7 +337,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                     node_id,
                     enc,
                     parse,
-                    args.fps,
+                    fps_cap,
                     effective_max_height,
                     has_cuda_convertscale,
                     raw_format,
@@ -326,15 +357,15 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                     1080
                 };
                 let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
+                let cap_str = format_pipewire_fps_cap(fps_cap);
                 format!(
                     "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
-                     video/x-raw,max-framerate={}/1 ! videoscale ! \
+                     {cap_str}videoscale ! \
                      video/x-raw,height=[1,{sw_max_height}],pixel-aspect-ratio=1/1 ! videoconvert ! \
                      {TX_PRE_ENC_QUEUE} ! \
                      {enc} ! \
                      {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
                     pw_fd.as_raw_fd(),
-                    args.fps
                 )
             };
 
@@ -401,6 +432,24 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         let _ = session.close().await;
 
         match reason {
+            PipelineStopReason::Error {
+                message,
+                tx_frames_sent: 0,
+            } if !used_fps_fallback
+                && is_pipewire_format_negotiation_error(&message)
+                && attempt < MAX_PIPEWIRE_STARTUP_RETRIES =>
+            {
+                used_fps_fallback = true;
+                fps_cap = if has_element("videorate") {
+                    LinuxFpsCap::VideoRateDropOnly(args.fps)
+                } else {
+                    LinuxFpsCap::Unconstrained
+                };
+                tracing::warn!(
+                    "PipeWire rejected max-framerate={}/1 before first frame ({message}); retrying with {fps_cap:?} on a fresh portal stream",
+                    args.fps
+                );
+            }
             PipelineStopReason::Error {
                 message,
                 tx_frames_sent: 0,
@@ -649,25 +698,105 @@ mod tests {
     }
 
     #[test]
+    fn detects_pipewire_format_negotiation_errors() {
+        let gnome_err = "GStreamer error: stream error: no more output formats \
+                         (../src/gst/gstpipewiresrc.c(929): on_state_changed (): \
+                         /GstPipeline:pipeline0/GstPipeWireSrc:pwsrc)";
+        let wlr_err = "GStreamer error: stream error: no more input formats \
+                       (../pipewire/src/gst/gstpipewiresrc.c(933): on_state_changed (): \
+                       /GstPipeline:pipeline0/GstPipeWireSrc:pwsrc)";
+        assert!(is_pipewire_format_negotiation_error(gnome_err));
+        assert!(is_pipewire_format_negotiation_error(wlr_err));
+        assert!(!is_pipewire_format_negotiation_error(
+            "GStreamer error: stream error: target not found (gstpipewiresrc.c)"
+        ));
+        assert!(!is_pipewire_format_negotiation_error(
+            "GStreamer error: not-negotiated (vah265dec)"
+        ));
+    }
+
+    #[test]
     fn hw_tx_pipeline_formats_vaapi_and_nvidia_paths() {
-        let va_native =
-            format_linux_hw_tx_pipeline(7, 42, "vah264enc", "h264parse", 60, 0, true, None);
-        assert!(va_native.contains("vapostproc ! queue max-size-buffers=2"));
+        let va_native = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "vah264enc",
+            "h264parse",
+            LinuxFpsCap::PipeWireMaxFps(60),
+            0,
+            true,
+            None,
+        );
+        assert!(va_native.contains("video/x-raw,max-framerate=60/1 ! vapostproc ! queue max-size-buffers=2"));
         assert!(!va_native.contains("height=[1,"));
 
-        let va_downscale =
-            format_linux_hw_tx_pipeline(7, 42, "vah265enc", "h265parse", 60, 1080, true, Some("NV12"));
+        let va_videorate = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "vah265enc",
+            "h265parse",
+            LinuxFpsCap::VideoRateDropOnly(120),
+            0,
+            true,
+            Some("NV12"),
+        );
+        assert!(
+            va_videorate
+                .contains("video/x-raw ! videorate drop-only=true max-rate=120 ! vapostproc !")
+        );
+        assert!(!va_videorate.contains("max-framerate="));
+
+        let va_unconstrained = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "vah265enc",
+            "h265parse",
+            LinuxFpsCap::Unconstrained,
+            0,
+            true,
+            Some("NV12"),
+        );
+        assert!(va_unconstrained.contains("do-timestamp=true ! video/x-raw ! vapostproc !"));
+        assert!(!va_unconstrained.contains("max-framerate="));
+        assert!(!va_unconstrained.contains("videorate"));
+
+        let va_downscale = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "vah265enc",
+            "h265parse",
+            LinuxFpsCap::PipeWireMaxFps(60),
+            1080,
+            true,
+            Some("NV12"),
+        );
         assert!(va_downscale.contains(
             "vapostproc ! video/x-raw(ANY),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
         ));
 
-        let va_444 =
-            format_linux_hw_tx_pipeline(7, 42, "vah265enc", "h265parse", 60, 0, true, None);
+        let va_444 = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "vah265enc",
+            "h265parse",
+            LinuxFpsCap::PipeWireMaxFps(60),
+            0,
+            true,
+            None,
+        );
         assert!(va_444.contains("vapostproc ! queue max-size-buffers=2"));
         assert!(!va_444.contains("format=NV12"));
 
-        let nv_cuda_native =
-            format_linux_hw_tx_pipeline(7, 42, "nvh264enc", "h264parse", 60, 0, true, None);
+        let nv_cuda_native = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "nvh264enc",
+            "h264parse",
+            LinuxFpsCap::PipeWireMaxFps(60),
+            0,
+            true,
+            None,
+        );
         assert!(nv_cuda_native.contains(
             "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12 !"
         ));
@@ -678,7 +807,7 @@ mod tests {
             42,
             "nvautogpuh265enc",
             "h265parse",
-            60,
+            LinuxFpsCap::PipeWireMaxFps(60),
             1080,
             true,
             Some("NV12"),
@@ -687,8 +816,16 @@ mod tests {
             "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
         ));
 
-        let nv_cpu_fallback =
-            format_linux_hw_tx_pipeline(7, 42, "nvh264enc", "h264parse", 30, 1080, false, None);
+        let nv_cpu_fallback = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "nvh264enc",
+            "h264parse",
+            LinuxFpsCap::PipeWireMaxFps(30),
+            1080,
+            false,
+            None,
+        );
         assert!(nv_cpu_fallback.contains(
             "videoscale ! video/x-raw,height=[1,1080],pixel-aspect-ratio=1/1 ! videoconvert !"
         ));
@@ -699,7 +836,7 @@ mod tests {
             42,
             "nvh265enc",
             "h265parse",
-            30,
+            LinuxFpsCap::PipeWireMaxFps(30),
             0,
             false,
             Some("NV12"),

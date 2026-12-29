@@ -148,6 +148,7 @@ pub struct VideoWorkerManager {
     paths: AppPaths,
     mode: ShareMode,
     active_choice: Option<CodecChoice>,
+    active_fps: Option<u32>,
     active_gen: u64,
     socket_path: Option<PathBuf>,
     child: Option<Child>,
@@ -164,6 +165,7 @@ impl VideoWorkerManager {
                 paths,
                 mode: ShareMode::Idle,
                 active_choice: None,
+                active_fps: None,
                 active_gen: 0,
                 socket_path: None,
                 child: None,
@@ -183,6 +185,10 @@ impl VideoWorkerManager {
         self.active_choice
     }
 
+    pub fn active_fps(&self) -> Option<u32> {
+        self.active_fps
+    }
+
     pub fn active_gen(&self) -> u64 {
         self.active_gen
     }
@@ -191,6 +197,11 @@ impl VideoWorkerManager {
     pub fn set_mode_for_test(&mut self, mode: ShareMode, choice: Option<CodecChoice>) {
         self.mode = mode;
         self.active_choice = choice;
+    }
+
+    #[cfg(test)]
+    pub fn set_fps_for_test(&mut self, fps: Option<u32>) {
+        self.active_fps = fps;
     }
 
     pub fn is_current_gen(&self, worker_gen: u64) -> bool {
@@ -379,6 +390,7 @@ impl VideoWorkerManager {
 
         self.mode = mode;
         self.active_choice = Some(choice);
+        self.active_fps = Some(fps);
         self.active_gen = worker_gen;
         self.socket_path = Some(sock_path);
         self.child = Some(child);
@@ -452,6 +464,7 @@ impl VideoWorkerManager {
         }
         self.mode = ShareMode::Idle;
         self.active_choice = None;
+        self.active_fps = None;
         self.active_gen = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
     }
 }

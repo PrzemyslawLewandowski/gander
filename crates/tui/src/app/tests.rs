@@ -57,6 +57,7 @@ async fn test_app(tmp: &TempDir) -> App {
         session_quality: QualityPreset::Auto,
         session_fps: None,
         pending_fps_switch: None,
+        fps_cap_notified_gen: None,
         tx_stream_info: None,
         worker_stats: None,
         last_local_keyframe_req: None,
@@ -1791,6 +1792,52 @@ async fn failed_fps_switch_reverts_session_fps_without_blacklisting_hw_encoder()
         "failed /fps switch must not blacklist HW encoders: {:?}",
         app.runtime_failed_hw_encoders
     );
+
+    app.worker.stop().await;
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_info_warns_once_per_gen_when_capture_caps_below_requested_fps() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    let choice = CodecChoice::hw(Codec::Hevc);
+
+    app.active_video_peer = Some(alice);
+    app.worker.set_mode_for_test(ShareMode::Sharing, Some(choice));
+    app.worker.set_fps_for_test(Some(120));
+    let cur_gen = app.worker.active_gen();
+
+    let info = StreamInfo {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        target_bitrate_kbps: 8000,
+        max_bitrate_kbps: 10000,
+        path: TransportPath::DirectP2p,
+        quality: QualityPreset::Auto,
+        rate_control: "qvbr".into(),
+    };
+    let count_cap_warnings = |a: &App| {
+        a.contacts[&alice]
+            .timeline
+            .iter()
+            .filter(|item| matches!(item, TimelineItem::Notice { text, .. } if text.contains("caps capture at 60 fps (requested 120 fps)")))
+            .count()
+    };
+
+    app.handle_worker_event(WorkerEvent::StreamInfo {
+        worker_gen: cur_gen,
+        info: info.clone(),
+    })
+    .await;
+    app.handle_worker_event(WorkerEvent::StreamInfo {
+        worker_gen: cur_gen,
+        info,
+    })
+    .await;
+    assert_eq!(count_cap_warnings(&app), 1);
 
     app.worker.stop().await;
     app.p2p.shutdown().await;

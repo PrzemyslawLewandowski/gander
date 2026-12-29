@@ -303,6 +303,23 @@ pub struct AdaptiveBitrateController {
     state: Arc<Mutex<AdaptiveBitrateState>>,
 }
 
+fn effective_caps_fps(s: &gst::StructureRef, configured_fps: u32) -> u32 {
+    let parse_fps = |field: &str| {
+        s.get::<gst::Fraction>(field).ok().and_then(|f| {
+            if f.numer() > 0 && f.denom() > 0 {
+                let v = (f.numer() as f64 / f.denom() as f64).round() as u32;
+                (v > 0).then_some(v)
+            } else {
+                None
+            }
+        })
+    };
+    parse_fps("framerate")
+        .or_else(|| parse_fps("max-framerate"))
+        .map(|f| f.min(configured_fps))
+        .unwrap_or(configured_fps)
+}
+
 impl AdaptiveBitrateController {
     pub fn attach(
         pipeline: &gst::Pipeline,
@@ -354,18 +371,11 @@ impl AdaptiveBitrateController {
             {
                 let width = s.get::<i32>("width").ok().filter(|&w| w > 0).unwrap_or(0) as u32;
                 let height = s.get::<i32>("height").ok().filter(|&h| h > 0).unwrap_or(0) as u32;
-                let caps_fps = s.get::<gst::Fraction>("framerate").ok().and_then(|f| {
-                    if f.numer() > 0 && f.denom() > 0 {
-                        let v = (f.numer() as f64 / f.denom() as f64).round() as u32;
-                        (v > 0).then_some(v)
-                    } else {
-                        None
-                    }
-                });
 
                 let update = if let Ok(mut guard) = state.lock() {
                     let is_initial_caps = guard.width == 0 && guard.height == 0;
-                    let effective_fps = caps_fps.unwrap_or(guard.configured_fps);
+                    let configured_fps = guard.configured_fps;
+                    let effective_fps = effective_caps_fps(s, configured_fps);
                     guard.width = width;
                     guard.height = height;
                     guard.fps = effective_fps;
@@ -385,6 +395,7 @@ impl AdaptiveBitrateController {
                         guard.quality,
                         guard.rate_control.clone(),
                         guard.info_tx.clone(),
+                        configured_fps,
                         effective_fps,
                         is_initial_caps,
                         plan,
@@ -402,11 +413,17 @@ impl AdaptiveBitrateController {
                     quality,
                     rate_control,
                     info_tx,
+                    configured_fps,
                     effective_fps,
                     is_initial_caps,
                     plan,
                 )) = update
                 {
+                    if effective_fps < configured_fps {
+                        tracing::warn!(
+                            "negotiated capture max-framerate ({effective_fps} fps) is lower than requested ({configured_fps} fps)"
+                        );
+                    }
                     // Initial sink-pad CAPS fires synchronously before `GstVideoEncoder::set_format()`,
                     // so every encoder accepts resolution-scaled bitrate before session init.
                     // Any subsequent CAPS event (even while Paused/transitioning) must honor
@@ -2412,5 +2429,33 @@ mod tests {
             return;
         };
         assert_rx_decodes_wire_frames(Codec::Av1, dec, &frames);
+    }
+
+    #[test]
+    fn effective_caps_fps_prefers_framerate_falls_back_to_max_and_clamps() {
+        gst::init().unwrap();
+        let fixed = gst::Caps::builder("video/x-raw")
+            .field("framerate", gst::Fraction::new(30, 1))
+            .field("max-framerate", gst::Fraction::new(60, 1))
+            .build();
+        assert_eq!(effective_caps_fps(fixed.structure(0).unwrap(), 120), 30);
+
+        let vfr_lower = gst::Caps::builder("video/x-raw")
+            .field("framerate", gst::Fraction::new(0, 1))
+            .field("max-framerate", gst::Fraction::new(60, 1))
+            .build();
+        assert_eq!(effective_caps_fps(vfr_lower.structure(0).unwrap(), 120), 60);
+
+        let vfr_higher = gst::Caps::builder("video/x-raw")
+            .field("framerate", gst::Fraction::new(0, 1))
+            .field("max-framerate", gst::Fraction::new(144, 1))
+            .build();
+        assert_eq!(
+            effective_caps_fps(vfr_higher.structure(0).unwrap(), 120),
+            120
+        );
+
+        let missing = gst::Caps::builder("video/x-raw").build();
+        assert_eq!(effective_caps_fps(missing.structure(0).unwrap(), 60), 60);
     }
 }
