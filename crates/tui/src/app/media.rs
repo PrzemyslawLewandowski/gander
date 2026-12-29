@@ -812,11 +812,16 @@ impl App {
                     0,
                     0,
                 );
+                tracing::warn!(
+                    "FPS switch to {} fps failed (reverted to {} fps): {reason}",
+                    pending.target_fps,
+                    pending.prev_effective_fps
+                );
                 self.push_notice_for_peer(
                     pending.peer_id,
                     NoticeLevel::Warning,
                     format!(
-                        "Failed switching to {} fps ({reason}); reverted to {} fps.",
+                        "Couldn't switch to {} fps; reverted to {} fps.",
                         pending.target_fps, pending.prev_effective_fps
                     ),
                 );
@@ -824,13 +829,18 @@ impl App {
                 true
             }
             Err(e) => {
+                tracing::error!(
+                    "FPS switch to {} fps failed ({reason}) and rollback to {} fps failed: {e}",
+                    pending.target_fps,
+                    pending.prev_effective_fps
+                );
                 self.active_video_peer = None;
                 let _ = self.p2p.send_stop_share(pending.peer_id);
                 self.push_notice_for_peer(
                     pending.peer_id,
                     NoticeLevel::Error,
                     format!(
-                        "Failed switching to {} fps ({reason}) and rollback to {} fps failed: {e}",
+                        "Couldn't switch to {} fps or revert to {} fps; stopped sharing.",
                         pending.target_fps, pending.prev_effective_fps
                     ),
                 );

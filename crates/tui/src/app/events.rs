@@ -776,7 +776,18 @@ impl App {
             } => {
                 if self.worker.is_current_gen(worker_gen) {
                     self.last_worker_error = Some((worker_gen, message.clone()));
-                    if let Some(pid) = self.active_video_peer {
+                    let may_recover = (self.worker.mode() == ShareMode::Sharing
+                        && self.active_tx_frames_sent == 0
+                        && (self
+                            .pending_fps_switch
+                            .is_some_and(|p| p.worker_gen == worker_gen)
+                            || self.worker.active_choice().is_some_and(|c| c.tx_hw)))
+                        || (self.worker.mode() == ShareMode::Viewing
+                            && self.active_rx_frames_decoded == 0
+                            && self.worker.active_choice().is_some_and(|c| c.rx_hw));
+                    if may_recover {
+                        tracing::warn!("video worker startup error (may recover): {message}");
+                    } else if let Some(pid) = self.active_video_peer {
                         self.push_notice_for_peer(
                             pid,
                             NoticeLevel::Error,
@@ -810,6 +821,13 @@ impl App {
                     self.worker_stats = None;
                     self.reset_worker_progress();
                     self.worker.stop().await;
+                    let deferred_err = (was_sharing
+                        && tx_frames == 0
+                        && (pending_fps.is_some() || active_choice.is_some_and(|c| c.tx_hw)))
+                        || (!was_sharing
+                            && rx_frames == 0
+                            && active_choice.is_some_and(|c| c.rx_hw));
+                    let had_pending_fps = pending_fps.is_some();
                     if was_sharing {
                         let fell_back = if let Some(pending) = pending_fps
                             && tx_frames == 0
@@ -831,8 +849,27 @@ impl App {
                         } else {
                             false
                         };
-                        if !fell_back && let Some(peer_id) = video_peer {
-                            let _ = self.p2p.send_stop_share(peer_id);
+                        if !fell_back {
+                            if deferred_err
+                                && !had_pending_fps
+                                && let Some(msg) = last_err
+                            {
+                                if let Some(pid) = video_peer {
+                                    self.push_notice_for_peer(
+                                        pid,
+                                        NoticeLevel::Error,
+                                        format!("Video worker: {msg}"),
+                                    );
+                                } else {
+                                    self.push_notice(
+                                        NoticeLevel::Error,
+                                        format!("Video worker: {msg}"),
+                                    );
+                                }
+                            }
+                            if let Some(peer_id) = video_peer {
+                                let _ = self.p2p.send_stop_share(peer_id);
+                            }
                         }
                     } else if let Some(peer_id) = video_peer {
                         let fell_back = if let Some(failed_choice) = active_choice
@@ -846,11 +883,19 @@ impl App {
                         } else {
                             false
                         };
-                        if !fell_back
-                            && let Some(c) = self.contacts.get_mut(&peer_id)
-                            && let Some(share) = c.peer_share.as_mut()
-                        {
-                            share.viewer_open = false;
+                        if !fell_back {
+                            if deferred_err && let Some(msg) = last_err {
+                                self.push_notice_for_peer(
+                                    peer_id,
+                                    NoticeLevel::Error,
+                                    format!("Video worker: {msg}"),
+                                );
+                            }
+                            if let Some(c) = self.contacts.get_mut(&peer_id)
+                                && let Some(share) = c.peer_share.as_mut()
+                            {
+                                share.viewer_open = false;
+                            }
                         }
                     }
                 }

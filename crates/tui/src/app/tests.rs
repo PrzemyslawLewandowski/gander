@@ -1768,7 +1768,11 @@ async fn failed_fps_switch_reverts_session_fps_without_blacklisting_hw_encoder()
         prev_effective_fps: 30,
         target_fps: 120,
     });
-    app.last_worker_error = Some((cur_gen, "encoder rejected 120/1".into()));
+    app.handle_worker_event(WorkerEvent::Error {
+        worker_gen: cur_gen,
+        message: "GStreamer error: stream error: target not found (../pipewire/src/gst/gstpipewiresrc.c(933): on_state_changed (): /GstPipeline:pipeline2/GstPipeWireSrc:pwsrc)".into(),
+    })
+    .await;
 
     // First frame clears pending_fps_switch only for matching gen.
     app.handle_worker_event(WorkerEvent::CapturedFrame {
@@ -1780,7 +1784,8 @@ async fn failed_fps_switch_reverts_session_fps_without_blacklisting_hw_encoder()
     .await;
     assert!(app.pending_fps_switch.is_some());
 
-    // Worker exiting before frame #1 reverts session_fps and must NOT blacklist HEVC.
+    // Worker exiting before frame #1 reverts session_fps, must NOT blacklist HEVC,
+    // and emits one clean warning notice with zero red Error notices or raw GStreamer paths.
     app.handle_worker_event(WorkerEvent::Exited {
         worker_gen: cur_gen,
     })
@@ -1791,6 +1796,33 @@ async fn failed_fps_switch_reverts_session_fps_without_blacklisting_hw_encoder()
         app.runtime_failed_hw_encoders.is_empty(),
         "failed /fps switch must not blacklist HW encoders: {:?}",
         app.runtime_failed_hw_encoders
+    );
+    let notices: Vec<_> = app.contacts[&alice]
+        .timeline
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItem::Notice { level, text, .. } if *level != NoticeLevel::Info => {
+                Some((*level, text.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "expected exactly one concise notice: {notices:?}");
+    let (level, text) = notices[0];
+    assert!(
+        !text.contains("gstpipewiresrc") && !text.contains("GstPipeline") && !text.contains("Video worker:"),
+        "notice leaked raw GStreamer error: {text}"
+    );
+    assert!(
+        matches!(
+            (level, text),
+            (NoticeLevel::Warning, "Couldn't switch to 120 fps; reverted to 30 fps.")
+                | (
+                    NoticeLevel::Error,
+                    "Couldn't switch to 120 fps or revert to 30 fps; stopped sharing."
+                )
+        ),
+        "unexpected rollback notice: {level:?} {text:?}"
     );
 
     app.worker.stop().await;
