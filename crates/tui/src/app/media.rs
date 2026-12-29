@@ -108,6 +108,17 @@ impl App {
         self.set_active_scroll_from_bottom(0);
     }
 
+    pub(super) fn negotiated_tx_hevc_profile(&self, peer_id: EndpointId) -> Option<HevcProfile> {
+        let remote = &self.contacts.get(&peer_id)?.remote_caps;
+        let local_effective = self
+            .local_caps
+            .without_hw_encoders(&self.runtime_failed_hw_encoders);
+        let remote_effective = remote.without_hw_decoders(
+            &self.contacts.get(&peer_id)?.peer_failed_hw_decoders,
+        );
+        negotiate_hevc_profile(&local_effective, &remote_effective)
+    }
+
     pub(super) fn effective_tx_fps(&self, choice: CodecChoice) -> u32 {
         self.session_fps.unwrap_or(if choice.tx_hw {
             self.config.video.fps
@@ -174,6 +185,7 @@ impl App {
                 return false;
             }
             let next_fps = self.effective_tx_fps(next_codec);
+            let hevc_profile = self.negotiated_tx_hevc_profile(peer_id);
             let conn_state = self
                 .contacts
                 .get(&peer_id)
@@ -191,6 +203,7 @@ impl App {
                     &self.config.video,
                     path,
                     self.session_quality,
+                    hevc_profile,
                 )
                 .await
             {
@@ -366,6 +379,7 @@ impl App {
                 &self.config.video,
                 TransportPath::from(conn_state),
                 QualityPreset::Auto,
+                None,
             )
             .await
         {
@@ -470,6 +484,7 @@ impl App {
                 &self.config.video,
                 TransportPath::from(conn_state),
                 QualityPreset::Auto,
+                None,
             )
             .await
         {
@@ -698,6 +713,7 @@ impl App {
         self.worker_stats = None;
         self.reset_worker_progress();
         let path = TransportPath::from(conn_state);
+        let hevc_profile = self.negotiated_tx_hevc_profile(video_peer);
         match self
             .worker
             .start(
@@ -707,6 +723,7 @@ impl App {
                 &self.config.video,
                 path,
                 self.session_quality,
+                hevc_profile,
             )
             .await
         {
@@ -759,6 +776,7 @@ impl App {
                 .and_then(|c| c.codecs.tx.map(|tx| (tx, c.conn_state)))
         {
             let fps = self.effective_tx_fps(tx_codec);
+            let hevc_profile = self.negotiated_tx_hevc_profile(video_peer);
             self.tx_stream_info = None;
             self.worker_stats = None;
             self.reset_worker_progress();
@@ -771,6 +789,7 @@ impl App {
                     &self.config.video,
                     TransportPath::from(conn_state),
                     self.session_quality,
+                    hevc_profile,
                 )
                 .await
             {

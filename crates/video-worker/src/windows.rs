@@ -1,7 +1,8 @@
 use crate::common::{
     AdaptiveBitrateController, PipelineTelemetry, TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode,
     attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
-    get_appsrc, parser_element, run_ipc_pipeline_loop_with_telemetry, set_bool_prop_if_matching,
+    get_appsrc, parser_element, preferred_tx_raw_format, run_ipc_pipeline_loop_with_telemetry,
+    set_bool_prop_if_matching,
     set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element,
 };
 use crate::probe::{
@@ -64,12 +65,20 @@ fn format_win_hw_tx_pipeline(
     has_d3d11convert: bool,
     has_d3d12download: bool,
     has_d3d11download: bool,
+    raw_format: Option<&str>,
 ) -> String {
     if cap_src == "d3d12screencapturesrc" && enc.starts_with("d3d12") && has_d3d12convert {
-        let scale_caps = if max_height > 0 {
-            format!("video/x-raw(memory:D3D12Memory),height=[1,{max_height}],pixel-aspect-ratio=1/1 ! ")
-        } else {
+        let mut fields = Vec::new();
+        if let Some(fmt) = raw_format {
+            fields.push(format!("format={fmt}"));
+        }
+        if max_height > 0 {
+            fields.push(format!("height=[1,{max_height}],pixel-aspect-ratio=1/1"));
+        }
+        let scale_caps = if fields.is_empty() {
             String::new()
+        } else {
+            format!("video/x-raw(memory:D3D12Memory),{} ! ", fields.join(","))
         };
         format!(
             "{cap_src} name=capsrc ! video/x-raw(memory:D3D12Memory),framerate={fps}/1 ! \
@@ -80,12 +89,13 @@ fn format_win_hw_tx_pipeline(
         && win_encoder_uses_d3d11_zero_copy(enc)
         && has_d3d11convert
     {
+        let fmt = raw_format.unwrap_or("NV12");
         let nv12_caps = if max_height > 0 {
             format!(
-                "video/x-raw(memory:D3D11Memory),format=NV12,height=[1,{max_height}],pixel-aspect-ratio=1/1"
+                "video/x-raw(memory:D3D11Memory),format={fmt},height=[1,{max_height}],pixel-aspect-ratio=1/1"
             )
         } else {
-            "video/x-raw(memory:D3D11Memory),format=NV12".to_string()
+            format!("video/x-raw(memory:D3D11Memory),format={fmt}")
         };
         format!(
             "{cap_src} name=capsrc ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 ! \
@@ -106,9 +116,13 @@ fn format_win_hw_tx_pipeline(
         } else {
             String::new()
         };
+        let fmt_caps = match raw_format {
+            Some(fmt) => format!("video/x-raw,format={fmt} ! "),
+            None => String::new(),
+        };
         format!(
             "{cap_src} name=capsrc ! {download} ! video/x-raw,framerate={fps}/1 ! \
-             {scale}videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
+             {scale}videoconvert ! {fmt_caps}{TX_PRE_ENC_QUEUE} ! {enc} name=enc ! {parse} name=parse ! \
              appsink name=sink sync=false drop=true max-buffers=4"
         )
     }
@@ -159,6 +173,7 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
         } else {
             args.max_height
         };
+        let raw_format = preferred_tx_raw_format(args.choice.codec, args.hevc_profile);
         Ok(format_win_hw_tx_pipeline(
             cap_src,
             enc,
@@ -169,6 +184,7 @@ fn build_tx_pipeline_str(args: &WorkerArgs) -> Result<String> {
             has_element("d3d11convert"),
             has_element("d3d12download"),
             has_element("d3d11download"),
+            raw_format,
         ))
     } else {
         let cap_src = pick_win_capture_src_for_encoder(None).ok_or_else(|| {
@@ -550,6 +566,7 @@ mod tests {
                 true,
                 true,
                 true,
+                None,
             );
             assert!(native.contains("d3d11screencapturesrc name=capsrc"));
             assert!(native.contains("video/x-raw(memory:D3D11Memory),framerate=60/1"));
@@ -570,6 +587,7 @@ mod tests {
                 true,
                 true,
                 true,
+                Some("NV12"),
             );
             assert!(downscale.contains(
                 "d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
@@ -591,6 +609,7 @@ mod tests {
             true,
             true,
             true,
+            None,
         );
         assert!(native.contains("d3d12screencapturesrc name=capsrc"));
         assert!(native.contains("video/x-raw(memory:D3D12Memory),framerate=60/1"));
@@ -608,9 +627,10 @@ mod tests {
             true,
             true,
             true,
+            Some("NV12"),
         );
         assert!(downscale.contains(
-            "d3d12convert ! video/x-raw(memory:D3D12Memory),height=[1,1080],pixel-aspect-ratio=1/1 !"
+            "d3d12convert ! video/x-raw(memory:D3D12Memory),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
         ));
         assert!(downscale.contains(TX_PRE_ENC_QUEUE));
         assert!(!downscale.contains("videoscale"));
@@ -628,6 +648,7 @@ mod tests {
             true,
             true,
             true,
+            None,
         );
         assert!(native.contains("d3d12download"));
         assert!(native.contains("videoconvert"));
@@ -646,10 +667,11 @@ mod tests {
             true,
             true,
             true,
+            Some("NV12"),
         );
         assert!(downscale.contains("d3d12download"));
         assert!(downscale.contains(
-            "videoscale ! video/x-raw,height=[1,1080],pixel-aspect-ratio=1/1 ! videoconvert"
+            "videoscale ! video/x-raw,height=[1,1080],pixel-aspect-ratio=1/1 ! videoconvert ! video/x-raw,format=NV12 !"
         ));
         assert!(downscale.contains("mfh265enc name=enc"));
     }

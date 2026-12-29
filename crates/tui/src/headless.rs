@@ -57,6 +57,7 @@ pub async fn run_headless(paths: AppPaths, opts: HeadlessOptions) -> Result<()> 
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
 
     let (p2p, mut net_rx) = P2pNode::spawn(P2pConfig {

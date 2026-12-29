@@ -128,24 +128,28 @@ fn directional_codec_negotiation_hw_and_sw_fallback() {
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let mac_m3 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let mac_m1 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let sw_only = Capabilities {
         hw_encoders: vec![],
         hw_decoders: vec![],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
 
     let cfg = VideoConfig::default();
@@ -200,24 +204,28 @@ fn asymmetric_codec_negotiation_matrix_candidates_and_stripping() {
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let sw_only = Capabilities {
         hw_encoders: vec![],
         hw_decoders: vec![],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let av1_hevc_hw_only = Capabilities {
         hw_encoders: vec![Codec::Av1, Codec::Hevc],
         hw_decoders: vec![Codec::Av1, Codec::Hevc],
         sw_encoders: vec![],
         sw_decoders: vec![],
+        ..Default::default()
     };
     let av1_hevc_sw_only = Capabilities {
         hw_encoders: vec![],
         hw_decoders: vec![],
         sw_encoders: vec![Codec::Av1, Codec::Hevc],
         sw_decoders: vec![Codec::Av1, Codec::Hevc],
+        ..Default::default()
     };
 
     let cfg = VideoConfig::default();
@@ -314,6 +322,7 @@ fn asymmetric_codec_negotiation_matrix_candidates_and_stripping() {
         hw_decoders: vec![Codec::H264],
         sw_encoders: vec![],
         sw_decoders: vec![],
+        ..Default::default()
     };
     assert_eq!(
         negotiate(
@@ -507,6 +516,7 @@ async fn protocol_and_ipc_framing_roundtrips() {
                 hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
                 sw_encoders: vec![Codec::H264],
                 sw_decoders: vec![Codec::H264],
+                ..Default::default()
             },
             display_name: Some("alice".into()),
             invite_token: Some("0123456789abcdef0123456789abcdef".into()),

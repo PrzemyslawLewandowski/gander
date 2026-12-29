@@ -216,6 +216,7 @@ impl App {
                 self.worker_stats = None;
                 self.reset_worker_progress();
                 let path = TransportPath::from(conn_state);
+                let hevc_profile = self.negotiated_tx_hevc_profile(peer_id);
                 match self
                     .worker
                     .start(
@@ -225,6 +226,7 @@ impl App {
                         &self.config.video,
                         path,
                         self.session_quality,
+                        hevc_profile,
                     )
                     .await
                 {
@@ -335,6 +337,7 @@ impl App {
                             &self.config.video,
                             TransportPath::from(conn_state),
                             QualityPreset::Auto,
+                            None,
                         )
                         .await
                     {
@@ -404,6 +407,7 @@ impl App {
                     && Some(next_codec) != self.worker.active_choice()
                 {
                     let next_fps = self.effective_tx_fps(next_codec);
+                    let hevc_profile = self.negotiated_tx_hevc_profile(peer_id);
                     let conn_state = self
                         .contacts
                         .get(&peer_id)
@@ -420,6 +424,7 @@ impl App {
                             &self.config.video,
                             TransportPath::from(conn_state),
                             self.session_quality,
+                            hevc_profile,
                         )
                         .await
                     {

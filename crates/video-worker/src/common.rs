@@ -4,7 +4,7 @@ use bytes::Bytes;
 use gander_core::bitrate::{
     BitrateInput, BitratePlan, QualityPreset, TransportPath, compute_bitrate, gop_size_for_fps,
 };
-use gander_core::codec::{Codec, CodecChoice};
+use gander_core::codec::{Codec, CodecChoice, HevcProfile};
 use gander_core::ipc::{IpcMessage, IpcReader, StreamInfo, WorkerStats, write_ipc_msg};
 use gander_core::protocol::FRAME_FLAG_KEYFRAME;
 use gstreamer as gst;
@@ -51,6 +51,26 @@ pub struct WorkerArgs {
     pub quality: QualityPreset,
     pub max_height: u32,
     pub threads: u32,
+    /// Negotiated HEVC profile for HW TX encoding (defaults to `Main` / 4:2:0 when unset).
+    pub hevc_profile: Option<HevcProfile>,
+}
+
+/// Preferred raw pixel format before a HW encoder for a given codec + negotiated HEVC profile.
+/// Returns `Some("NV12")` for `main`, `Some("P010_10LE")` for `main-10`, or `None` when 4:4:4
+/// (`main-444` / `main-444-10`) or non-HEVC codecs are unconstrained.
+pub fn preferred_tx_raw_format(
+    codec: Codec,
+    hevc_profile: Option<HevcProfile>,
+) -> Option<&'static str> {
+    if codec == Codec::Hevc {
+        match hevc_profile.unwrap_or(HevcProfile::Main) {
+            HevcProfile::Main => Some("NV12"),
+            HevcProfile::Main10 => Some("P010_10LE"),
+            HevcProfile::Main444 | HevcProfile::Main444_10 => None,
+        }
+    } else {
+        None
+    }
 }
 
 pub const TX_PRE_ENC_QUEUE: &str =
@@ -749,7 +769,63 @@ fn buffer_pts_ns(info: &gst::PadProbeInfo<'_>) -> Option<u64> {
     }
 }
 
-/// Attach TX pipeline pad probes on capture source (`pwsrc`/`capsrc`) and encoder (`enc`).
+fn attach_caps_log_probe(pad: &gst::Pad, label: &'static str) {
+    let last_caps = std::sync::Mutex::new(None::<String>);
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::PadProbeData::Event(ev)) = info.data.as_ref()
+            && let gst::EventView::Caps(caps_ev) = ev.view()
+        {
+            let rendered = caps_ev.caps().to_string();
+            let should_log = match last_caps.lock() {
+                Ok(mut guard) => {
+                    if guard.as_deref() == Some(rendered.as_str()) {
+                        false
+                    } else {
+                        *guard = Some(rendered.clone());
+                        true
+                    }
+                }
+                Err(_) => false,
+            };
+            if should_log {
+                tracing::info!("{label} caps: {rendered}");
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+fn log_pipeline_caps(pipeline: &gst::Pipeline) {
+    let mut parts = Vec::new();
+    for (el_name, pad_name) in [
+        ("src", "src"),
+        ("pwsrc", "src"),
+        ("capsrc", "src"),
+        ("parse", "sink"),
+        ("parse", "src"),
+        ("enc", "sink"),
+        ("enc", "src"),
+        ("dec", "sink"),
+        ("dec", "src"),
+        ("vsink", "sink"),
+        ("sink", "sink"),
+    ] {
+        if let Some(el) = pipeline.by_name(el_name)
+            && let Some(pad) = el.static_pad(pad_name)
+        {
+            let caps_str = pad
+                .current_caps()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "<none>".to_string());
+            parts.push(format!("{el_name}.{pad_name}={caps_str}"));
+        }
+    }
+    if !parts.is_empty() {
+        tracing::warn!("pipeline pad caps at error: {}", parts.join(" | "));
+    }
+}
+
+/// Attach TX pipeline pad probes on capture source (`pwsrc`/`capsrc`), encoder (`enc`), and parser (`parse`).
 pub fn attach_tx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTelemetry>) {
     if let Some(cap) = pipeline
         .by_name("pwsrc")
@@ -762,6 +838,7 @@ pub fn attach_tx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTeleme
                 t.record_gap();
                 gst::PadProbeReturn::Ok
             });
+            attach_caps_log_probe(&pad, "TX capture.src");
         } else {
             tracing::debug!("TX probe: capture element `{}` missing `src` pad", cap.name());
         }
@@ -777,6 +854,7 @@ pub fn attach_tx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTeleme
                 t.record_codec_in(buffer_pts_ns(info));
                 gst::PadProbeReturn::Ok
             });
+            attach_caps_log_probe(&pad, "TX enc.sink");
         } else {
             tracing::debug!("TX probe: `enc` missing `sink` pad");
         }
@@ -788,16 +866,35 @@ pub fn attach_tx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTeleme
                 t.record_codec_out(buffer_pts_ns(info));
                 gst::PadProbeReturn::Ok
             });
+            attach_caps_log_probe(&pad, "TX enc.src");
         } else {
             tracing::debug!("TX probe: `enc` missing `src` pad");
         }
     } else {
         tracing::debug!("TX probe: `enc` element not found");
     }
+
+    if let Some(parse) = pipeline.by_name("parse")
+        && let Some(pad) = parse.static_pad("src")
+    {
+        attach_caps_log_probe(&pad, "TX parse.src");
+    }
 }
 
-/// Attach RX pipeline pad probes on decoder (`dec`).
+/// Attach RX pipeline pad probes on source (`src`), parser (`parse`), and decoder (`dec`).
 pub fn attach_rx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTelemetry>) {
+    if let Some(src) = pipeline.by_name("src")
+        && let Some(pad) = src.static_pad("src")
+    {
+        attach_caps_log_probe(&pad, "RX src.src");
+    }
+
+    if let Some(parse) = pipeline.by_name("parse")
+        && let Some(pad) = parse.static_pad("src")
+    {
+        attach_caps_log_probe(&pad, "RX parse.src");
+    }
+
     if let Some(dec) = pipeline.by_name("dec") {
         if let Some(pad) = dec.static_pad("sink") {
             let t = Arc::clone(telemetry);
@@ -806,6 +903,7 @@ pub fn attach_rx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTeleme
                 t.record_codec_in(buffer_pts_ns(info));
                 gst::PadProbeReturn::Ok
             });
+            attach_caps_log_probe(&pad, "RX dec.sink");
         } else {
             tracing::debug!("RX probe: `dec` missing `sink` pad");
         }
@@ -818,6 +916,7 @@ pub fn attach_rx_probes(pipeline: &gst::Pipeline, telemetry: &Arc<PipelineTeleme
                 t.record_gap();
                 gst::PadProbeReturn::Ok
             });
+            attach_caps_log_probe(&pad, "RX dec.src");
         } else {
             tracing::debug!("RX probe: `dec` missing `src` pad");
         }
@@ -1063,6 +1162,7 @@ where
     };
 
     let (bus_err_tx, mut bus_err_rx) = mpsc::unbounded_channel::<String>();
+    let bus_pipeline_weak = pipeline.downgrade();
     std::thread::spawn(move || {
         while let Some(msg) = bus.timed_pop(gst::ClockTime::NONE) {
             use gst::MessageView;
@@ -1072,6 +1172,9 @@ where
                     break;
                 }
                 MessageView::Error(err) => {
+                    if let Some(p) = bus_pipeline_weak.upgrade() {
+                        log_pipeline_caps(&p);
+                    }
                     let _ = bus_err_tx.send(format!(
                         "GStreamer error: {} ({})",
                         err.error(),

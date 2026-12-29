@@ -2,8 +2,8 @@ use crate::common::{
     AdaptiveBitrateController, PipelineRunOpts, PipelineStopReason, PipelineTelemetry,
     TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode, attach_appsink_counted_telemetry,
     attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
-    get_appsrc, parser_element, run_ipc_pipeline_loop_with_telemetry, run_pipeline_on_ipc,
-    set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element,
+    get_appsrc, parser_element, preferred_tx_raw_format, run_ipc_pipeline_loop_with_telemetry,
+    run_pipeline_on_ipc, set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element,
 };
 use crate::probe::{has_element, pick_linux_hw_decoder, pick_linux_hw_encoder};
 use anyhow::{Context, Result, bail};
@@ -66,6 +66,7 @@ async fn sleep_or_stop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_linux_hw_tx_pipeline(
     fd: i32,
     node_id: u32,
@@ -74,29 +75,43 @@ fn format_linux_hw_tx_pipeline(
     fps: u32,
     max_height: u32,
     has_cuda_convertscale: bool,
+    raw_format: Option<&str>,
 ) -> String {
     let pre_enc = if enc.starts_with("va") {
+        let mut fields = Vec::new();
+        if let Some(fmt) = raw_format {
+            fields.push(format!("format={fmt}"));
+        }
         if max_height > 0 {
-            format!(
-                "vapostproc ! video/x-raw(ANY),height=[1,{max_height}],pixel-aspect-ratio=1/1"
-            )
-        } else {
+            fields.push(format!("height=[1,{max_height}],pixel-aspect-ratio=1/1"));
+        }
+        if fields.is_empty() {
             "vapostproc".to_string()
+        } else {
+            format!("vapostproc ! video/x-raw(ANY),{}", fields.join(","))
         }
     } else if has_cuda_convertscale {
+        let fmt = raw_format.unwrap_or("NV12");
         if max_height > 0 {
             format!(
-                "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,height=[1,{max_height}],pixel-aspect-ratio=1/1"
+                "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format={fmt},height=[1,{max_height}],pixel-aspect-ratio=1/1"
             )
         } else {
-            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12".to_string()
+            format!("cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format={fmt}")
         }
-    } else if max_height > 0 {
-        format!(
-            "videoscale ! video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1 ! videoconvert"
-        )
     } else {
-        "videoconvert".to_string()
+        let base = if max_height > 0 {
+            format!(
+                "videoscale ! video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1 ! videoconvert"
+            )
+        } else {
+            "videoconvert".to_string()
+        };
+        if let Some(fmt) = raw_format {
+            format!("{base} ! video/x-raw,format={fmt}")
+        } else {
+            base
+        }
     };
 
     format!(
@@ -285,6 +300,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                 };
                 let has_cuda_convertscale =
                     has_element("cudaupload") && has_element("cudaconvertscale");
+                let raw_format = preferred_tx_raw_format(args.choice.codec, args.hevc_profile);
                 format_linux_hw_tx_pipeline(
                     pw_fd.as_raw_fd(),
                     node_id,
@@ -293,6 +309,7 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                     args.fps,
                     effective_max_height,
                     has_cuda_convertscale,
+                    raw_format,
                 )
             } else {
                 let initial_plan = compute_bitrate(BitrateInput {
@@ -633,35 +650,60 @@ mod tests {
 
     #[test]
     fn hw_tx_pipeline_formats_vaapi_and_nvidia_paths() {
-        let va_native = format_linux_hw_tx_pipeline(7, 42, "vah264enc", "h264parse", 60, 0, true);
+        let va_native =
+            format_linux_hw_tx_pipeline(7, 42, "vah264enc", "h264parse", 60, 0, true, None);
         assert!(va_native.contains("vapostproc ! queue max-size-buffers=2"));
         assert!(!va_native.contains("height=[1,"));
 
         let va_downscale =
-            format_linux_hw_tx_pipeline(7, 42, "vah265enc", "h265parse", 60, 1080, true);
-        assert!(
-            va_downscale
-                .contains("vapostproc ! video/x-raw(ANY),height=[1,1080],pixel-aspect-ratio=1/1 !")
-        );
+            format_linux_hw_tx_pipeline(7, 42, "vah265enc", "h265parse", 60, 1080, true, Some("NV12"));
+        assert!(va_downscale.contains(
+            "vapostproc ! video/x-raw(ANY),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
+        ));
+
+        let va_444 =
+            format_linux_hw_tx_pipeline(7, 42, "vah265enc", "h265parse", 60, 0, true, None);
+        assert!(va_444.contains("vapostproc ! queue max-size-buffers=2"));
+        assert!(!va_444.contains("format=NV12"));
 
         let nv_cuda_native =
-            format_linux_hw_tx_pipeline(7, 42, "nvh264enc", "h264parse", 60, 0, true);
+            format_linux_hw_tx_pipeline(7, 42, "nvh264enc", "h264parse", 60, 0, true, None);
         assert!(nv_cuda_native.contains(
             "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12 !"
         ));
         assert!(!nv_cuda_native.contains("height=[1,"));
 
-        let nv_cuda_downscale =
-            format_linux_hw_tx_pipeline(7, 42, "nvautogpuh265enc", "h265parse", 60, 1080, true);
+        let nv_cuda_downscale = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "nvautogpuh265enc",
+            "h265parse",
+            60,
+            1080,
+            true,
+            Some("NV12"),
+        );
         assert!(nv_cuda_downscale.contains(
             "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
         ));
 
         let nv_cpu_fallback =
-            format_linux_hw_tx_pipeline(7, 42, "nvh264enc", "h264parse", 30, 1080, false);
+            format_linux_hw_tx_pipeline(7, 42, "nvh264enc", "h264parse", 30, 1080, false, None);
         assert!(nv_cpu_fallback.contains(
             "videoscale ! video/x-raw,height=[1,1080],pixel-aspect-ratio=1/1 ! videoconvert !"
         ));
         assert!(!nv_cpu_fallback.contains("cudaupload"));
+
+        let nv_cpu_hevc_main = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "nvh265enc",
+            "h265parse",
+            30,
+            0,
+            false,
+            Some("NV12"),
+        );
+        assert!(nv_cpu_hevc_main.contains("videoconvert ! video/x-raw,format=NV12 !"));
     }
 }

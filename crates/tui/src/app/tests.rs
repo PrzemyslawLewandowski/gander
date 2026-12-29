@@ -815,6 +815,7 @@ async fn renegotiate_peer_codecs_steps_down_across_hw_failures() {
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
     app.contacts.get_mut(&peer_id).unwrap().remote_caps = Capabilities {
@@ -822,6 +823,7 @@ async fn renegotiate_peer_codecs_steps_down_across_hw_failures() {
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
 
     let c0 = app.renegotiate_peer_codecs(peer_id);
@@ -894,6 +896,7 @@ async fn session_ready_preserves_remote_caps_and_excludes_prior_local_hw_failure
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     app.runtime_failed_hw_encoders.push(Codec::Hevc);
 
@@ -903,6 +906,7 @@ async fn session_ready_preserves_remote_caps_and_excludes_prior_local_hw_failure
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
 
     app.handle_net_event(NetEvent::SessionReady {
@@ -936,6 +940,7 @@ async fn peer_rx_codec_failed_records_failed_decoder_and_renegotiates() {
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let peer_id = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
     let remote_caps = Capabilities {
@@ -943,6 +948,7 @@ async fn peer_rx_codec_failed_records_failed_decoder_and_renegotiates() {
         hw_decoders: vec![Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     app.handle_net_event(NetEvent::SessionReady {
         peer_id,

@@ -11,7 +11,7 @@ mod windows;
 use anyhow::{Context, Result, bail};
 use common::{WorkerArgs, WorkerMode};
 use gander_core::bitrate::{QualityPreset, TransportPath};
-use gander_core::codec::{Codec, CodecChoice};
+use gander_core::codec::{Codec, CodecChoice, HevcProfile};
 use gander_core::paths::AppPaths;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -139,6 +139,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
     let mut quality = QualityPreset::Auto;
     let mut max_height: Option<u32> = None;
     let mut threads: u32 = 2;
+    let mut hevc_profile: Option<HevcProfile> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -169,6 +170,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
             "--quality" => quality = QualityPreset::from_str(next)?,
             "--max-height" => max_height = Some(next.parse().context("invalid --max-height")?),
             "--threads" => threads = next.parse().context("invalid --threads")?,
+            "--hevc-profile" => hevc_profile = Some(HevcProfile::from_str(next)?),
             other => bail!("unknown argument '{other}'"),
         }
         i += 2;
@@ -187,6 +189,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
         quality,
         max_height,
         threads,
+        hevc_profile,
     })
 }
 

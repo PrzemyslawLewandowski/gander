@@ -41,7 +41,8 @@ use gander_core::bitrate::{
     BitrateInput, MAX_USER_FPS, MIN_USER_FPS, QualityPreset, TransportPath, compute_bitrate,
 };
 use gander_core::codec::{
-    Capabilities, Codec, CodecChoice, NegotiatedCodecs, missing_hw_warning, negotiate,
+    Capabilities, Codec, CodecChoice, HevcProfile, NegotiatedCodecs, missing_hw_warning, negotiate,
+    negotiate_hevc_profile,
 };
 use gander_core::config::{AppConfig, ThemeName, load_or_create_secret_key};
 use gander_core::control_ipc::{ControlIpcRequest, ControlIpcServer};

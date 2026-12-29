@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use gander_core::bitrate::{QualityPreset, TransportPath};
-use gander_core::codec::{Capabilities, CodecChoice};
+use gander_core::codec::{Capabilities, Codec, CodecChoice, HevcProfile};
 use gander_core::config::VideoConfig;
 use gander_core::ipc::{IpcMessage, StreamInfo, WorkerStats, read_ipc_msg, write_ipc_msg};
 use gander_core::paths::AppPaths;
@@ -200,6 +200,7 @@ impl VideoWorkerManager {
 
     /// Spawn `gander-video-worker` in TX or RX mode, automatically stopping any existing worker
     /// first (enforcing one-way screen-sharing takeover semantics).
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &mut self,
         mode: ShareMode,
@@ -208,6 +209,7 @@ impl VideoWorkerManager {
         video_cfg: &VideoConfig,
         path: TransportPath,
         quality: QualityPreset,
+        hevc_profile: Option<HevcProfile>,
     ) -> Result<()> {
         if mode == ShareMode::Idle {
             self.stop().await;
@@ -310,6 +312,11 @@ impl VideoWorkerManager {
             .stdout(Stdio::null())
             .stderr(worker_stderr)
             .kill_on_drop(true);
+        if mode == ShareMode::Sharing && choice.codec == Codec::Hevc && choice.tx_hw {
+            let profile = hevc_profile.unwrap_or(HevcProfile::Main);
+            cmd.args(["--hevc-profile", profile.as_str()]);
+            tracing::info!("negotiated HEVC TX profile: {profile}");
+        }
         apply_worker_env(&mut cmd);
         let child = match cmd.spawn() {
             Ok(c) => c,

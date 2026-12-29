@@ -1,7 +1,8 @@
 use crate::common::{
     AdaptiveBitrateController, PipelineTelemetry, TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode,
     attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
-    get_appsrc, parser_element, run_ipc_pipeline_loop_with_telemetry, set_i32_prop_if_matching,
+    get_appsrc, parser_element, preferred_tx_raw_format, run_ipc_pipeline_loop_with_telemetry,
+    set_i32_prop_if_matching,
     sw_decoder_element, sw_encoder_element,
 };
 use anyhow::{Result, bail};
@@ -34,15 +35,25 @@ pub fn run_macos(args: WorkerArgs) -> Result<()> {
     }
 }
 
-fn format_macos_hw_tx_pipeline(enc: &str, parse: &str, fps: u32, max_height: u32) -> String {
+fn format_macos_hw_tx_pipeline(
+    enc: &str,
+    parse: &str,
+    fps: u32,
+    max_height: u32,
+    raw_format: Option<&str>,
+) -> String {
     let scale = if max_height > 0 {
         format!("videoscale ! video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1 ! ")
     } else {
         String::new()
     };
+    let fmt_caps = match raw_format {
+        Some(fmt) => format!("video/x-raw,format={fmt} ! "),
+        None => String::new(),
+    };
     format!(
         "macosscreencapturesrc name=capsrc ! video/x-raw,framerate={fps}/1 ! \
-         {scale}videoconvert ! {TX_PRE_ENC_QUEUE} ! \
+         {scale}videoconvert ! {fmt_caps}{TX_PRE_ENC_QUEUE} ! \
          {enc} ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=4"
     )
 }
@@ -72,7 +83,8 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
         } else {
             args.max_height
         };
-        format_macos_hw_tx_pipeline(enc, parse, args.fps, effective_max_height)
+        let raw_format = preferred_tx_raw_format(args.choice.codec, args.hevc_profile);
+        format_macos_hw_tx_pipeline(enc, parse, args.fps, effective_max_height, raw_format)
     } else {
         let sw_max_height = if args.max_height > 0 {
             args.max_height

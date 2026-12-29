@@ -100,18 +100,21 @@ async fn multi_peer_concurrent_sessions_outbox_and_call_share_signaling() {
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let caps_mac_m3 = Capabilities {
         hw_encoders: vec![Codec::Hevc, Codec::H264],
         hw_decoders: vec![Codec::Av1, Codec::Hevc, Codec::H264],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
     let caps_sw = Capabilities {
         hw_encoders: vec![],
         hw_decoders: vec![],
         sw_encoders: vec![Codec::H264],
         sw_decoders: vec![Codec::H264],
+        ..Default::default()
     };
 
     // Node A supervises BOTH B and C concurrently on one Endpoint.

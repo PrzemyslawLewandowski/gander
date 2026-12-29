@@ -98,6 +98,67 @@ impl fmt::Display for CodecChoice {
     }
 }
 
+/// HEVC profile / chroma-format & bit-depth tier negotiated between TX and RX.
+///
+/// Ordered by `HEVC_PROFILE_PRIORITY`: when both peers support 8-bit 4:4:4 (`main-444`), prefer
+/// it for crisp screen-shared text; otherwise fall back to universally supported 8-bit 4:2:0
+/// (`main`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HevcProfile {
+    #[serde(rename = "main")]
+    Main,
+    #[serde(rename = "main-10")]
+    Main10,
+    #[serde(rename = "main-444")]
+    Main444,
+    #[serde(rename = "main-444-10")]
+    Main444_10,
+}
+
+/// Priority order when selecting a mutually supported HEVC profile.
+pub const HEVC_PROFILE_PRIORITY: [HevcProfile; 4] = [
+    HevcProfile::Main444,
+    HevcProfile::Main,
+    HevcProfile::Main10,
+    HevcProfile::Main444_10,
+];
+
+impl HevcProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HevcProfile::Main => "main",
+            HevcProfile::Main10 => "main-10",
+            HevcProfile::Main444 => "main-444",
+            HevcProfile::Main444_10 => "main-444-10",
+        }
+    }
+
+    pub fn from_gst_profile(s: &str) -> Option<Self> {
+        match s.trim() {
+            "main" => Some(HevcProfile::Main),
+            "main-10" => Some(HevcProfile::Main10),
+            "main-444" => Some(HevcProfile::Main444),
+            "main-444-10" => Some(HevcProfile::Main444_10),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for HevcProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HevcProfile {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_gst_profile(&s.to_ascii_lowercase())
+            .ok_or_else(|| anyhow::anyhow!("unknown HEVC profile: '{s}'"))
+    }
+}
+
 /// Probed hardware and software GStreamer capabilities exchanged during the handshake.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -109,24 +170,79 @@ pub struct Capabilities {
     pub sw_encoders: Vec<Codec>,
     #[serde(default)]
     pub sw_decoders: Vec<Codec>,
+    /// Supported HEVC HW encoder profiles. Empty defaults to `[Main]` for older `gander/3` peers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hevc_enc_profiles: Vec<HevcProfile>,
+    /// Supported HEVC HW decoder profiles. Empty defaults to `[Main]` for older `gander/3` peers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hevc_dec_profiles: Vec<HevcProfile>,
 }
+
+const DEFAULT_HEVC_PROFILES: [HevcProfile; 1] = [HevcProfile::Main];
 
 impl Capabilities {
     pub fn has_any_hw(&self) -> bool {
         !self.hw_encoders.is_empty() && !self.hw_decoders.is_empty()
     }
 
+    pub fn effective_hevc_enc_profiles(&self) -> &[HevcProfile] {
+        if !self.hw_encoders.contains(&Codec::Hevc) {
+            &[]
+        } else if self.hevc_enc_profiles.is_empty() {
+            &DEFAULT_HEVC_PROFILES
+        } else {
+            &self.hevc_enc_profiles
+        }
+    }
+
+    pub fn effective_hevc_dec_profiles(&self) -> &[HevcProfile] {
+        if !self.hw_decoders.contains(&Codec::Hevc) {
+            &[]
+        } else if self.hevc_dec_profiles.is_empty() {
+            &DEFAULT_HEVC_PROFILES
+        } else {
+            &self.hevc_dec_profiles
+        }
+    }
+
     pub fn without_hw_encoders(&self, failed: &[Codec]) -> Self {
         let mut next = self.clone();
         next.hw_encoders.retain(|c| !failed.contains(c));
+        if failed.contains(&Codec::Hevc) {
+            next.hevc_enc_profiles.clear();
+        }
         next
     }
 
     pub fn without_hw_decoders(&self, failed: &[Codec]) -> Self {
         let mut next = self.clone();
         next.hw_decoders.retain(|c| !failed.contains(c));
+        if failed.contains(&Codec::Hevc) {
+            next.hevc_dec_profiles.clear();
+        }
         next
     }
+}
+
+/// Select the highest-priority mutually supported HEVC profile for `sender -> receiver`.
+/// Returns `None` if either peer lacks HEVC HW support or their profile sets are disjoint.
+pub fn negotiate_hevc_profile(
+    sender: &Capabilities,
+    receiver: &Capabilities,
+) -> Option<HevcProfile> {
+    negotiate_hevc_profile_slices(
+        sender.effective_hevc_enc_profiles(),
+        receiver.effective_hevc_dec_profiles(),
+    )
+}
+
+fn negotiate_hevc_profile_slices(
+    sender_profiles: &[HevcProfile],
+    receiver_profiles: &[HevcProfile],
+) -> Option<HevcProfile> {
+    HEVC_PROFILE_PRIORITY
+        .into_iter()
+        .find(|p| sender_profiles.contains(p) && receiver_profiles.contains(p))
 }
 
 /// Result of directional negotiation (TX and RX negotiated independently).
@@ -161,6 +277,8 @@ pub fn negotiate(
         &local.sw_encoders,
         &remote.hw_decoders,
         &remote.sw_decoders,
+        local.effective_hevc_enc_profiles(),
+        remote.effective_hevc_dec_profiles(),
         video,
     );
     let rx = select_direction(
@@ -168,6 +286,8 @@ pub fn negotiate(
         &remote.sw_encoders,
         &local.hw_decoders,
         &local.sw_decoders,
+        remote.effective_hevc_enc_profiles(),
+        local.effective_hevc_dec_profiles(),
         video,
     );
     NegotiatedCodecs { tx, rx }
@@ -184,27 +304,43 @@ pub fn negotiate_tx_candidates(
         &local.sw_encoders,
         &remote.hw_decoders,
         &remote.sw_decoders,
+        local.effective_hevc_enc_profiles(),
+        remote.effective_hevc_dec_profiles(),
         video,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_direction(
     sender_hw: &[Codec],
     sender_sw: &[Codec],
     receiver_hw: &[Codec],
     receiver_sw: &[Codec],
+    sender_hevc: &[HevcProfile],
+    receiver_hevc: &[HevcProfile],
     video: &VideoConfig,
 ) -> Option<CodecChoice> {
-    select_direction_candidates(sender_hw, sender_sw, receiver_hw, receiver_sw, video)
-        .into_iter()
-        .next()
+    select_direction_candidates(
+        sender_hw,
+        sender_sw,
+        receiver_hw,
+        receiver_sw,
+        sender_hevc,
+        receiver_hevc,
+        video,
+    )
+    .into_iter()
+    .next()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_direction_candidates(
     sender_hw: &[Codec],
     sender_sw: &[Codec],
     receiver_hw: &[Codec],
     receiver_sw: &[Codec],
+    sender_hevc: &[HevcProfile],
+    receiver_hevc: &[HevcProfile],
     video: &VideoConfig,
 ) -> Vec<CodecChoice> {
     match video.force_codec {
@@ -215,7 +351,10 @@ fn select_direction_candidates(
             return Vec::new();
         }
         ForceCodec::Hevc => {
-            if sender_hw.contains(&Codec::Hevc) && receiver_hw.contains(&Codec::Hevc) {
+            if sender_hw.contains(&Codec::Hevc)
+                && receiver_hw.contains(&Codec::Hevc)
+                && negotiate_hevc_profile_slices(sender_hevc, receiver_hevc).is_some()
+            {
                 return vec![CodecChoice::hw(Codec::Hevc)];
             }
             return Vec::new();
@@ -240,6 +379,11 @@ fn select_direction_candidates(
     // Pass 1: Hardware-to-hardware according to strict priority [AV1, HEVC, H264].
     for codec in CODEC_PRIORITY {
         if sender_hw.contains(&codec) && receiver_hw.contains(&codec) {
+            if codec == Codec::Hevc
+                && negotiate_hevc_profile_slices(sender_hevc, receiver_hevc).is_none()
+            {
+                continue;
+            }
             out.push(CodecChoice::hw(codec));
         }
     }
@@ -292,4 +436,71 @@ pub fn missing_hw_warning(caps: &Capabilities) -> Option<String> {
     Some(format!(
         "WARNING: Missing local {missing_part}. {install_hint}{sw_note}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hevc_profile_negotiates_common_tier_and_skips_disjoint_sets() {
+        let sender_444 = Capabilities {
+            hw_encoders: vec![Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::Hevc, Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+            hevc_enc_profiles: vec![HevcProfile::Main444, HevcProfile::Main],
+            hevc_dec_profiles: vec![HevcProfile::Main444, HevcProfile::Main],
+        };
+        let rx_main_only = Capabilities {
+            hw_encoders: vec![Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::Hevc, Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+            hevc_enc_profiles: vec![HevcProfile::Main],
+            hevc_dec_profiles: vec![HevcProfile::Main],
+        };
+        let cfg = VideoConfig::default();
+
+        // Both support 4:4:4 -> pick main-444.
+        assert_eq!(
+            negotiate_hevc_profile(&sender_444, &sender_444),
+            Some(HevcProfile::Main444)
+        );
+        // 4:4:4 sender -> Main-only receiver -> negotiate Main (4:2:0).
+        assert_eq!(
+            negotiate_hevc_profile(&sender_444, &rx_main_only),
+            Some(HevcProfile::Main)
+        );
+        assert_eq!(
+            negotiate(&sender_444, &rx_main_only, &cfg).tx,
+            Some(CodecChoice::hw(Codec::Hevc))
+        );
+
+        // Older peer omits profile fields -> defaults to [Main].
+        let legacy_peer: Capabilities =
+            serde_json::from_str(r#"{"hw_encoders":["hevc","h264"],"hw_decoders":["hevc","h264"]}"#)
+                .unwrap();
+        assert_eq!(legacy_peer.effective_hevc_enc_profiles(), &[HevcProfile::Main]);
+        assert_eq!(legacy_peer.effective_hevc_dec_profiles(), &[HevcProfile::Main]);
+        assert_eq!(
+            negotiate_hevc_profile(&sender_444, &legacy_peer),
+            Some(HevcProfile::Main)
+        );
+
+        // Disjoint HEVC profile sets -> skip HEVC and fall straight to H264-HW.
+        let sender_only_444 = Capabilities {
+            hw_encoders: vec![Codec::Hevc, Codec::H264],
+            hw_decoders: vec![Codec::H264],
+            sw_encoders: vec![Codec::H264],
+            sw_decoders: vec![Codec::H264],
+            hevc_enc_profiles: vec![HevcProfile::Main444],
+            hevc_dec_profiles: Vec::new(),
+        };
+        assert_eq!(negotiate_hevc_profile(&sender_only_444, &rx_main_only), None);
+        assert_eq!(
+            negotiate(&sender_only_444, &rx_main_only, &cfg).tx,
+            Some(CodecChoice::hw(Codec::H264))
+        );
+    }
 }
