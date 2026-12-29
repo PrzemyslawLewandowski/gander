@@ -68,6 +68,7 @@ async fn test_app(tmp: &TempDir) -> App {
         input: TextInputState::with_placeholder("Type message or /command..."),
         theme,
         terminal_focused: true,
+        needs_terminal_restore: false,
         cmd_selected: 0,
         cmd_popup_dismissed: false,
         toast: None,
@@ -1707,6 +1708,35 @@ async fn rx_worker_exit_without_fallback_clears_viewer_open_and_viewport_clamps_
         0,
         "short history must clamp scroll_from_bottom back to 0"
     );
+
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn restore_terminal_event_and_focus_gained_trigger_full_repaint() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+
+    assert!(!app.needs_terminal_restore);
+    app.handle_bg_task_event(BgTaskEvent::RunForegroundMailto {
+        cmd: ForegroundMailtoCmd {
+            program: "aerc".into(),
+            args: vec!["mailto:bob@example.com".into()],
+        },
+        addr: "bob@example.com".into(),
+        copied: true,
+    });
+    assert!(app.needs_terminal_restore);
+
+    // FocusGained while already focused should not force a redundant clear.
+    assert!(app.terminal_focused);
+    assert!(!app.handle_focus_gained());
+
+    // FocusLost -> FocusGained transition should request a full clear/repaint.
+    app.terminal_focused = false;
+    assert!(app.handle_focus_gained());
+    assert!(app.terminal_focused);
+    assert!(!app.handle_focus_gained());
 
     app.p2p.shutdown().await;
 }

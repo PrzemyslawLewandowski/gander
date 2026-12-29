@@ -18,19 +18,23 @@ use crate::modal::{
     DomainFormModal, DomainOptionPicker, FormPurpose, PickerEntry, PickerPurpose, fuzzy_score,
 };
 use crate::platform::{
-    build_invite_snippet, copy_to_clipboard, extract_copy_target, open_mailto,
-    register_url_handler, send_notification_async, unregister_url_handler,
+    ForegroundMailtoCmd, build_invite_snippet, copy_to_clipboard, extract_copy_target,
+    open_mailto, register_url_handler, resolve_terminal_mailto_command, send_notification_async,
+    unregister_url_handler,
 };
 use crate::ui;
 use crate::worker::{ShareMode, VideoWorkerManager, WorkerEvent, probe_capabilities};
 use anyhow::{Context, Result};
+use crossterm::cursor;
 use crossterm::event::{
     DisableFocusChange, EnableFocusChange, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers,
 };
 use crossterm::execute;
+use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode,
 };
 use gander_core::EndpointId;
 use gander_core::bitrate::{
@@ -72,6 +76,13 @@ const VIDEO_RX_QUEUE_CAP: usize = 32;
 pub enum BgTaskEvent {
     Toast(String),
     Notice(NoticeLevel, String),
+    /// Pause gander's TUI, run a `Terminal=true` mail handler (e.g. `aerc`) in the foreground
+    /// with inherited stdio, then restore and repaint gander when it exits.
+    RunForegroundMailto {
+        cmd: ForegroundMailtoCmd,
+        addr: String,
+        copied: bool,
+    },
 }
 
 /// Maximum number of unique unknown peers held in the pending contact requests inbox.
@@ -229,6 +240,7 @@ pub struct App {
     pub input: TextInputState,
     pub theme: Theme,
     pub terminal_focused: bool,
+    pub needs_terminal_restore: bool,
     pub cmd_selected: usize,
     pub cmd_popup_dismissed: bool,
     pub toast: Option<(String, Instant)>,
@@ -731,6 +743,7 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         input: TextInputState::with_placeholder("Type message or /command..."),
         theme,
         terminal_focused: true,
+        needs_terminal_restore: false,
         cmd_selected: 0,
         cmd_popup_dismissed: false,
         toast: None,
@@ -766,7 +779,6 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
     .await;
 
     restore_terminal();
-    let _ = terminal.show_cursor();
     app.worker.stop().await;
     let _ = tokio::time::timeout(Duration::from_millis(400), app.p2p.shutdown()).await;
 
@@ -783,11 +795,23 @@ async fn run_event_loop(
     ctrl_rx: &mut Option<UnboundedReceiver<ControlIpcRequest>>,
     bg_rx: &mut UnboundedReceiver<BgTaskEvent>,
 ) -> Result<()> {
-    let mut term_events = EventStream::new();
+    let mut term_events = Some(EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut dirty = true;
+    let mut needs_clear = false;
+    let mut sigcont = new_sigcont_listener();
 
     loop {
+        if app.needs_terminal_restore {
+            restore_and_clear_terminal(terminal);
+            app.needs_terminal_restore = false;
+            needs_clear = false;
+            dirty = true;
+        } else if needs_clear {
+            let _ = terminal.clear();
+            needs_clear = false;
+            dirty = true;
+        }
         if dirty {
             terminal.draw(|frame| ui::draw(frame, app))?;
             dirty = false;
@@ -797,14 +821,21 @@ async fn run_event_loop(
         }
 
         tokio::select! {
-            maybe_ev = term_events.next() => {
+            maybe_ev = async {
+                match term_events.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 match maybe_ev {
                     Some(Ok(Event::Key(key))) => {
                         app.handle_key(key).await;
                         dirty = true;
                     }
                     Some(Ok(Event::FocusGained)) => {
-                        app.terminal_focused = true;
+                        if app.handle_focus_gained() {
+                            needs_clear = true;
+                        }
                         dirty = true;
                     }
                     Some(Ok(Event::FocusLost)) => {
@@ -820,6 +851,17 @@ async fn run_event_loop(
                     }
                     None => break,
                     _ => {}
+                }
+            }
+            maybe_cont = recv_sigcont(&mut sigcont) => {
+                match maybe_cont {
+                    Some(()) => {
+                        app.needs_terminal_restore = true;
+                        dirty = true;
+                    }
+                    None => {
+                        sigcont = None;
+                    }
                 }
             }
             Some((peer_id, frame)) = video_rx.recv() => {
@@ -857,8 +899,59 @@ async fn run_event_loop(
                 }
             }
             Some(bg_ev) = bg_rx.recv() => {
-                app.handle_bg_task_event(bg_ev);
-                dirty = true;
+                match bg_ev {
+                    BgTaskEvent::RunForegroundMailto { cmd, addr, copied } => {
+                        // Drop EventStream and leave alternate screen/raw mode so the terminal
+                        // mail client (e.g. `aerc`) exclusively owns the tty until it exits.
+                        drop(term_events.take());
+                        restore_terminal();
+                        let run_res = tokio::process::Command::new(&cmd.program)
+                            .args(&cmd.args)
+                            .stdin(std::process::Stdio::inherit())
+                            .stdout(std::process::Stdio::inherit())
+                            .stderr(std::process::Stdio::inherit())
+                            .status()
+                            .await;
+                        restore_and_clear_terminal(terminal);
+                        term_events = Some(EventStream::new());
+                        app.needs_terminal_restore = false;
+                        needs_clear = false;
+                        match run_res {
+                            Ok(status) if status.success() => {
+                                app.set_toast(format!("Closed mail draft for {addr}"));
+                            }
+                            Ok(status) => {
+                                app.push_notice(
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "Mail client `{}` exited with status {status}; invite is in your clipboard.",
+                                        cmd.program
+                                    ),
+                                );
+                                if copied {
+                                    app.set_toast("Invite copied to clipboard");
+                                }
+                            }
+                            Err(e) => {
+                                app.push_notice(
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "Could not open mail client `{}` ({e}); invite is in your clipboard.",
+                                        cmd.program
+                                    ),
+                                );
+                                if copied {
+                                    app.set_toast("Invite copied to clipboard");
+                                }
+                            }
+                        }
+                        dirty = true;
+                    }
+                    other => {
+                        app.handle_bg_task_event(other);
+                        dirty = true;
+                    }
+                }
             }
             _ = tick.tick() => {
                 if app.toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
@@ -886,7 +979,58 @@ fn install_panic_hook() {
     }));
 }
 
+#[cfg(unix)]
+type SigcontListener = Option<tokio::signal::unix::Signal>;
+#[cfg(not(unix))]
+type SigcontListener = Option<()>;
+
+fn new_sigcont_listener() -> SigcontListener {
+    #[cfg(unix)]
+    {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGCONT)).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+async fn recv_sigcont(listener: &mut SigcontListener) -> Option<()> {
+    #[cfg(unix)]
+    {
+        match listener.as_mut() {
+            Some(s) => s.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = listener;
+        std::future::pending().await
+    }
+}
+
+fn restore_and_clear_terminal(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+) {
+    let _ = enable_raw_mode();
+    let _ = execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableFocusChange
+    );
+    let _ = terminal.clear();
+}
+
 fn restore_terminal() {
+    let _ = execute!(
+        stdout(),
+        Clear(ClearType::All),
+        ResetColor,
+        SetAttribute(Attribute::Reset),
+        cursor::Show,
+        DisableFocusChange,
+        LeaveAlternateScreen
+    );
     let _ = disable_raw_mode();
-    let _ = execute!(stdout(), DisableFocusChange, LeaveAlternateScreen);
 }

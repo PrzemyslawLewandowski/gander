@@ -344,17 +344,276 @@ pub fn build_invite_snippet(uri: &str, sender_name: Option<&str>) -> String {
     )
 }
 
+/// Command specification for launching a terminal-based `mailto:` handler directly in the
+/// foreground (pausing gander's TUI) instead of through `xdg-open`, which ignores `Terminal=true`
+/// on non-GNOME/KDE desktops such as Sway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundMailtoCmd {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Tokenize a Freedesktop `.desktop` `Exec=` value without invoking a shell.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn tokenize_desktop_exec(exec: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut chars = exec.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            match ch {
+                '"' => in_quotes = false,
+                '\\' => {
+                    let next = chars.next()?;
+                    cur.push(next);
+                }
+                _ => cur.push(ch),
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_quotes = true;
+                    in_token = true;
+                }
+                '\\' => {
+                    let next = chars.next()?;
+                    cur.push(next);
+                    in_token = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+
+    if in_quotes {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+/// Parse a Freedesktop `.desktop` file and, if `[Desktop Entry]` has `Terminal=true`, return the
+/// command and arguments with `%u`/`%U` expanded to `url` (no shell involved).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_terminal_desktop_exec(contents: &str, url: &str) -> Option<ForegroundMailtoCmd> {
+    let mut in_desktop_entry = false;
+    let mut terminal = false;
+    let mut exec_raw: Option<&str> = None;
+    let mut name: Option<&str> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "Terminal" => terminal = val.trim().eq_ignore_ascii_case("true"),
+            "Exec" => exec_raw = Some(val.trim()),
+            "Name" => name = Some(val.trim()),
+            _ => {}
+        }
+    }
+
+    if !terminal {
+        return None;
+    }
+    let tokens = tokenize_desktop_exec(exec_raw?)?;
+    let mut iter = tokens.into_iter();
+    let program = iter.next()?;
+    if program.is_empty() || program.contains('\0') || url.contains('\0') {
+        return None;
+    }
+
+    let mut args = Vec::new();
+    let mut replaced_url = false;
+    for tok in iter {
+        match tok.as_str() {
+            "%u" | "%U" => {
+                args.push(url.to_string());
+                replaced_url = true;
+            }
+            "%c" => {
+                if let Some(n) = name {
+                    args.push(n.to_string());
+                }
+            }
+            "%i" | "%k" | "%f" | "%F" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            _ if tok.contains('%') => {
+                let mut expanded = String::with_capacity(tok.len());
+                let mut chars = tok.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '%' {
+                        match chars.next() {
+                            Some('%') => expanded.push('%'),
+                            Some('u') | Some('U') => {
+                                expanded.push_str(url);
+                                replaced_url = true;
+                            }
+                            Some('c') => {
+                                if let Some(n) = name {
+                                    expanded.push_str(n);
+                                }
+                            }
+                            Some('i' | 'k' | 'f' | 'F' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm')
+                            | None => {}
+                            Some(other) => {
+                                expanded.push('%');
+                                expanded.push(other);
+                            }
+                        }
+                    } else {
+                        expanded.push(ch);
+                    }
+                }
+                if !expanded.is_empty() {
+                    args.push(expanded);
+                }
+            }
+            _ => args.push(tok),
+        }
+    }
+    if !replaced_url {
+        args.push(url.to_string());
+    }
+    if args.iter().any(|a| a.contains('\0')) {
+        return None;
+    }
+
+    Some(ForegroundMailtoCmd { program, args })
+}
+
+#[cfg(target_os = "linux")]
+fn find_desktop_file(desktop_id: &str) -> Option<std::path::PathBuf> {
+    if desktop_id.is_empty()
+        || desktop_id.contains('/')
+        || desktop_id.contains('\\')
+        || desktop_id == "."
+        || desktop_id == ".."
+    {
+        return None;
+    }
+
+    let mut dirs = Vec::new();
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(data_home).join("applications"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(
+            std::path::PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("applications"),
+        );
+    }
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/local/share:/usr/share"));
+    for dir in std::env::split_paths(&data_dirs) {
+        if !dir.as_os_str().is_empty() {
+            dirs.push(dir.join("applications"));
+        }
+    }
+
+    let nested_rel = desktop_id.replace('-', "/");
+    for dir in dirs {
+        let direct = dir.join(desktop_id);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if nested_rel != desktop_id {
+            let nested = dir.join(&nested_rel);
+            if nested.is_file() {
+                return Some(nested);
+            }
+        }
+    }
+    None
+}
+
+/// If the OS default `mailto:` handler is a `Terminal=true` `.desktop` entry on Linux (e.g.
+/// `aerc.desktop`, `neomutt.desktop`), return the command to run in the foreground while gander's
+/// TUI is temporarily paused. Returns `None` for GUI handlers or non-Linux platforms.
+pub async fn resolve_terminal_mailto_command(
+    email: &str,
+    subject: &str,
+    body: &str,
+) -> Option<ForegroundMailtoCmd> {
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("xdg-mime")
+            .args(["query", "default", "x-scheme-handler/mailto"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let desktop_id = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        let path = find_desktop_file(&desktop_id)?;
+        let contents = std::fs::read_to_string(path).ok()?;
+        let url = build_mailto_url(email, subject, body);
+        parse_terminal_desktop_exec(&contents, &url)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (email, subject, body);
+        None
+    }
+}
+
 /// Open the user's default mail client with a pre-filled `mailto:` invite draft.
 pub async fn open_mailto(email: &str, subject: &str, body: &str) -> Result<()> {
     let url = build_mailto_url(email, subject, body);
 
     #[cfg(target_os = "linux")]
     {
-        let status = Command::new("xdg-open")
-            .arg(&url)
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        // Detach from the controlling terminal so non-Terminal=true handlers cannot
+        // accidentally open /dev/tty and corrupt gander's TUI.
+        // SAFETY: `setsid()` is async-signal-safe and runs between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = cmd
             .status()
             .await
             .context("failed to launch `xdg-open` for mailto:")?;
@@ -710,6 +969,56 @@ mod tests {
             strip_windows_verbatim_prefix(r"C:\Program Files\gander\gander.exe"),
             r"C:\Program Files\gander\gander.exe"
         );
+    }
+
+    #[test]
+    fn parse_terminal_desktop_exec_handles_aerc_and_ignores_gui_handlers() {
+        let aerc_desktop = "\
+[Desktop Entry]
+Name=aerc
+Terminal=true
+Exec=aerc %u
+MimeType=x-scheme-handler/mailto
+
+[Desktop Action other]
+Terminal=false
+Exec=false
+";
+        let cmd = parse_terminal_desktop_exec(aerc_desktop, "mailto:bob@example.com?subject=Hi")
+            .expect("should resolve Terminal=true desktop file");
+        assert_eq!(cmd.program, "aerc");
+        assert_eq!(cmd.args, vec!["mailto:bob@example.com?subject=Hi"]);
+
+        let quoted = "\
+[Desktop Entry]
+Name=My Mail
+Terminal=true
+Exec=\"/usr/local/bin/my mail\" --compose=%u -n %c %i
+";
+        let cmd2 = parse_terminal_desktop_exec(quoted, "mailto:a@b.test").unwrap();
+        assert_eq!(cmd2.program, "/usr/local/bin/my mail");
+        assert_eq!(
+            cmd2.args,
+            vec!["--compose=mailto:a@b.test", "-n", "My Mail"]
+        );
+
+        let thunderbird = "\
+[Desktop Entry]
+Name=Thunderbird
+Terminal=false
+Exec=thunderbird %u
+";
+        assert!(parse_terminal_desktop_exec(thunderbird, "mailto:a@b.test").is_none());
+
+        let no_url_code = "\
+[Desktop Entry]
+Name=mutt
+Terminal=true
+Exec=mutt
+";
+        let cmd3 = parse_terminal_desktop_exec(no_url_code, "mailto:a@b.test").unwrap();
+        assert_eq!(cmd3.program, "mutt");
+        assert_eq!(cmd3.args, vec!["mailto:a@b.test"]);
     }
 
     #[test]

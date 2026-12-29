@@ -649,10 +649,19 @@ impl App {
         }
     }
 
+    /// Mark the terminal as focused; returns `true` when transitioning back from unfocused.
+    pub fn handle_focus_gained(&mut self) -> bool {
+        let was_unfocused = !self.terminal_focused;
+        self.terminal_focused = true;
+        was_unfocused
+    }
+
     pub fn handle_bg_task_event(&mut self, ev: BgTaskEvent) {
         match ev {
             BgTaskEvent::Toast(msg) => self.set_toast(msg),
             BgTaskEvent::Notice(level, msg) => self.push_notice(level, msg),
+            // Handled directly in `run_event_loop` since it must drop `EventStream` and own the tty.
+            BgTaskEvent::RunForegroundMailto { .. } => self.needs_terminal_restore = true,
         }
     }
 

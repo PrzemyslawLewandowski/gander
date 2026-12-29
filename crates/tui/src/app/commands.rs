@@ -709,6 +709,16 @@ impl App {
                 tokio::spawn(async move {
                     let copied = copy_to_clipboard(&snippet).await.is_ok();
                     if let Some(addr) = email_owned {
+                        if let Some(cmd) =
+                            resolve_terminal_mailto_command(&addr, &subject, &snippet).await
+                        {
+                            let _ = bg_tx.send(BgTaskEvent::RunForegroundMailto {
+                                cmd,
+                                addr,
+                                copied,
+                            });
+                            return;
+                        }
                         match open_mailto(&addr, &subject, &snippet).await {
                             Ok(()) => {
                                 let _ = bg_tx.send(BgTaskEvent::Toast(format!(
