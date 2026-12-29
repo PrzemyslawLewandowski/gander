@@ -679,6 +679,12 @@ impl App {
                 data,
             } => {
                 if self.worker.is_current_gen(worker_gen) {
+                    if self
+                        .pending_fps_switch
+                        .is_some_and(|p| p.worker_gen == worker_gen)
+                    {
+                        self.pending_fps_switch = None;
+                    }
                     self.active_tx_frames_sent = self.active_tx_frames_sent.saturating_add(1);
                     if let Some(peer_id) = self.active_video_peer {
                         let outcome = self
@@ -778,12 +784,24 @@ impl App {
                         .filter(|(g, _)| *g == worker_gen)
                         .map(|(_, m)| m);
                     let video_peer = self.active_video_peer.take();
+                    let pending_fps = self
+                        .pending_fps_switch
+                        .take()
+                        .filter(|p| p.worker_gen == worker_gen);
                     self.tx_stream_info = None;
                     self.worker_stats = None;
                     self.reset_worker_progress();
                     self.worker.stop().await;
                     if was_sharing {
-                        let fell_back = if let (Some(peer_id), Some(failed_choice)) =
+                        let fell_back = if let Some(pending) = pending_fps
+                            && tx_frames == 0
+                            && video_peer == Some(pending.peer_id)
+                        {
+                            let reason = last_err
+                                .as_deref()
+                                .unwrap_or("video worker exited before first frame");
+                            self.rollback_failed_fps_switch(pending, reason).await
+                        } else if let (Some(peer_id), Some(failed_choice)) =
                             (video_peer, active_choice)
                             && tx_frames == 0
                             && failed_choice.tx_hw

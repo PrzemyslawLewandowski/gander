@@ -56,6 +56,7 @@ async fn test_app(tmp: &TempDir) -> App {
         last_worker_error: None,
         session_quality: QualityPreset::Auto,
         session_fps: None,
+        pending_fps_switch: None,
         tx_stream_info: None,
         worker_stats: None,
         last_local_keyframe_req: None,
@@ -1744,5 +1745,53 @@ async fn restore_terminal_event_and_focus_gained_trigger_full_repaint() {
     assert!(app.terminal_focused);
     assert!(!app.handle_focus_gained());
 
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_fps_switch_reverts_session_fps_without_blacklisting_hw_encoder() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    let choice = CodecChoice::hw(Codec::Hevc);
+
+    app.active_video_peer = Some(alice);
+    app.session_fps = Some(120);
+    app.worker.set_mode_for_test(ShareMode::Sharing, Some(choice));
+    let cur_gen = app.worker.active_gen();
+    app.pending_fps_switch = Some(PendingFpsSwitch {
+        worker_gen: cur_gen,
+        peer_id: alice,
+        choice,
+        prev_session_fps: Some(30),
+        prev_effective_fps: 30,
+        target_fps: 120,
+    });
+    app.last_worker_error = Some((cur_gen, "encoder rejected 120/1".into()));
+
+    // First frame clears pending_fps_switch only for matching gen.
+    app.handle_worker_event(WorkerEvent::CapturedFrame {
+        worker_gen: cur_gen.wrapping_add(99),
+        pts_ns: 0,
+        flags: 0,
+        data: bytes::Bytes::from_static(b"x"),
+    })
+    .await;
+    assert!(app.pending_fps_switch.is_some());
+
+    // Worker exiting before frame #1 reverts session_fps and must NOT blacklist HEVC.
+    app.handle_worker_event(WorkerEvent::Exited {
+        worker_gen: cur_gen,
+    })
+    .await;
+    assert!(app.pending_fps_switch.is_none());
+    assert_eq!(app.session_fps, Some(30));
+    assert!(
+        app.runtime_failed_hw_encoders.is_empty(),
+        "failed /fps switch must not blacklist HW encoders: {:?}",
+        app.runtime_failed_hw_encoders
+    );
+
+    app.worker.stop().await;
     app.p2p.shutdown().await;
 }

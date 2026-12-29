@@ -183,7 +183,6 @@ impl VideoWorkerManager {
         self.active_choice
     }
 
-    #[cfg(test)]
     pub fn active_gen(&self) -> u64 {
         self.active_gen
     }

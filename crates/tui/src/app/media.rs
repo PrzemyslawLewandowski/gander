@@ -711,6 +711,7 @@ impl App {
 
         self.tx_stream_info = None;
         self.worker_stats = None;
+        self.pending_fps_switch = None;
         self.reset_worker_progress();
         let path = TransportPath::from(conn_state);
         let hevc_profile = self.negotiated_tx_hevc_profile(video_peer);
@@ -728,6 +729,17 @@ impl App {
             .await
         {
             Ok(()) => {
+                self.pending_fps_switch = Some(PendingFpsSwitch {
+                    worker_gen: self.worker.active_gen(),
+                    peer_id: video_peer,
+                    choice: tx_codec,
+                    prev_session_fps: prev_override,
+                    prev_effective_fps: prev_effective,
+                    target_fps: next_effective,
+                });
+                let _ = self
+                    .p2p
+                    .send_start_share(video_peer, tx_codec, next_effective, 0, 0);
                 let sw_note = if !tx_codec.tx_hw && next_effective > self.config.video.sw_fps {
                     " (software encoding may use higher CPU)"
                 } else {
@@ -744,14 +756,86 @@ impl App {
                 self.set_toast(format!("FPS: {next_effective}"));
             }
             Err(e) => {
-                self.active_video_peer = None;
-                let _ = self.p2p.send_stop_share(video_peer);
+                self.rollback_failed_fps_switch(
+                    PendingFpsSwitch {
+                        worker_gen: 0,
+                        peer_id: video_peer,
+                        choice: tx_codec,
+                        prev_session_fps: prev_override,
+                        prev_effective_fps: prev_effective,
+                        target_fps: next_effective,
+                    },
+                    &e.to_string(),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Revert a failed live `/fps` restart back to the previous working FPS without blacklisting
+    /// the HW encoder. Returns `true` if the rollback restart succeeded.
+    pub(super) async fn rollback_failed_fps_switch(
+        &mut self,
+        pending: PendingFpsSwitch,
+        reason: &str,
+    ) -> bool {
+        self.pending_fps_switch = None;
+        self.session_fps = pending.prev_session_fps;
+        let conn_state = self
+            .contacts
+            .get(&pending.peer_id)
+            .map_or(ConnState::Offline, |c| c.conn_state);
+        let path = TransportPath::from(conn_state);
+        let hevc_profile = self.negotiated_tx_hevc_profile(pending.peer_id);
+        self.tx_stream_info = None;
+        self.worker_stats = None;
+        self.reset_worker_progress();
+        match self
+            .worker
+            .start(
+                ShareMode::Sharing,
+                pending.choice,
+                Some(pending.prev_effective_fps),
+                &self.config.video,
+                path,
+                self.session_quality,
+                hevc_profile,
+            )
+            .await
+        {
+            Ok(()) => {
+                self.active_video_peer = Some(pending.peer_id);
+                let _ = self.p2p.send_start_share(
+                    pending.peer_id,
+                    pending.choice,
+                    pending.prev_effective_fps,
+                    0,
+                    0,
+                );
                 self.push_notice_for_peer(
-                    video_peer,
+                    pending.peer_id,
+                    NoticeLevel::Warning,
+                    format!(
+                        "Failed switching to {} fps ({reason}); reverted to {} fps.",
+                        pending.target_fps, pending.prev_effective_fps
+                    ),
+                );
+                self.set_toast(format!("Reverted to {} fps", pending.prev_effective_fps));
+                true
+            }
+            Err(e) => {
+                self.active_video_peer = None;
+                let _ = self.p2p.send_stop_share(pending.peer_id);
+                self.push_notice_for_peer(
+                    pending.peer_id,
                     NoticeLevel::Error,
-                    format!("Failed restarting TX worker at {next_effective} fps: {e}"),
+                    format!(
+                        "Failed switching to {} fps ({reason}) and rollback to {} fps failed: {e}",
+                        pending.target_fps, pending.prev_effective_fps
+                    ),
                 );
                 self.set_toast("Screen share stopped");
+                false
             }
         }
     }
@@ -848,6 +932,7 @@ impl App {
             return;
         }
         if prev_mode != ShareMode::Idle {
+            self.pending_fps_switch = None;
             self.worker.stop().await;
         }
         if notify_peer

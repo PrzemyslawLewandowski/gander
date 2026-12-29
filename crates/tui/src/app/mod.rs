@@ -129,6 +129,16 @@ pub enum TimelineItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingFpsSwitch {
+    pub worker_gen: u64,
+    pub peer_id: EndpointId,
+    pub choice: CodecChoice,
+    pub prev_session_fps: Option<u32>,
+    pub prev_effective_fps: u32,
+    pub target_fps: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivePeerShare {
     pub codec: CodecChoice,
     pub fps: u32,
@@ -229,6 +239,7 @@ pub struct App {
     pub last_worker_error: Option<(u64, String)>,
     pub session_quality: QualityPreset,
     pub session_fps: Option<u32>,
+    pub pending_fps_switch: Option<PendingFpsSwitch>,
     pub tx_stream_info: Option<StreamInfo>,
     pub worker_stats: Option<WorkerStats>,
     pub last_local_keyframe_req: Option<Instant>,
@@ -732,6 +743,7 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         last_worker_error: None,
         session_quality: QualityPreset::Auto,
         session_fps: None,
+        pending_fps_switch: None,
         tx_stream_info: None,
         worker_stats: None,
         last_local_keyframe_req: None,
