@@ -390,9 +390,13 @@ impl App {
                 }
             }
             NetEvent::PeerRxCodecFailed { peer_id, codec } => {
-                if self.active_video_peer != Some(peer_id)
-                    || self.worker.mode() != ShareMode::Sharing
-                {
+                let sharing_to_peer = self.active_video_peer == Some(peer_id)
+                    && self.worker.mode() == ShareMode::Sharing;
+                let offering_to_peer = self
+                    .outgoing_share_offer
+                    .as_ref()
+                    .is_some_and(|o| o.peer_id == peer_id);
+                if !sharing_to_peer && !offering_to_peer {
                     return;
                 }
                 if codec.rx_hw
@@ -403,6 +407,28 @@ impl App {
                 }
                 let new_codecs = self.renegotiate_peer_codecs(peer_id);
                 let alias = self.contact_alias(peer_id);
+                if !sharing_to_peer {
+                    if let Some(next_codec) = new_codecs.tx {
+                        let next_fps = self.effective_tx_fps(next_codec);
+                        if let Some(offer) = self.outgoing_share_offer.as_mut()
+                            && offer.peer_id == peer_id
+                        {
+                            offer.codec = next_codec;
+                            offer.fps = next_fps;
+                        }
+                        self.push_notice_for_peer(
+                            peer_id,
+                            NoticeLevel::Warning,
+                            format!(
+                                "{alias}'s HW decoder failed for {codec}; updating share offer to {next_codec} @ {next_fps} fps."
+                            ),
+                        );
+                    } else {
+                        self.cancel_outgoing_offer(true, "failed (no compatible fallback codec)")
+                            .await;
+                    }
+                    return;
+                }
                 if let Some(next_codec) = new_codecs.tx
                     && Some(next_codec) != self.worker.active_choice()
                 {
@@ -731,10 +757,13 @@ impl App {
             }
             WorkerEvent::WorkerStats { worker_gen, stats } => {
                 if self.worker.is_current_gen(worker_gen) {
-                    if !stats.is_tx && (stats.sink_frames > 0 || stats.codec_out_frames > 0) {
+                    // On RX, `sink_frames` counts `appsrc.push_buffer` OK calls, not decoded
+                    // output frames. Only count `codec_out_frames` so a decoder that buffers or
+                    // drops input for >=1s before failing still triggers RX HW startup fallback.
+                    if !stats.is_tx && stats.codec_out_frames > 0 {
                         self.active_rx_frames_decoded = self
                             .active_rx_frames_decoded
-                            .saturating_add(stats.sink_frames.max(stats.codec_out_frames) as u64);
+                            .saturating_add(stats.codec_out_frames as u64);
                     }
                     self.worker_stats = Some(stats);
                 }

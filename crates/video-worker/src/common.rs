@@ -56,21 +56,56 @@ pub struct WorkerArgs {
 }
 
 /// Preferred raw pixel format before a HW encoder for a given codec + negotiated HEVC profile.
-/// Returns `Some("NV12")` for `main`, `Some("P010_10LE")` for `main-10`, or `None` when 4:4:4
-/// (`main-444` / `main-444-10`) or non-HEVC codecs are unconstrained.
+///
+/// - `Codec::H264` and `Codec::Av1` are clamped to `NV12` (8-bit 4:2:0) so CPU-upload NVENC
+///   paths cannot accidentally emit H.264 `high-4:4:4` (rejected by `openh264dec`, non-NVIDIA HW
+///   decoders, and 4:2:0 sinks) and HDR desktops cannot silently escalate AV1 to 10-bit `P010_10LE`.
+/// - `Codec::Hevc` maps `Main` -> `NV12`, `Main10` -> `P010_10LE`, and leaves `Main444` /
+///   `Main444_10` unconstrained (`None`) for cross-vendor encoders (VA-API uses
+///   [`preferred_va_tx_raw_format`] to pin `VUYA` / `Y410` explicitly).
 pub fn preferred_tx_raw_format(
     codec: Codec,
     hevc_profile: Option<HevcProfile>,
 ) -> Option<&'static str> {
-    if codec == Codec::Hevc {
-        match hevc_profile.unwrap_or(HevcProfile::Main) {
+    match codec {
+        Codec::Hevc => match hevc_profile.unwrap_or(HevcProfile::Main) {
             HevcProfile::Main => Some("NV12"),
             HevcProfile::Main10 => Some("P010_10LE"),
             HevcProfile::Main444 | HevcProfile::Main444_10 => None,
-        }
-    } else {
-        None
+        },
+        Codec::H264 | Codec::Av1 => Some("NV12"),
     }
+}
+
+/// Preferred raw pixel format before a Linux VA-API HW encoder (`vah264enc`, `vah265enc`, `vaav1enc`).
+///
+/// Pins `VUYA` for HEVC `main-444` and `Y410` for `main-444-10` so a 10-bit capture source cannot
+/// silently escalate a negotiated 8-bit `main-444` session to `main-444-10`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn preferred_va_tx_raw_format(
+    codec: Codec,
+    hevc_profile: Option<HevcProfile>,
+) -> Option<&'static str> {
+    match codec {
+        Codec::Hevc => match hevc_profile.unwrap_or(HevcProfile::Main) {
+            HevcProfile::Main => Some("NV12"),
+            HevcProfile::Main10 => Some("P010_10LE"),
+            HevcProfile::Main444 => Some("VUYA"),
+            HevcProfile::Main444_10 => Some("Y410"),
+        },
+        Codec::H264 | Codec::Av1 => Some("NV12"),
+    }
+}
+
+/// Even-stepped `videoscale` output caps for software H.264 encoders.
+///
+/// `x264enc` in `I420` (4:2:0) fails to initialize on ANY odd width or odd height (including odd
+/// widths produced by aspect-preserving downscaling of odd-aspect windows). Using step-2 ranges
+/// stays passthrough for even inputs within `max_height` while guaranteeing even dimensions on
+/// startup, downscale, and mid-stream window resizes.
+pub fn sw_scale_caps(max_height: u32) -> String {
+    let even_max_h = (max_height & !1).max(2);
+    format!("video/x-raw,width=[2,8192,2],height=[2,{even_max_h},2],pixel-aspect-ratio=1/1")
 }
 
 pub const TX_PRE_ENC_QUEUE: &str =
@@ -188,6 +223,11 @@ pub fn configure_hw_rate_control(enc_el: &gst::Element, fps: u32) -> String {
     let gop = gop_size_for_fps(fps);
     set_u32_prop_if_matching(enc_el, "b-frames", 0);
     set_u32_prop_if_matching(enc_el, "bframes", 0);
+    // `vaav1enc` has no `b-frames` property and defaults to `hierarchical-level=6` / 32-frame
+    // golden-frame lookahead, which buffers/reorders frames and ignores `ForceKeyUnit` until the
+    // group finishes. Setting `hierarchical-level=1` disables all future references (0 lookahead
+    // and immediate `ForceKeyUnit` keyframe recovery).
+    set_u32_prop_if_matching(enc_el, "hierarchical-level", 1);
     set_u32_prop_if_matching(enc_el, "key-int-max", gop);
     set_u32_prop_if_matching(enc_el, "gop-size", gop);
     set_i32_prop_if_matching(enc_el, "gop-size", gop as i32);
@@ -2457,5 +2497,403 @@ mod tests {
 
         let missing = gst::Caps::builder("video/x-raw").build();
         assert_eq!(effective_caps_fps(missing.structure(0).unwrap(), 60), 60);
+    }
+
+    #[test]
+    fn preferred_raw_formats_clamp_h264_av1_and_va_hevc_tiers() {
+        assert_eq!(preferred_tx_raw_format(Codec::H264, None), Some("NV12"));
+        assert_eq!(preferred_tx_raw_format(Codec::Av1, None), Some("NV12"));
+        assert_eq!(
+            preferred_tx_raw_format(Codec::Hevc, Some(HevcProfile::Main)),
+            Some("NV12")
+        );
+        assert_eq!(
+            preferred_tx_raw_format(Codec::Hevc, Some(HevcProfile::Main10)),
+            Some("P010_10LE")
+        );
+        assert_eq!(
+            preferred_tx_raw_format(Codec::Hevc, Some(HevcProfile::Main444)),
+            None
+        );
+        assert_eq!(
+            preferred_tx_raw_format(Codec::Hevc, Some(HevcProfile::Main444_10)),
+            None
+        );
+
+        assert_eq!(preferred_va_tx_raw_format(Codec::H264, None), Some("NV12"));
+        assert_eq!(preferred_va_tx_raw_format(Codec::Av1, None), Some("NV12"));
+        assert_eq!(
+            preferred_va_tx_raw_format(Codec::Hevc, Some(HevcProfile::Main444)),
+            Some("VUYA")
+        );
+        assert_eq!(
+            preferred_va_tx_raw_format(Codec::Hevc, Some(HevcProfile::Main444_10)),
+            Some("Y410")
+        );
+
+        assert_eq!(
+            sw_scale_caps(1080),
+            "video/x-raw,width=[2,8192,2],height=[2,1080,2],pixel-aspect-ratio=1/1"
+        );
+        assert_eq!(
+            sw_scale_caps(1081),
+            "video/x-raw,width=[2,8192,2],height=[2,1080,2],pixel-aspect-ratio=1/1"
+        );
+        assert_eq!(
+            sw_scale_caps(1),
+            "video/x-raw,width=[2,8192,2],height=[2,2,2],pixel-aspect-ratio=1/1"
+        );
+    }
+
+    #[test]
+    fn sw_x264_survives_odd_dimensions_downscale_and_midstream_resize() {
+        gst::init().unwrap();
+        if !crate::probe::has_element("x264enc") || !crate::probe::has_element("h264parse") {
+            return;
+        }
+        let Ok(enc) = sw_encoder_element(1500, 30, 2) else {
+            return;
+        };
+        let scale_caps = sw_scale_caps(1080);
+
+        // 1. Odd startup resolutions and odd-aspect >1080p downscale (previously crashed x264enc).
+        for (w, h) in [(1279, 721), (1919, 1079), (2561, 1441)] {
+            let tx_str = format!(
+                "videotestsrc num-buffers=4 ! video/x-raw,format=BGRx,width={w},height={h},framerate=30/1 ! \
+                 videoscale ! {scale_caps} ! videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! \
+                 h264parse name=parse ! appsink name=sink sync=false"
+            );
+            let frames = capture_tx_wire_frames(
+                &tx_str,
+                Codec::H264,
+                &format!("SW x264 odd {w}x{h}"),
+            );
+            assert!(
+                !frames.is_empty(),
+                "expected SW x264 to encode {w}x{h} without error"
+            );
+            if let Some(dec) = ["openh264dec", "avdec_h264"]
+                .into_iter()
+                .find(|d| crate::probe::has_element(d))
+            {
+                assert_rx_decodes_wire_frames(Codec::H264, dec, &frames);
+            }
+        }
+
+        // 2. Mid-stream window resize to odd dimensions (640x360 -> 801x451).
+        let tx_str = format!(
+            "appsrc name=rawsrc format=time ! videoscale ! {scale_caps} ! videoconvert ! \
+             {TX_PRE_ENC_QUEUE} ! {enc} ! h264parse name=parse ! appsink name=sink sync=false"
+        );
+        let pipeline = gst::parse::launch(&tx_str)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        if let Some(parse_el) = pipeline.by_name("parse") {
+            set_i32_prop_if_matching(&parse_el, "config-interval", -1);
+        }
+        let rawsrc = pipeline
+            .by_name("rawsrc")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let telemetry = Arc::new(PipelineTelemetry::new_tx());
+        let _appsink = attach_appsink_telemetry(&pipeline, Codec::H264, tx, telemetry).unwrap();
+
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut pts_ns: u64 = 0;
+        for (w, h) in [(640i32, 360i32), (801i32, 451i32)] {
+            let caps = gst::Caps::builder("video/x-raw")
+                .field("format", "BGRx")
+                .field("width", w)
+                .field("height", h)
+                .field("framerate", gst::Fraction::new(30, 1))
+                .build();
+            rawsrc.set_caps(Some(&caps));
+            let frame_bytes = vec![0u8; (w * h * 4) as usize];
+            for _ in 0..5 {
+                let mut buf = gst::Buffer::from_slice(frame_bytes.clone());
+                {
+                    let b = buf.get_mut().unwrap();
+                    b.set_pts(gst::ClockTime::from_nseconds(pts_ns));
+                    b.set_duration(gst::ClockTime::from_nseconds(33_333_333));
+                }
+                pts_ns += 33_333_333;
+                rawsrc.push_buffer(buf).unwrap();
+            }
+        }
+        rawsrc.end_of_stream().unwrap();
+        wait_for_pipeline_eos(&pipeline, Duration::from_secs(5), "SW x264 odd midstream resize");
+
+        let mut frames = Vec::new();
+        while let Ok(IpcMessage::VideoFrame { pts_ns, data, .. }) = rx.try_recv() {
+            frames.push((pts_ns, data));
+        }
+        assert!(
+            frames.len() >= 8,
+            "expected >=8 frames across odd midstream resize, got {}",
+            frames.len()
+        );
+    }
+
+    #[test]
+    fn vaav1enc_configure_hw_rate_control_enables_immediate_force_keyframe_recovery() {
+        gst::init().unwrap();
+        if !crate::probe::has_element("vaav1enc")
+            || !crate::probe::has_element("vapostproc")
+            || !crate::probe::has_element("av1parse")
+        {
+            return;
+        }
+        let Some(dec) = ["vaav1dec", "av1dec"]
+            .into_iter()
+            .find(|d| crate::probe::has_element(d))
+        else {
+            return;
+        };
+
+        let tx_str = "appsrc name=rawsrc format=time ! videoconvert ! vapostproc ! \
+             video/x-raw(ANY),format=NV12,pixel-aspect-ratio=1/1 ! queue ! \
+             vaav1enc name=enc ! av1parse name=parse ! appsink name=sink sync=false";
+        let pipeline = gst::parse::launch(tx_str)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let enc_el = pipeline.by_name("enc").unwrap();
+        configure_hw_rate_control(&enc_el, 30);
+        // `configure_hw_rate_control` must set `hierarchical-level=1` on `vaav1enc`.
+        if enc_el.find_property("hierarchical-level").is_some() {
+            assert_eq!(enc_el.property::<u32>("hierarchical-level"), 1);
+        }
+
+        let rawsrc = pipeline
+            .by_name("rawsrc")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        rawsrc.set_caps(Some(
+            &gst::Caps::builder("video/x-raw")
+                .field("format", "BGRx")
+                .field("width", 640i32)
+                .field("height", 360i32)
+                .field("framerate", gst::Fraction::new(30, 1))
+                .build(),
+        ));
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let telemetry = Arc::new(PipelineTelemetry::new_tx());
+        let appsink =
+            attach_appsink_telemetry(&pipeline, Codec::Av1, tx, Arc::clone(&telemetry)).unwrap();
+
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let frame_bytes = vec![0u8; 640 * 360 * 4];
+        let mut forced_kf = false;
+        let mut total_pushed = 0u64;
+        for i in 0..30u64 {
+            if !forced_kf && telemetry.sink_frames.load(Ordering::Relaxed) >= 5 {
+                force_keyframe(&appsink);
+                forced_kf = true;
+            }
+            let mut buf = gst::Buffer::from_slice(frame_bytes.clone());
+            {
+                let b = buf.get_mut().unwrap();
+                b.set_pts(gst::ClockTime::from_nseconds(i * 33_333_333));
+                b.set_duration(gst::ClockTime::from_nseconds(33_333_333));
+            }
+            rawsrc.push_buffer(buf).unwrap();
+            total_pushed += 1;
+            if !forced_kf {
+                // Wait briefly on early frames so at least 5 encoded frames exit appsink before
+                // we request the mid-stream keyframe (avoids VA-API init race).
+                let deadline = Instant::now() + Duration::from_millis(50);
+                while telemetry.sink_frames.load(Ordering::Relaxed) < (i as u32 + 1).min(5)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        assert!(forced_kf, "expected >=5 encoded AV1 frames before ForceKeyUnit");
+        rawsrc.end_of_stream().unwrap();
+        wait_for_pipeline_eos(&pipeline, Duration::from_secs(5), "vaav1enc ForceKeyUnit TX");
+
+        let mut frames = Vec::new();
+        let mut kf_indices = Vec::new();
+        while let Ok(IpcMessage::VideoFrame { pts_ns, flags, data }) = rx.try_recv() {
+            if (flags & FRAME_FLAG_KEYFRAME) != 0 {
+                kf_indices.push(frames.len());
+            }
+            frames.push((pts_ns, data));
+        }
+        assert_eq!(
+            frames.len() as u64,
+            total_pushed,
+            "hierarchical-level=1 should emit 1:1 AV1 frames without extra altref/show_existing buffers"
+        );
+        assert!(
+            kf_indices.iter().any(|&idx| idx >= 5),
+            "expected ForceKeyUnit to trigger a mid-stream AV1 keyframe at idx >= 5, got kf_indices={kf_indices:?} across {} frames",
+            frames.len()
+        );
+        // Drop the first 5 frames (including frame 0 IDR + sequence header) and verify RX recovers.
+        assert_rx_decodes_wire_frames(Codec::Av1, dec, &frames[5..]);
+    }
+
+    #[test]
+    fn vah265enc_vuya_pin_prevents_10bit_escalation_and_decodes_through_vapostproc() {
+        gst::init().unwrap();
+        if !crate::probe::has_element("vah265enc")
+            || !crate::probe::has_element("vah265dec")
+            || !crate::probe::has_element("vapostproc")
+            || !crate::probe::has_element("h265parse")
+        {
+            return;
+        }
+        // Check whether local Intel GPU supports main-444 before asserting VUYA path.
+        let enc_profiles = crate::probe::probe_capabilities()
+            .map(|c| c.hevc_enc_profiles)
+            .unwrap_or_default();
+        if !enc_profiles.contains(&HevcProfile::Main444) {
+            return;
+        }
+
+        // 1. Feeding 10-bit Y410 with VA Main444 raw_format (`VUYA`) must stay on 8-bit `main-444`.
+        let tx_str = format!(
+            "videotestsrc num-buffers=6 ! video/x-raw,format=Y410,width=640,height=360,framerate=30/1 ! \
+             videoconvert ! vapostproc ! video/x-raw(ANY),format=VUYA,pixel-aspect-ratio=1/1 ! \
+             {TX_PRE_ENC_QUEUE} ! vah265enc name=enc b-frames=0 ! video/x-h265,profile=main-444 ! \
+             h265parse name=parse ! appsink name=sink sync=false"
+        );
+        let frames = capture_tx_wire_frames(&tx_str, Codec::Hevc, "vah265enc Y410->VUYA main-444");
+        assert!(!frames.is_empty(), "expected main-444 frames from Y410 input");
+
+        // 2. Decoding main-444 through `vah265dec ! vapostproc` into `waylandsink`-like system-memory
+        //    caps (which omit `VUYA` and `Y410`) must succeed cleanly.
+        let rx_str = "appsrc name=src ! h265parse name=parse ! vah265dec name=dec ! vapostproc ! \
+                      video/x-raw,format={BGR10A2_LE,RGB10A2_LE,AYUV,RGBA,BGRA,P010_10LE,Y444,BGRx,I420,NV12} ! \
+                      fakesink sync=false";
+        let rx_pipeline = gst::parse::launch(rx_str)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let rx_telemetry = Arc::new(PipelineTelemetry::new_rx());
+        attach_rx_probes(&rx_pipeline, &rx_telemetry);
+        let appsrc = get_appsrc(&rx_pipeline, Codec::Hevc).unwrap();
+        rx_pipeline.set_state(gst::State::Playing).unwrap();
+        for (pts_ns, data) in &frames {
+            push_frame_to_appsrc(&appsrc, *pts_ns, data).unwrap();
+        }
+        let _ = appsrc.end_of_stream();
+        wait_for_pipeline_eos(
+            &rx_pipeline,
+            Duration::from_secs(5),
+            "RX vah265dec+vapostproc waylandsink-caps",
+        );
+        assert!(rx_telemetry.codec_out_frames.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn va_tx_videoconvert_rescues_hdr_formats_and_par_preserves_5k_aspect() {
+        gst::init().unwrap();
+        if !crate::probe::has_element("vah264enc")
+            || !crate::probe::has_element("vapostproc")
+            || !crate::probe::has_element("h264parse")
+        {
+            return;
+        }
+
+        // 1. HDR formats rejected by raw `vapostproc` (`RGB10A2_LE`, `RGBA64_LE`) succeed via `videoconvert ! vapostproc`.
+        for fmt in ["RGB10A2_LE", "RGBA64_LE"] {
+            let tx_str = format!(
+                "videotestsrc num-buffers=4 ! video/x-raw,format={fmt},width=640,height=360,framerate=30/1 ! \
+                 videoconvert ! vapostproc ! video/x-raw(ANY),format=NV12,pixel-aspect-ratio=1/1 ! \
+                 {TX_PRE_ENC_QUEUE} ! vah264enc name=enc b-frames=0 ! h264parse name=parse ! \
+                 appsink name=sink sync=false"
+            );
+            let frames = capture_tx_wire_frames(&tx_str, Codec::H264, &format!("VA HDR {fmt}"));
+            assert!(!frames.is_empty(), "expected VA TX to encode {fmt} via videoconvert");
+        }
+
+        // 2. 5K (`5120x2880`) into `vah264enc` (max 4096) preserves 16:9 square pixels (`4096x2304`, PAR 1/1).
+        let tx_str = format!(
+            "videotestsrc num-buffers=3 ! video/x-raw,format=BGRx,width=5120,height=2880,framerate=30/1 ! \
+             videoconvert ! vapostproc ! video/x-raw(ANY),format=NV12,pixel-aspect-ratio=1/1 ! \
+             {TX_PRE_ENC_QUEUE} ! vah264enc name=enc b-frames=0 ! h264parse name=parse ! \
+             appsink name=sink sync=false"
+        );
+        let pipeline = gst::parse::launch(&tx_str)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let telemetry = Arc::new(PipelineTelemetry::new_tx());
+        let _appsink = attach_appsink_telemetry(&pipeline, Codec::H264, tx, telemetry).unwrap();
+        let enc_sink_caps = Arc::new(Mutex::new(None::<gst::Caps>));
+        let cap_store = Arc::clone(&enc_sink_caps);
+        pipeline
+            .by_name("enc")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(gst::PadProbeData::Event(ev)) = info.data.as_ref()
+                    && let gst::EventView::Caps(c) = ev.view()
+                {
+                    *cap_store.lock().unwrap() = Some(c.caps().to_owned());
+                }
+                gst::PadProbeReturn::Ok
+            });
+        pipeline.set_state(gst::State::Playing).unwrap();
+        wait_for_pipeline_eos(&pipeline, Duration::from_secs(5), "VA 5K aspect-ratio check");
+        let caps = enc_sink_caps
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("expected enc.sink caps");
+        let s = caps.structure(0).unwrap();
+        assert_eq!(s.get::<i32>("width").unwrap(), 4096);
+        assert_eq!(s.get::<i32>("height").unwrap(), 2304);
+        assert_eq!(
+            s.get::<gst::Fraction>("pixel-aspect-ratio").unwrap(),
+            gst::Fraction::new(1, 1)
+        );
+    }
+
+    #[test]
+    fn vaav1enc_nv12_clamp_keeps_hdr_input_8bit_for_8bit_rx_sinks() {
+        gst::init().unwrap();
+        if !crate::probe::has_element("vaav1enc")
+            || !crate::probe::has_element("vaav1dec")
+            || !crate::probe::has_element("vapostproc")
+            || !crate::probe::has_element("av1parse")
+        {
+            return;
+        }
+        let tx_str = format!(
+            "videotestsrc num-buffers=5 ! video/x-raw,format=BGR10A2_LE,width=640,height=360,framerate=30/1 ! \
+             videoconvert ! vapostproc ! video/x-raw(ANY),format=NV12,pixel-aspect-ratio=1/1 ! \
+             {TX_PRE_ENC_QUEUE} ! vaav1enc name=enc hierarchical-level=1 ! av1parse name=parse ! \
+             appsink name=sink sync=false"
+        );
+        let frames = capture_tx_wire_frames(&tx_str, Codec::Av1, "vaav1enc HDR->NV12");
+        assert!(!frames.is_empty());
+
+        let rx_str = "appsrc name=src ! av1parse name=parse ! vaav1dec name=dec ! \
+                      video/x-raw,format={NV12,I420,BGRA,RGBA} ! fakesink sync=false";
+        let rx_pipeline = gst::parse::launch(rx_str)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let rx_telemetry = Arc::new(PipelineTelemetry::new_rx());
+        attach_rx_probes(&rx_pipeline, &rx_telemetry);
+        let appsrc = get_appsrc(&rx_pipeline, Codec::Av1).unwrap();
+        rx_pipeline.set_state(gst::State::Playing).unwrap();
+        for (pts_ns, data) in &frames {
+            push_frame_to_appsrc(&appsrc, *pts_ns, data).unwrap();
+        }
+        let _ = appsrc.end_of_stream();
+        wait_for_pipeline_eos(&rx_pipeline, Duration::from_secs(5), "RX vaav1dec 8-bit sink");
+        assert!(rx_telemetry.codec_out_frames.load(Ordering::Relaxed) > 0);
     }
 }

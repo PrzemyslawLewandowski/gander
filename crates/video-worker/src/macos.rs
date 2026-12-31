@@ -2,8 +2,7 @@ use crate::common::{
     AdaptiveBitrateController, PipelineTelemetry, TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode,
     attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
     get_appsrc, parser_element, preferred_tx_raw_format, run_ipc_pipeline_loop_with_telemetry,
-    set_i32_prop_if_matching,
-    sw_decoder_element, sw_encoder_element,
+    set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element, sw_scale_caps,
 };
 use anyhow::{Result, bail};
 use gander_core::bitrate::{BitrateInput, compute_bitrate};
@@ -42,10 +41,10 @@ fn format_macos_hw_tx_pipeline(
     max_height: u32,
     raw_format: Option<&str>,
 ) -> String {
-    let scale = if max_height > 0 {
-        format!("videoscale ! video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1 ! ")
+    let scale_caps = if max_height > 0 {
+        format!("video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1")
     } else {
-        String::new()
+        "video/x-raw,pixel-aspect-ratio=1/1".to_string()
     };
     let fmt_caps = match raw_format {
         Some(fmt) => format!("video/x-raw,format={fmt} ! "),
@@ -53,8 +52,14 @@ fn format_macos_hw_tx_pipeline(
     };
     format!(
         "macosscreencapturesrc name=capsrc ! video/x-raw,framerate={fps}/1 ! \
-         {scale}videoconvert ! {fmt_caps}{TX_PRE_ENC_QUEUE} ! \
+         videoscale ! {scale_caps} ! videoconvert ! {fmt_caps}{TX_PRE_ENC_QUEUE} ! \
          {enc} ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=4"
+    )
+}
+
+fn format_macos_rx_pipeline(parse: &str, dec: &str) -> String {
+    format!(
+        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! videoconvert ! osxvideosink name=vsink sync=false"
     )
 }
 
@@ -92,9 +97,10 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             1080
         };
         let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
+        let scale_caps = sw_scale_caps(sw_max_height);
         format!(
             "macosscreencapturesrc name=capsrc ! video/x-raw,framerate={}/1 ! videoscale ! \
-             video/x-raw,height=[1,{sw_max_height}],pixel-aspect-ratio=1/1 ! videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! \
+             {scale_caps} ! videoconvert ! {TX_PRE_ENC_QUEUE} ! {enc} ! \
              {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
             args.fps
         )
@@ -230,9 +236,7 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
         sw_decoder_element(args.threads)?
     };
 
-    let pipeline_str = format!(
-        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! osxvideosink name=vsink sync=false"
-    );
+    let pipeline_str = format_macos_rx_pipeline(parse, &dec);
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
@@ -299,4 +303,29 @@ fn run_rx_main_thread(args: WorkerArgs) -> Result<()> {
 
     app.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_hw_tx_and_rx_pipelines_include_scaler_and_post_decoder_converter() {
+        let tx = format_macos_hw_tx_pipeline(
+            "vtenc_h264 name=enc realtime=true allow-frame-reordering=false",
+            "h264parse",
+            60,
+            0,
+            Some("NV12"),
+        );
+        assert!(tx.contains(
+            "videoscale ! video/x-raw,pixel-aspect-ratio=1/1 ! videoconvert ! video/x-raw,format=NV12 !"
+        ));
+
+        let rx = format_macos_rx_pipeline("h265parse", "vtdec_hw");
+        assert_eq!(
+            rx,
+            "appsrc name=src ! h265parse name=parse ! vtdec_hw name=dec ! videoconvert ! osxvideosink name=vsink sync=false"
+        );
+    }
 }

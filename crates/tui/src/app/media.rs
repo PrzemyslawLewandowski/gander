@@ -370,6 +370,30 @@ impl App {
 
         self.p2p.reset_stats(peer_id);
         self.reset_worker_progress();
+        if offer.codec.rx_hw && self.runtime_failed_hw_decoders.contains(&offer.codec.codec) {
+            if let Some(c) = self.contacts.get_mut(&peer_id) {
+                c.peer_share = Some(ActivePeerShare {
+                    codec: offer.codec,
+                    fps: offer.fps,
+                    viewer_open: true,
+                });
+            }
+            // Send `AcceptShare` before `RxCodecFailed` so both current and older `gander/3`
+            // senders transition into sharing and immediately step down to the fallback codec.
+            let _ = self.p2p.send_accept_share(peer_id);
+            let _ = self.p2p.send_rx_codec_failed(peer_id, offer.codec);
+            self.push_notice_for_peer(
+                peer_id,
+                NoticeLevel::Warning,
+                format!(
+                    "Accepted {alias}'s screen share; local HW decoder {} previously failed — requesting fallback codec...",
+                    offer.codec
+                ),
+            );
+            self.set_toast(format!("Requesting fallback from {alias}..."));
+            self.set_active_scroll_from_bottom(0);
+            return;
+        }
         match self
             .worker
             .start(

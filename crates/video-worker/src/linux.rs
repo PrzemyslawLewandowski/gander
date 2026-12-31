@@ -2,8 +2,9 @@ use crate::common::{
     AdaptiveBitrateController, PipelineRunOpts, PipelineStopReason, PipelineTelemetry,
     TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode, attach_appsink_counted_telemetry,
     attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
-    get_appsrc, parser_element, preferred_tx_raw_format, run_ipc_pipeline_loop_with_telemetry,
-    run_pipeline_on_ipc, set_i32_prop_if_matching, sw_decoder_element, sw_encoder_element,
+    get_appsrc, parser_element, preferred_tx_raw_format, preferred_va_tx_raw_format,
+    run_ipc_pipeline_loop_with_telemetry, run_pipeline_on_ipc, set_i32_prop_if_matching,
+    sw_decoder_element, sw_encoder_element, sw_scale_caps,
 };
 use crate::probe::{has_element, pick_linux_hw_decoder, pick_linux_hw_encoder};
 use anyhow::{Context, Result, bail};
@@ -111,30 +112,32 @@ fn format_linux_hw_tx_pipeline(
             fields.push(format!("format={fmt}"));
         }
         if max_height > 0 {
-            fields.push(format!("height=[1,{max_height}],pixel-aspect-ratio=1/1"));
+            fields.push(format!("height=[1,{max_height}]"));
         }
-        if fields.is_empty() {
-            "vapostproc".to_string()
-        } else {
-            format!("vapostproc ! video/x-raw(ANY),{}", fields.join(","))
-        }
+        fields.push("pixel-aspect-ratio=1/1".to_string());
+        // `videoconvert` stays zero-copy passthrough on `BGRx`/`BGR10A2_LE` while rescuing HDR
+        // compositor formats (`RGB10A2_LE`/`RGBA64_LE`) that `vapostproc` rejects.
+        format!("videoconvert ! vapostproc ! video/x-raw(ANY),{}", fields.join(","))
     } else if has_cuda_convertscale {
-        let fmt = raw_format.unwrap_or("NV12");
-        if max_height > 0 {
-            format!(
-                "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format={fmt},height=[1,{max_height}],pixel-aspect-ratio=1/1"
-            )
-        } else {
-            format!("cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format={fmt}")
+        let mut fields = Vec::new();
+        if let Some(fmt) = raw_format {
+            fields.push(format!("format={fmt}"));
         }
+        if max_height > 0 {
+            fields.push(format!("height=[1,{max_height}]"));
+        }
+        fields.push("pixel-aspect-ratio=1/1".to_string());
+        format!(
+            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),{}",
+            fields.join(",")
+        )
     } else {
-        let base = if max_height > 0 {
-            format!(
-                "videoscale ! video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1 ! videoconvert"
-            )
+        let scale_caps = if max_height > 0 {
+            format!("video/x-raw,height=[1,{max_height}],pixel-aspect-ratio=1/1")
         } else {
-            "videoconvert".to_string()
+            "video/x-raw,pixel-aspect-ratio=1/1".to_string()
         };
+        let base = format!("videoscale ! {scale_caps} ! videoconvert");
         if let Some(fmt) = raw_format {
             format!("{base} ! video/x-raw,format={fmt}")
         } else {
@@ -331,7 +334,11 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                 };
                 let has_cuda_convertscale =
                     has_element("cudaupload") && has_element("cudaconvertscale");
-                let raw_format = preferred_tx_raw_format(args.choice.codec, args.hevc_profile);
+                let raw_format = if enc.starts_with("va") {
+                    preferred_va_tx_raw_format(args.choice.codec, args.hevc_profile)
+                } else {
+                    preferred_tx_raw_format(args.choice.codec, args.hevc_profile)
+                };
                 format_linux_hw_tx_pipeline(
                     pw_fd.as_raw_fd(),
                     node_id,
@@ -358,10 +365,11 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
                 };
                 let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
                 let cap_str = format_pipewire_fps_cap(fps_cap);
+                let scale_caps = sw_scale_caps(sw_max_height);
                 format!(
                     "pipewiresrc name=pwsrc fd={} path={node_id} always-copy=true do-timestamp=true ! \
                      {cap_str}videoscale ! \
-                     video/x-raw,height=[1,{sw_max_height}],pixel-aspect-ratio=1/1 ! videoconvert ! \
+                     {scale_caps} ! videoconvert ! \
                      {TX_PRE_ENC_QUEUE} ! \
                      {enc} ! \
                      {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2",
@@ -558,6 +566,17 @@ pub(crate) fn is_wayland_window_closed_error(err: &str) -> bool {
     lower.contains("output window was closed") || lower.contains("on_window_closed")
 }
 
+fn format_linux_rx_pipeline(parse: &str, dec: &str, has_vapostproc: bool) -> String {
+    let post_dec = if dec.starts_with("va") && has_vapostproc {
+        "vapostproc"
+    } else {
+        "videoconvert"
+    };
+    format!(
+        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! {post_dec} ! waylandsink name=vsink sync=false"
+    )
+}
+
 async fn run_rx(args: WorkerArgs) -> Result<()> {
     let parse = parser_element(args.choice.codec);
     let dec = if args.choice.rx_hw {
@@ -571,9 +590,7 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
         sw_decoder_element(args.threads)?
     };
 
-    let pipeline_str = format!(
-        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! waylandsink name=vsink sync=false"
-    );
+    let pipeline_str = format_linux_rx_pipeline(parse, &dec, has_element("vapostproc"));
     tracing::info!("linux RX pipeline: {pipeline_str}");
     let pipeline = gst::parse::launch(&pipeline_str)?
         .downcast::<gst::Pipeline>()
@@ -725,9 +742,11 @@ mod tests {
             LinuxFpsCap::PipeWireMaxFps(60),
             0,
             true,
-            None,
+            Some("NV12"),
         );
-        assert!(va_native.contains("video/x-raw,max-framerate=60/1 ! vapostproc ! queue max-size-buffers=2"));
+        assert!(va_native.contains(
+            "video/x-raw,max-framerate=60/1 ! videoconvert ! vapostproc ! video/x-raw(ANY),format=NV12,pixel-aspect-ratio=1/1 ! queue max-size-buffers=2"
+        ));
         assert!(!va_native.contains("height=[1,"));
 
         let va_videorate = format_linux_hw_tx_pipeline(
@@ -740,10 +759,9 @@ mod tests {
             true,
             Some("NV12"),
         );
-        assert!(
-            va_videorate
-                .contains("video/x-raw ! videorate drop-only=true max-rate=120 ! vapostproc !")
-        );
+        assert!(va_videorate.contains(
+            "video/x-raw ! videorate drop-only=true max-rate=120 ! videoconvert ! vapostproc !"
+        ));
         assert!(!va_videorate.contains("max-framerate="));
 
         let va_unconstrained = format_linux_hw_tx_pipeline(
@@ -756,7 +774,10 @@ mod tests {
             true,
             Some("NV12"),
         );
-        assert!(va_unconstrained.contains("do-timestamp=true ! video/x-raw ! vapostproc !"));
+        assert!(
+            va_unconstrained
+                .contains("do-timestamp=true ! video/x-raw ! videoconvert ! vapostproc !")
+        );
         assert!(!va_unconstrained.contains("max-framerate="));
         assert!(!va_unconstrained.contains("videorate"));
 
@@ -771,7 +792,7 @@ mod tests {
             Some("NV12"),
         );
         assert!(va_downscale.contains(
-            "vapostproc ! video/x-raw(ANY),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
+            "videoconvert ! vapostproc ! video/x-raw(ANY),format=NV12,height=[1,1080],pixel-aspect-ratio=1/1 !"
         ));
 
         let va_444 = format_linux_hw_tx_pipeline(
@@ -782,9 +803,11 @@ mod tests {
             LinuxFpsCap::PipeWireMaxFps(60),
             0,
             true,
-            None,
+            Some("VUYA"),
         );
-        assert!(va_444.contains("vapostproc ! queue max-size-buffers=2"));
+        assert!(va_444.contains(
+            "videoconvert ! vapostproc ! video/x-raw(ANY),format=VUYA,pixel-aspect-ratio=1/1 ! queue max-size-buffers=2"
+        ));
         assert!(!va_444.contains("format=NV12"));
 
         let nv_cuda_native = format_linux_hw_tx_pipeline(
@@ -795,12 +818,27 @@ mod tests {
             LinuxFpsCap::PipeWireMaxFps(60),
             0,
             true,
-            None,
+            Some("NV12"),
         );
         assert!(nv_cuda_native.contains(
-            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12 !"
+            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,pixel-aspect-ratio=1/1 !"
         ));
         assert!(!nv_cuda_native.contains("height=[1,"));
+
+        let nv_cuda_hevc_444 = format_linux_hw_tx_pipeline(
+            7,
+            42,
+            "nvh265enc",
+            "h265parse",
+            LinuxFpsCap::PipeWireMaxFps(60),
+            0,
+            true,
+            None,
+        );
+        assert!(nv_cuda_hevc_444.contains(
+            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),pixel-aspect-ratio=1/1 !"
+        ));
+        assert!(!nv_cuda_hevc_444.contains("format=NV12"));
 
         let nv_cuda_downscale = format_linux_hw_tx_pipeline(
             7,
@@ -824,10 +862,10 @@ mod tests {
             LinuxFpsCap::PipeWireMaxFps(30),
             1080,
             false,
-            None,
+            Some("NV12"),
         );
         assert!(nv_cpu_fallback.contains(
-            "videoscale ! video/x-raw,height=[1,1080],pixel-aspect-ratio=1/1 ! videoconvert !"
+            "videoscale ! video/x-raw,height=[1,1080],pixel-aspect-ratio=1/1 ! videoconvert ! video/x-raw,format=NV12 !"
         ));
         assert!(!nv_cpu_fallback.contains("cudaupload"));
 
@@ -841,6 +879,26 @@ mod tests {
             false,
             Some("NV12"),
         );
-        assert!(nv_cpu_hevc_main.contains("videoconvert ! video/x-raw,format=NV12 !"));
+        assert!(nv_cpu_hevc_main.contains(
+            "videoscale ! video/x-raw,pixel-aspect-ratio=1/1 ! videoconvert ! video/x-raw,format=NV12 !"
+        ));
+    }
+
+    #[test]
+    fn rx_pipeline_inserts_post_decoder_converter_for_va_and_sw() {
+        let va_rx = format_linux_rx_pipeline("h265parse", "vah265dec", true);
+        assert_eq!(
+            va_rx,
+            "appsrc name=src ! h265parse name=parse ! vah265dec name=dec ! vapostproc ! waylandsink name=vsink sync=false"
+        );
+
+        let va_no_vpp = format_linux_rx_pipeline("h265parse", "vah265dec", false);
+        assert!(va_no_vpp.contains("vah265dec name=dec ! videoconvert ! waylandsink"));
+
+        let sw_rx = format_linux_rx_pipeline("h264parse", "avdec_h264 max-threads=4", true);
+        assert!(sw_rx.contains("avdec_h264 max-threads=4 name=dec ! videoconvert ! waylandsink"));
+
+        let nv_rx = format_linux_rx_pipeline("h265parse", "nvh265dec", true);
+        assert!(nv_rx.contains("nvh265dec name=dec ! videoconvert ! waylandsink"));
     }
 }

@@ -127,16 +127,14 @@ pub fn pick_win_video_sink() -> &'static str {
         .unwrap_or("autovideosink")
 }
 
-fn probe_hevc_profiles_from_caps(caps: &gst::Caps) -> Vec<HevcProfile> {
+fn inspect_hevc_profiles_from_caps(caps: &gst::Caps) -> (Vec<HevcProfile>, bool) {
     let mut found = Vec::new();
-    let mut saw_hevc = false;
     let mut saw_unconstrained = false;
 
     for s in caps.iter() {
         if s.name() != "video/x-h265" {
             continue;
         }
-        saw_hevc = true;
         if let Ok(profile) = s.get::<String>("profile") {
             if let Some(p) = HevcProfile::from_gst_profile(&profile) {
                 found.push(p);
@@ -154,17 +152,21 @@ fn probe_hevc_profiles_from_caps(caps: &gst::Caps) -> Vec<HevcProfile> {
         }
     }
 
-    if !saw_hevc {
-        return Vec::new();
-    }
-    if found.is_empty() && saw_unconstrained {
+    let ordered = HEVC_PROFILE_PRIORITY
+        .into_iter()
+        .filter(|p| found.contains(p))
+        .collect();
+    (ordered, saw_unconstrained)
+}
+
+#[cfg(test)]
+fn probe_hevc_profiles_from_caps(caps: &gst::Caps) -> Vec<HevcProfile> {
+    let (profiles, saw_unconstrained) = inspect_hevc_profiles_from_caps(caps);
+    if profiles.is_empty() && saw_unconstrained {
         // Wildcard video/x-h265 caps: advertise only the universal 8-bit 4:2:0 baseline.
         return vec![HevcProfile::Main];
     }
-    HEVC_PROFILE_PRIORITY
-        .into_iter()
-        .filter(|p| found.contains(p))
-        .collect()
+    profiles
 }
 
 fn probe_hevc_profiles(factory_name: &str, direction: gst::PadDirection) -> Vec<HevcProfile> {
@@ -172,14 +174,20 @@ fn probe_hevc_profiles(factory_name: &str, direction: gst::PadDirection) -> Vec<
         return Vec::new();
     };
     let mut found = Vec::new();
+    let mut saw_unconstrained = false;
     for tmpl in factory.static_pad_templates() {
         if tmpl.direction() != direction {
             continue;
         }
-        found.extend(probe_hevc_profiles_from_caps(&tmpl.caps()));
+        let (profiles, unconstrained) = inspect_hevc_profiles_from_caps(&tmpl.caps());
+        found.extend(profiles);
+        saw_unconstrained |= unconstrained;
     }
     if found.is_empty() {
-        return vec![HevcProfile::Main];
+        if saw_unconstrained {
+            return vec![HevcProfile::Main];
+        }
+        return Vec::new();
     }
     HEVC_PROFILE_PRIORITY
         .into_iter()
@@ -202,15 +210,25 @@ pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
     {
         for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
             if let Some(enc) = pick_linux_hw_encoder(codec) {
-                hw_encoders.push(codec);
                 if codec == Codec::Hevc {
-                    hevc_enc_profiles = probe_hevc_profiles(enc, gst::PadDirection::Src);
+                    let profiles = probe_hevc_profiles(enc, gst::PadDirection::Src);
+                    if !profiles.is_empty() {
+                        hw_encoders.push(codec);
+                        hevc_enc_profiles = profiles;
+                    }
+                } else {
+                    hw_encoders.push(codec);
                 }
             }
             if let Some(dec) = pick_linux_hw_decoder(codec) {
-                hw_decoders.push(codec);
                 if codec == Codec::Hevc {
-                    hevc_dec_profiles = probe_hevc_profiles(dec, gst::PadDirection::Sink);
+                    let profiles = probe_hevc_profiles(dec, gst::PadDirection::Sink);
+                    if !profiles.is_empty() {
+                        hw_decoders.push(codec);
+                        hevc_dec_profiles = profiles;
+                    }
+                } else {
+                    hw_decoders.push(codec);
                 }
             }
         }
@@ -221,9 +239,14 @@ pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
         // Apple Silicon M1-M4 lack hardware AV1 encoders; advertise HEVC & H.264 only.
         for (factory, codec) in [("vtenc_h265", Codec::Hevc), ("vtenc_h264", Codec::H264)] {
             if has_element(factory) {
-                hw_encoders.push(codec);
                 if codec == Codec::Hevc {
-                    hevc_enc_profiles = probe_hevc_profiles(factory, gst::PadDirection::Src);
+                    let profiles = probe_hevc_profiles(factory, gst::PadDirection::Src);
+                    if !profiles.is_empty() {
+                        hw_encoders.push(codec);
+                        hevc_enc_profiles = profiles;
+                    }
+                } else {
+                    hw_encoders.push(codec);
                 }
             }
         }
@@ -239,8 +262,11 @@ pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
                 hw_decoders.push(Codec::Av1);
             }
             if supports_media("video/x-h265") {
-                hw_decoders.push(Codec::Hevc);
-                hevc_dec_profiles = probe_hevc_profiles("vtdec_hw", gst::PadDirection::Sink);
+                let profiles = probe_hevc_profiles("vtdec_hw", gst::PadDirection::Sink);
+                if !profiles.is_empty() {
+                    hw_decoders.push(Codec::Hevc);
+                    hevc_dec_profiles = profiles;
+                }
             }
             if supports_media("video/x-h264") {
                 hw_decoders.push(Codec::H264);
@@ -252,15 +278,25 @@ pub fn probe_capabilities() -> anyhow::Result<Capabilities> {
     {
         for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
             if let Some(enc) = pick_win_hw_encoder(codec) {
-                hw_encoders.push(codec);
                 if codec == Codec::Hevc {
-                    hevc_enc_profiles = probe_hevc_profiles(enc, gst::PadDirection::Src);
+                    let profiles = probe_hevc_profiles(enc, gst::PadDirection::Src);
+                    if !profiles.is_empty() {
+                        hw_encoders.push(codec);
+                        hevc_enc_profiles = profiles;
+                    }
+                } else {
+                    hw_encoders.push(codec);
                 }
             }
             if let Some(dec) = pick_win_hw_decoder(codec) {
-                hw_decoders.push(codec);
                 if codec == Codec::Hevc {
-                    hevc_dec_profiles = probe_hevc_profiles(dec, gst::PadDirection::Sink);
+                    let profiles = probe_hevc_profiles(dec, gst::PadDirection::Sink);
+                    if !profiles.is_empty() {
+                        hw_decoders.push(codec);
+                        hevc_dec_profiles = profiles;
+                    }
+                } else {
+                    hw_decoders.push(codec);
                 }
             }
         }
@@ -335,6 +371,13 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(probe_hevc_profiles_from_caps(&wildcard), vec![HevcProfile::Main]);
+
+        // Explicit unrecognized profiles must NOT falsely default to `[Main]`.
+        let unsupported_only: gst::Caps =
+            "video/x-h265, profile=(string){ main-intra, main-12 }"
+                .parse()
+                .unwrap();
+        assert_eq!(probe_hevc_profiles_from_caps(&unsupported_only), Vec::<HevcProfile>::new());
     }
 
     #[test]

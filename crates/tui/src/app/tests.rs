@@ -1874,3 +1874,135 @@ async fn stream_info_warns_once_per_gen_when_capture_caps_below_requested_fps() 
     app.worker.stop().await;
     app.p2p.shutdown().await;
 }
+
+#[tokio::test]
+async fn rx_worker_stats_push_ok_without_decoded_frames_still_triggers_hw_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    let choice = CodecChoice::hw(Codec::Hevc);
+
+    app.active_video_peer = Some(alice);
+    app.contacts.get_mut(&alice).unwrap().peer_share = Some(ActivePeerShare {
+        codec: choice,
+        fps: 60,
+        viewer_open: true,
+    });
+    app.worker.set_mode_for_test(ShareMode::Viewing, Some(choice));
+    let cur_gen = app.worker.active_gen();
+
+    // Simulate >=1s of `appsrc.push_buffer` OK calls (`sink_frames = 60`) while the HW decoder
+    // never decoded a single frame (`codec_out_frames = 0`).
+    app.handle_worker_event(WorkerEvent::WorkerStats {
+        worker_gen: cur_gen,
+        stats: WorkerStats {
+            is_tx: false,
+            window_ms: 1000,
+            stage_in_frames: 60,
+            codec_in_frames: 60,
+            codec_out_frames: 0,
+            sink_frames: 60,
+            ..Default::default()
+        },
+    })
+    .await;
+    assert_eq!(
+        app.active_rx_frames_decoded, 0,
+        "RX appsrc push_ok (`sink_frames`) must not count as decoded frames"
+    );
+
+    app.handle_worker_event(WorkerEvent::Error {
+        worker_gen: cur_gen,
+        message: "GStreamer error: not-negotiated (vah265dec)".into(),
+    })
+    .await;
+    app.handle_worker_event(WorkerEvent::Exited {
+        worker_gen: cur_gen,
+    })
+    .await;
+
+    assert!(
+        app.runtime_failed_hw_decoders.contains(&Codec::Hevc),
+        "RX HW decoder failing with 0 decoded frames must trigger fallback even after >=1s of appsrc pushes"
+    );
+    assert!(
+        app.contacts[&alice]
+            .peer_share
+            .is_some_and(|s| s.viewer_open),
+        "viewer_open must remain true while waiting for sender's fallback StartShare"
+    );
+
+    app.worker.stop().await;
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_rx_codec_failed_during_outgoing_offer_updates_offer_and_records_failure() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    app.local_caps = Capabilities {
+        hw_encoders: vec![Codec::Hevc, Codec::H264],
+        hw_decoders: vec![Codec::Hevc, Codec::H264],
+        sw_encoders: vec![Codec::H264],
+        sw_decoders: vec![Codec::H264],
+        ..Default::default()
+    };
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    app.handle_net_event(NetEvent::SessionReady {
+        peer_id: alice,
+        codecs: NegotiatedCodecs::default(),
+        remote_caps: app.local_caps.clone(),
+        display_name: None,
+    })
+    .await;
+    app.outgoing_share_offer = Some(OutgoingShareOffer {
+        peer_id: alice,
+        codec: CodecChoice::hw(Codec::Hevc),
+        fps: 60,
+        offered_at: Instant::now(),
+    });
+
+    app.handle_net_event(NetEvent::PeerRxCodecFailed {
+        peer_id: alice,
+        codec: CodecChoice::hw(Codec::Hevc),
+    })
+    .await;
+
+    assert_eq!(app.contacts[&alice].peer_failed_hw_decoders, vec![Codec::Hevc]);
+    assert_eq!(app.contacts[&alice].codecs.tx, Some(CodecChoice::hw(Codec::H264)));
+    assert_eq!(
+        app.outgoing_share_offer.as_ref().map(|o| o.codec),
+        Some(CodecChoice::hw(Codec::H264))
+    );
+
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn accept_share_offer_skips_known_failed_local_hw_decoder() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    app.runtime_failed_hw_decoders.push(Codec::Hevc);
+    app.contacts.get_mut(&alice).unwrap().incoming_share_offer = Some(IncomingShareOffer {
+        codec: CodecChoice::hw(Codec::Hevc),
+        fps: 60,
+        offered_at: Instant::now(),
+    });
+
+    app.accept_share_offer(alice).await;
+
+    assert_eq!(
+        app.worker.mode(),
+        ShareMode::Idle,
+        "accept_share_offer must not spawn a local HW decoder already known to have failed"
+    );
+    assert!(
+        app.contacts[&alice]
+            .peer_share
+            .is_some_and(|s| s.viewer_open && s.codec == CodecChoice::hw(Codec::Hevc)),
+        "peer_share must keep viewer_open=true so sender's fallback StartShare opens the viewer"
+    );
+
+    app.p2p.shutdown().await;
+}
