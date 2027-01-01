@@ -152,8 +152,11 @@ fn parse_x11_capture(val: &str) -> Result<X11CaptureTarget> {
     let y: i32 = parts[1].parse().context("invalid --x11-capture y")?;
     let width: u32 = parts[2].parse().context("invalid --x11-capture width")?;
     let height: u32 = parts[3].parse().context("invalid --x11-capture height")?;
-    if width == 0 || height == 0 {
-        bail!("--x11-capture width and height must be positive");
+    if width < 2 || height < 2 {
+        bail!("--x11-capture width and height must be at least 2");
+    }
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        bail!("--x11-capture width and height exceed maximum X11 dimension");
     }
     Ok(X11CaptureTarget::Rect(MonitorRect {
         x,

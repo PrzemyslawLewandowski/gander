@@ -994,6 +994,16 @@ impl App {
                 let restart = self.worker.mode() == ShareMode::Sharing;
                 self.open_x11_monitor_picker(monitors, None, restart);
             } else {
+                let target = monitors
+                    .first()
+                    .map(|m| X11CaptureTarget::Rect {
+                        x: m.x,
+                        y: m.y,
+                        width: m.width,
+                        height: m.height,
+                    })
+                    .unwrap_or(X11CaptureTarget::Full);
+                self.worker.set_x11_capture(Some(target));
                 self.push_notice(
                     NoticeLevel::Info,
                     "Only one X11 monitor detected (or xrandr unavailable); sharing full desktop.",

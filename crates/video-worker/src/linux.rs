@@ -71,6 +71,8 @@ pub struct X11Monitor {
 }
 
 fn parse_signed_coord(s: &str) -> Option<(i32, &str)> {
+    // Some XRandR versions emit `+-1920+0` for negative offsets.
+    let s = s.strip_prefix('+').filter(|r| r.starts_with('-')).unwrap_or(s);
     let (sign, rest) = match s.as_bytes().first()? {
         b'+' => (1i32, &s[1..]),
         b'-' => (-1i32, &s[1..]),
@@ -168,15 +170,59 @@ pub fn list_x11_monitors() -> Vec<X11Monitor> {
     parse_xrandr_listmonitors(&stdout)
 }
 
-fn resolve_x11_capture_rect(target: X11CaptureTarget, monitors: &[X11Monitor]) -> Option<MonitorRect> {
+fn resolve_x11_capture_rect(
+    target: X11CaptureTarget,
+    monitors: &[X11Monitor],
+) -> Result<Option<MonitorRect>> {
     match target {
-        X11CaptureTarget::Full => None,
-        X11CaptureTarget::Rect(rect) => Some(rect),
+        X11CaptureTarget::Full => Ok(None),
+        X11CaptureTarget::Rect(rect) => {
+            if monitors.is_empty() {
+                return Ok(Some(rect));
+            }
+            let max_x = monitors
+                .iter()
+                .map(|m| (m.x as i64).saturating_add(m.width as i64))
+                .max()
+                .unwrap_or(0);
+            let max_y = monitors
+                .iter()
+                .map(|m| (m.y as i64).saturating_add(m.height as i64))
+                .max()
+                .unwrap_or(0);
+            let x0 = (rect.x as i64).max(0);
+            let y0 = (rect.y as i64).max(0);
+            let x1 = (rect.x as i64)
+                .saturating_add(rect.width as i64)
+                .min(max_x);
+            let y1 = (rect.y as i64)
+                .saturating_add(rect.height as i64)
+                .min(max_y);
+            // Refuse completely off-desktop rects instead of letting `ximagesrc` silently fall
+            // back to capturing the entire root desktop when a chosen monitor is unplugged.
+            if x1 - x0 < 2 || y1 - y0 < 2 {
+                bail!(
+                    "selected X11 monitor region {}x{}@({},{}) is outside the active desktop ({}x{}); run /pick-screen",
+                    rect.width,
+                    rect.height,
+                    rect.x,
+                    rect.y,
+                    max_x,
+                    max_y
+                );
+            }
+            Ok(Some(MonitorRect {
+                x: x0.min(i32::MAX as i64) as i32,
+                y: y0.min(i32::MAX as i64) as i32,
+                width: (x1 - x0).min(i32::MAX as i64) as u32,
+                height: (y1 - y0).min(i32::MAX as i64) as u32,
+            }))
+        }
         X11CaptureTarget::Auto => {
             if monitors.len() < 2 {
-                return None;
+                return Ok(None);
             }
-            pick_default_monitor_index(monitors).map(|idx| {
+            Ok(pick_default_monitor_index(monitors).map(|idx| {
                 let m = &monitors[idx];
                 MonitorRect {
                     x: m.x,
@@ -184,24 +230,39 @@ fn resolve_x11_capture_rect(target: X11CaptureTarget, monitors: &[X11Monitor]) -
                     width: m.width,
                     height: m.height,
                 }
-            })
+            }))
         }
     }
 }
 
-fn format_ximagesrc(rect: Option<MonitorRect>) -> String {
-    match rect {
-        Some(r) => {
-            let startx = r.x.max(0) as u32;
-            let starty = r.y.max(0) as u32;
-            let endx = (r.x.saturating_add(r.width as i32).saturating_sub(1)).max(startx as i32) as u32;
-            let endy = (r.y.saturating_add(r.height as i32).saturating_sub(1)).max(starty as i32) as u32;
-            format!(
-                "ximagesrc name=capsrc use-damage=false show-pointer=true startx={startx} starty={starty} endx={endx} endy={endy}"
-            )
-        }
-        None => "ximagesrc name=capsrc use-damage=false show-pointer=true".to_string(),
+fn format_ximagesrc(rect: Option<MonitorRect>) -> Result<String> {
+    let Some(r) = rect else {
+        return Ok("ximagesrc name=capsrc use-damage=false show-pointer=true".to_string());
+    };
+    let startx = (r.x as i64).clamp(0, i32::MAX as i64);
+    let starty = (r.y as i64).clamp(0, i32::MAX as i64);
+    let endx = (r.x as i64)
+        .saturating_add(r.width as i64)
+        .saturating_sub(1);
+    let endy = (r.y as i64)
+        .saturating_add(r.height as i64)
+        .saturating_sub(1);
+    // `ximagesrc` treats endx=0 / endy=0 as "bottom right of screen", so reject regions that
+    // collapse to 0 or 1 pixel instead of silently sharing the full desktop.
+    if endx <= startx || endy <= starty {
+        bail!(
+            "X11 capture rect {}x{}@({},{}) collapses to an invalid/empty region",
+            r.width,
+            r.height,
+            r.x,
+            r.y
+        );
     }
+    let endx = endx.min(i32::MAX as i64);
+    let endy = endy.min(i32::MAX as i64);
+    Ok(format!(
+        "ximagesrc name=capsrc use-damage=false show-pointer=true startx={startx} starty={starty} endx={endx} endy={endy}"
+    ))
 }
 
 pub(crate) fn x11_rx_sink_candidates(has_xv: bool, has_ximage: bool) -> Result<Vec<&'static str>> {
@@ -220,6 +281,9 @@ pub(crate) fn x11_rx_sink_candidates(has_xv: bool, has_ximage: bool) -> Result<V
 
 pub(crate) fn is_xv_unavailable_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
+    if lower.contains("could not open") || lower.contains("failed to open") {
+        return false;
+    }
     lower.contains("no xv port available")
         || lower.contains("could not initialise xv output")
         || lower.contains("could not initialize xv output")
@@ -365,13 +429,13 @@ fn format_x11_hw_tx_pipeline(
     max_height: u32,
     has_cuda_convertscale: bool,
     raw_format: Option<&str>,
-) -> String {
-    let src = format_ximagesrc(rect);
+) -> Result<String> {
+    let src = format_ximagesrc(rect)?;
     let pre_enc = format_linux_hw_tx_pre_enc(enc, max_height, has_cuda_convertscale, raw_format);
-    format!(
+    Ok(format!(
         "{src} ! video/x-raw,framerate={fps}/1 ! {pre_enc} ! {TX_PRE_ENC_QUEUE} ! \
          {enc} name=enc ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8"
-    )
+    ))
 }
 
 fn format_x11_sw_tx_pipeline(
@@ -380,13 +444,13 @@ fn format_x11_sw_tx_pipeline(
     max_height: u32,
     enc: &str,
     parse: &str,
-) -> String {
-    let src = format_ximagesrc(rect);
+) -> Result<String> {
+    let src = format_ximagesrc(rect)?;
     let scale_caps = sw_scale_caps(max_height);
-    format!(
+    Ok(format!(
         "{src} ! video/x-raw,framerate={fps}/1 ! videoscale ! {scale_caps} ! videoconvert ! \
          {TX_PRE_ENC_QUEUE} ! {enc} ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2"
-    )
+    ))
 }
 
 async fn run_x11_tx(args: WorkerArgs) -> Result<()> {
@@ -396,7 +460,7 @@ async fn run_x11_tx(args: WorkerArgs) -> Result<()> {
     let current_path = args.transport_path;
     let current_quality = args.quality;
     let monitors = list_x11_monitors();
-    let rect = resolve_x11_capture_rect(args.x11_capture, &monitors);
+    let rect = resolve_x11_capture_rect(args.x11_capture, &monitors)?;
     tracing::info!("X11 capture rect: {rect:?} (requested={:?})", args.x11_capture);
 
     let parse = parser_element(args.choice.codec);
@@ -426,7 +490,7 @@ async fn run_x11_tx(args: WorkerArgs) -> Result<()> {
             effective_max_height,
             has_cuda_convertscale,
             raw_format,
-        )
+        )?
     } else {
         let initial_plan = compute_bitrate(BitrateInput {
             width: rect.map(|r| r.width).unwrap_or(0),
@@ -442,7 +506,7 @@ async fn run_x11_tx(args: WorkerArgs) -> Result<()> {
             1080
         };
         let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
-        format_x11_sw_tx_pipeline(rect, args.fps, sw_max_height, &enc, parse)
+        format_x11_sw_tx_pipeline(rect, args.fps, sw_max_height, &enc, parse)?
     };
 
     let (pipeline, bitrate_controller, stream_info_rx) =
@@ -1317,7 +1381,7 @@ Monitors: 2
         );
         assert_eq!(pick_default_monitor_index(&monitors), Some(0));
         assert_eq!(
-            resolve_x11_capture_rect(X11CaptureTarget::Auto, &monitors),
+            resolve_x11_capture_rect(X11CaptureTarget::Auto, &monitors).unwrap(),
             Some(MonitorRect {
                 x: 1920,
                 y: 0,
@@ -1326,9 +1390,50 @@ Monitors: 2
             })
         );
         assert_eq!(
-            resolve_x11_capture_rect(X11CaptureTarget::Full, &monitors),
+            resolve_x11_capture_rect(X11CaptureTarget::Full, &monitors).unwrap(),
             None
         );
+        // Out-of-bounds monitor rect (e.g., unplugged monitor) must fail instead of leaking root.
+        assert!(
+            resolve_x11_capture_rect(
+                X11CaptureTarget::Rect(MonitorRect {
+                    x: 4000,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                }),
+                &monitors
+            )
+            .is_err()
+        );
+        // Partially out-of-bounds rect clamps to the active desktop bounding box (3840x1080).
+        assert_eq!(
+            resolve_x11_capture_rect(
+                X11CaptureTarget::Rect(MonitorRect {
+                    x: 3500,
+                    y: 500,
+                    width: 640,
+                    height: 800,
+                }),
+                &monitors
+            )
+            .unwrap(),
+            Some(MonitorRect {
+                x: 3500,
+                y: 500,
+                width: 340,
+                height: 580,
+            })
+        );
+
+        let plus_minus = "\
+Monitors: 1
+ 0: +*DP-1 1920/527x1080/296+-1920+0  DP-1
+";
+        let pm = parse_xrandr_listmonitors(plus_minus);
+        assert_eq!(pm.len(), 1);
+        assert_eq!(pm[0].x, -1920);
+        assert_eq!(pm[0].y, 0);
 
         let no_primary = "\
 Monitors: 2
@@ -1344,7 +1449,8 @@ Monitors: 1
  0: +*eDP-1 1920/344x1080/193+0+0  eDP-1
 ";
         assert_eq!(
-            resolve_x11_capture_rect(X11CaptureTarget::Auto, &parse_xrandr_listmonitors(single)),
+            resolve_x11_capture_rect(X11CaptureTarget::Auto, &parse_xrandr_listmonitors(single))
+                .unwrap(),
             None
         );
         assert!(parse_xrandr_listmonitors("Can't open display\n").is_empty());
@@ -1358,17 +1464,38 @@ Monitors: 1
             width: 1280,
             height: 1024,
         };
-        let sw_tx = format_x11_sw_tx_pipeline(Some(rect), 15, 720, "x264enc", "h264parse");
+        let sw_tx = format_x11_sw_tx_pipeline(Some(rect), 15, 720, "x264enc", "h264parse").unwrap();
         assert!(sw_tx.starts_with(
             "ximagesrc name=capsrc use-damage=false show-pointer=true startx=1920 starty=0 endx=3199 endy=1023 ! video/x-raw,framerate=15/1 !"
         ));
         assert!(sw_tx.contains("x264enc ! h264parse name=parse ! appsink name=sink sync=false drop=true max-buffers=2"));
 
-        let full_tx = format_x11_hw_tx_pipeline(None, 30, "vah264enc", "h264parse", 0, false, Some("NV12"));
+        let full_tx =
+            format_x11_hw_tx_pipeline(None, 30, "vah264enc", "h264parse", 0, false, Some("NV12"))
+                .unwrap();
         assert!(full_tx.starts_with(
             "ximagesrc name=capsrc use-damage=false show-pointer=true ! video/x-raw,framerate=30/1 ! videoconvert ! vapostproc !"
         ));
         assert!(!full_tx.contains("startx="));
+
+        // 1x1 and u32::MAX must be rejected rather than wrapping to endx=0 (full screen).
+        assert!(
+            format_ximagesrc(Some(MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }))
+            .is_err()
+        );
+        let huge = format_ximagesrc(Some(MonitorRect {
+            x: 0,
+            y: 0,
+            width: u32::MAX,
+            height: 480,
+        }))
+        .unwrap();
+        assert!(huge.contains("endx=2147483647"));
 
         assert_eq!(
             x11_rx_sink_candidates(true, true).unwrap(),
@@ -1389,6 +1516,7 @@ Monitors: 1
         ));
         assert!(is_xv_unavailable_error("Could not initialize Xv output"));
         assert!(!is_xv_unavailable_error("Output window was closed"));
+        assert!(!is_xv_unavailable_error("Could not open X display for reading"));
 
         let va_x11_rx = format_linux_rx_pipeline_with_sink("h264parse", "vah264dec", true, "xvimagesink");
         assert_eq!(
@@ -1430,7 +1558,8 @@ Monitors: 1
             480,
             &enc,
             "h264parse",
-        );
+        )
+        .unwrap();
         gst::parse::launch(&tx).expect("X11 SW TX pipeline must parse");
 
         if has_element("avdec_h264") {
