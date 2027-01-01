@@ -891,6 +891,51 @@ impl P2pHandle {
     }
 }
 
+#[cfg(all(feature = "crypto-ring", feature = "crypto-openssl"))]
+compile_error!(
+    "features `crypto-ring` and `crypto-openssl` are mutually exclusive; \
+     pass `--no-default-features --features crypto-openssl`"
+);
+
+#[cfg(not(any(feature = "crypto-ring", feature = "crypto-openssl")))]
+compile_error!("enable one of `crypto-ring` (default) or `crypto-openssl`");
+
+/// Build an `iroh` endpoint configured with the active crypto provider feature.
+///
+/// When `use_n0_preset` is true, mirrors `iroh::endpoint::presets::N0` (public N0 relays +
+/// DNS/Pkarr lookup); when false, uses minimal local-only settings without public relays.
+pub fn endpoint_builder(use_n0_preset: bool) -> iroh::endpoint::Builder {
+    #[cfg(feature = "crypto-ring")]
+    {
+        if use_n0_preset {
+            Endpoint::builder(presets::N0)
+        } else {
+            Endpoint::builder(presets::Minimal)
+        }
+    }
+
+    #[cfg(feature = "crypto-openssl")]
+    {
+        let provider = crate::openssl_crypto::openssl_crypto_provider();
+        // Install globally as defense-in-depth if any caller uses reqwest without preconfigured TLS.
+        let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
+
+        let mut builder = Endpoint::builder(presets::Empty).crypto_provider(provider);
+        if use_n0_preset {
+            use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
+            builder = builder
+                .address_lookup(PkarrPublisher::n0_dns())
+                .address_lookup(PkarrResolver::n0_dns())
+                .relay_mode(iroh::endpoint::default_relay_mode());
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            {
+                builder = builder.address_lookup(DnsAddressLookup::n0_dns());
+            }
+        }
+        builder
+    }
+}
+
 /// Running multi-peer `iroh` 1.x P2P node managing endpoint binding, LAN mDNS discovery,
 /// concurrent per-peer dialers, QUIC-level blocking, unknown-peer handshake peeking, and
 /// dual-stream + datagram sessions.
@@ -900,11 +945,7 @@ impl P2pNode {
     pub async fn spawn(
         config: P2pConfig,
     ) -> Result<(P2pHandle, mpsc::UnboundedReceiver<NetEvent>)> {
-        let mut builder = if config.use_n0_preset {
-            Endpoint::builder(presets::N0)
-        } else {
-            Endpoint::builder(presets::Minimal)
-        };
+        let mut builder = endpoint_builder(config.use_n0_preset);
 
         if let Some(relay_mode) = config.relay_mode {
             builder = builder.relay_mode(relay_mode);

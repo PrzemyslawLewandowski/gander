@@ -19,7 +19,8 @@ use gstreamer::prelude::*;
 use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -976,6 +977,134 @@ fn format_linux_rx_pipeline_with_sink(
     )
 }
 
+const X11_BAD_VALUE: u8 = 2;
+const XINPUT_MINOR_SELECT_EVENTS: u8 = 46;
+
+/// Returns true for GStreamer releases affected by the upstream `ximagesink` bug where
+/// `XISelectEvents` receives an uninitialized mask (fixed in 1.22.12 and 1.24.3).
+pub(crate) fn needs_ximagesink_xi2_error_guard(version: (u32, u32, u32, u32)) -> bool {
+    let (major, minor, micro, _) = version;
+    major == 1 && ((minor == 22 && micro < 12) || (minor == 24 && micro < 3))
+}
+
+pub(crate) fn should_ignore_xi2_select_events_error(
+    error_code: u8,
+    request_code: u8,
+    minor_code: u8,
+    xi_major_opcode: u8,
+) -> bool {
+    xi_major_opcode != 0
+        && error_code == X11_BAD_VALUE
+        && request_code == xi_major_opcode
+        && minor_code == XINPUT_MINOR_SELECT_EVENTS
+}
+
+#[repr(C)]
+struct XErrorEvent {
+    type_: libc::c_int,
+    display: *mut libc::c_void,
+    resourceid: libc::c_ulong,
+    serial: libc::c_ulong,
+    error_code: libc::c_uchar,
+    request_code: libc::c_uchar,
+    minor_code: libc::c_uchar,
+}
+
+type XErrorHandler = unsafe extern "C" fn(*mut libc::c_void, *mut XErrorEvent) -> libc::c_int;
+type XOpenDisplayFn = unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void;
+type XQueryExtensionFn = unsafe extern "C" fn(
+    *mut libc::c_void,
+    *const libc::c_char,
+    *mut libc::c_int,
+    *mut libc::c_int,
+    *mut libc::c_int,
+) -> libc::c_int;
+type XCloseDisplayFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+type XSetErrorHandlerFn = unsafe extern "C" fn(XErrorHandler) -> Option<XErrorHandler>;
+
+static XI_MAJOR_OPCODE: AtomicU8 = AtomicU8::new(0);
+static PREV_X_ERROR_HANDLER: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
+static INSTALL_XI2_GUARD: Once = Once::new();
+
+unsafe extern "C" fn x11_xi2_error_handler(
+    display: *mut libc::c_void,
+    event: *mut XErrorEvent,
+) -> libc::c_int {
+    if !event.is_null() {
+        let ev = unsafe { &*event };
+        if should_ignore_xi2_select_events_error(
+            ev.error_code,
+            ev.request_code,
+            ev.minor_code,
+            XI_MAJOR_OPCODE.load(Ordering::Acquire),
+        ) {
+            return 0;
+        }
+    }
+    let prev = PREV_X_ERROR_HANDLER.load(Ordering::Acquire);
+    if !prev.is_null() {
+        let handler: XErrorHandler = unsafe { std::mem::transmute(prev) };
+        return unsafe { handler(display, event) };
+    }
+    0
+}
+
+/// Installs a narrow process-global `XSetErrorHandler` (via lazy `dlopen("libX11.so.6")`)
+/// so unpatched GStreamer `ximagesink` (`1.22.0..1.22.11`, `1.24.0..1.24.2`) does not abort
+/// the RX worker with `BadValue` on `XISelectEvents`, while preserving `WM_DELETE_WINDOW`
+/// and `Expose` handling via core X11.
+fn install_ximagesink_xi2_error_guard(version: (u32, u32, u32, u32)) {
+    INSTALL_XI2_GUARD.call_once(|| unsafe {
+        let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        if lib.is_null() {
+            return;
+        }
+        // Intentionally leak `lib` for process lifetime so `PREV_X_ERROR_HANDLER` stays valid.
+        let open_sym = libc::dlsym(lib, c"XOpenDisplay".as_ptr());
+        let query_sym = libc::dlsym(lib, c"XQueryExtension".as_ptr());
+        let close_sym = libc::dlsym(lib, c"XCloseDisplay".as_ptr());
+        let set_sym = libc::dlsym(lib, c"XSetErrorHandler".as_ptr());
+        if open_sym.is_null() || query_sym.is_null() || close_sym.is_null() || set_sym.is_null() {
+            return;
+        }
+
+        let x_open_display: XOpenDisplayFn = std::mem::transmute(open_sym);
+        let x_query_extension: XQueryExtensionFn = std::mem::transmute(query_sym);
+        let x_close_display: XCloseDisplayFn = std::mem::transmute(close_sym);
+        let x_set_error_handler: XSetErrorHandlerFn = std::mem::transmute(set_sym);
+
+        let dpy = x_open_display(std::ptr::null());
+        if dpy.is_null() {
+            return;
+        }
+        let mut major = 0;
+        let mut first_event = 0;
+        let mut first_error = 0;
+        let present = x_query_extension(
+            dpy,
+            c"XInputExtension".as_ptr(),
+            &mut major,
+            &mut first_event,
+            &mut first_error,
+        );
+        x_close_display(dpy);
+        if present == 0 || major <= 0 || major > u8::MAX as libc::c_int {
+            return;
+        }
+
+        XI_MAJOR_OPCODE.store(major as u8, Ordering::Release);
+        if let Some(prev) = x_set_error_handler(x11_xi2_error_handler) {
+            PREV_X_ERROR_HANDLER.store(prev as *mut libc::c_void, Ordering::Release);
+        }
+        tracing::warn!(
+            "installed narrow XISelectEvents BadValue guard (opcode {major}) for GStreamer {}.{}.{} ximagesink bug (fixed in 1.22.12 / 1.24.3)",
+            version.0,
+            version.1,
+            version.2
+        );
+    });
+}
+
 async fn run_rx(args: WorkerArgs) -> Result<()> {
     let parse = parser_element(args.choice.codec);
     let dec = if args.choice.rx_hw {
@@ -999,6 +1128,10 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
         }
     };
     let has_vapostproc = has_element("vapostproc");
+    let gst_ver = gst::version();
+    if sinks.contains(&"ximagesink") && needs_ximagesink_xi2_error_guard(gst_ver) {
+        install_ximagesink_xi2_error_guard(gst_ver);
+    }
 
     let stream = UnixStream::connect(&args.socket)
         .await
@@ -1528,6 +1661,25 @@ Monitors: 1
             sw_x11_rx,
             "appsrc name=src ! h264parse name=parse ! avdec_h264 name=dec ! videoconvert ! ximagesink name=vsink sync=false"
         );
+    }
+
+    #[test]
+    fn ximagesink_xi2_error_guard_matches_affected_versions_and_event() {
+        assert!(needs_ximagesink_xi2_error_guard((1, 22, 0, 0)));
+        assert!(needs_ximagesink_xi2_error_guard((1, 22, 11, 0)));
+        assert!(!needs_ximagesink_xi2_error_guard((1, 22, 12, 0)));
+        assert!(!needs_ximagesink_xi2_error_guard((1, 22, 13, 0)));
+        assert!(needs_ximagesink_xi2_error_guard((1, 24, 0, 0)));
+        assert!(needs_ximagesink_xi2_error_guard((1, 24, 2, 0)));
+        assert!(!needs_ximagesink_xi2_error_guard((1, 24, 3, 0)));
+        assert!(!needs_ximagesink_xi2_error_guard((1, 26, 0, 0)));
+        assert!(!needs_ximagesink_xi2_error_guard((1, 20, 5, 0)));
+
+        assert!(should_ignore_xi2_select_events_error(2, 131, 46, 131));
+        assert!(!should_ignore_xi2_select_events_error(2, 131, 46, 0));
+        assert!(!should_ignore_xi2_select_events_error(3, 131, 46, 131)); // BadWindow
+        assert!(!should_ignore_xi2_select_events_error(2, 132, 46, 131)); // different extension
+        assert!(!should_ignore_xi2_select_events_error(2, 131, 47, 131)); // different minor opcode
     }
 
     #[test]

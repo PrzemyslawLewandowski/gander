@@ -159,3 +159,42 @@ Runs a real `gander-video-worker` TX → Unix-socket IPC → RX session against 
 ```
 
 Covers `--list-monitors` on `Xvfb`, cropped `0,0,640,480` capture, full `1280x720` capture, automatic `xvimagesink` → `ximagesink` fallback when no Xv port is available, `StreamInfo` / `WorkerStats` verification, and ICCCM `WM_DELETE_WINDOW` → `IpcMessage::ViewerClosed`.
+
+---
+
+## 6. Pre-SSE2 32-bit Linux (`i586` + `crypto-openssl` + QEMU)
+
+Default builds use `crypto-ring` (`iroh/tls-ring-ml-kem`), which requires SSE2 on x86. An opt-in `crypto-openssl` feature replaces `ring` with `rustls-openssl` (`0.4`, wrapped in `crates/core/src/openssl_crypto.rs` to add multipath QUIC `*_for_path` packet-key support missing in `0.4.2` and prefer `ChaCha20-Poly1305` for 1-RTT traffic while keeping `TLS13_AES_128_GCM_SHA256` for QUIC Initial packets).
+
+Host verification (no `ring` in dependency tree):
+
+```bash
+cargo tree -p gander-tui --no-default-features --features crypto-openssl -i ring
+cargo test -p gander-core --no-default-features --features crypto-openssl
+cargo clippy -p gander-core -p gander-tui --no-default-features --features crypto-openssl --all-targets -- -D warnings
+```
+
+Self-contained Docker + `qemu-i386-static` integration suite (`peer-a` cross-compiled for `i586-unknown-linux-gnu` with `crypto-openssl` inside `i386/debian:bookworm-slim` under QEMU; `peer-b`, `rogue-peer`, and `relay` remain `x86_64` `crypto-ring` to test mixed-provider interop):
+
+```bash
+# Default CPU profile: athlon,-sse,-sse2
+./tests/docker/run_i586_scenarios.sh
+
+# Run both verified strict pre-SSE1/pre-SSE2 profiles
+QEMU_CPU=both ./tests/docker/run_i586_scenarios.sh
+```
+
+- Uses `docker compose -f tests/docker/compose.yml -f tests/docker/compose.i586.yml` when the Compose plugin is installed, and automatically falls back to plain `docker build`/`network`/`run` otherwise.
+- Runs negative `SIGILL` canary binaries (`canary-sse2` and `canary-sse1`) under the exact same `qemu-i386-static -cpu` invocation before running the 6 network scenarios in `tests/docker/driver.py`.
+- Note: on Debian Bookworm's QEMU 7.2, `-cpu pentium3` / `-cpu athlon` let `xorpd` execute unless `-sse` is explicitly disabled; `athlon,-sse,-sse2` and `pentium2` both trap SSE1 and SSE2 with `SIGILL` (exit code `132`).
+- Headless only: `i586.Dockerfile` uses a placeholder `gander-video-worker` and does not measure real Athlon CPU performance or XVideo (`xvimagesink`).
+
+For `gander-video-worker` (`i586` + `crypto-openssl` + live `Xvfb` TX/RX round-trip under `qemu-i386-static`, including `SIGILL (132)` canaries run with `--init` so QEMU is not PID 1):
+
+```bash
+./tests/docker/run_i586_xvfb.sh
+```
+
+- Verifies `ximagesrc`, `x264enc`, `h264parse`, `avdec_h264`, `ximagesink`, and ICCCM `WM_DELETE_WINDOW` → `ViewerClosed` under `-cpu athlon,-sse,-sse2` with `GST_REGISTRY_FORK=no`.
+- Debian 12 ships `gstreamer1.0-x 1.22.0`, which has an upstream uninitialized `XISelectEvents` mask bug (fixed in `1.22.12` / `1.24.3`); `crates/video-worker/src/linux.rs` installs a narrow `XSetErrorHandler` guard for affected versions (lazy `dlopen("libX11.so.6")`) so `ximagesink` does not abort while preserving `WM_DELETE_WINDOW` and `Expose`.
+- Does not measure real Athlon CPU performance or test XVideo (`xvimagesink`).

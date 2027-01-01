@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["crypto-ring"]
+crypto-ring = ["iroh/tls-ring-ml-kem"]
+crypto-openssl = ["dep:openssl", "dep:rustls", "dep:rustls-openssl"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
@@ -14,6 +19,9 @@ hex.workspace = true
 iroh.workspace = true
 iroh-mdns-address-lookup.workspace = true
 n0-future.workspace = true
+openssl = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-openssl = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -18,9 +18,28 @@ IP_A_LAN = "172.31.3.11"
 IP_B_LAN = "172.31.3.12"
 
 
-def docker_exec(compose_file: str, service: str, cmd: str, check: bool = True) -> str:
+def _exec_cmd(target: str | list[str], service: str, interactive: bool = False) -> list[str]:
+    if isinstance(target, list) and len(target) == 2 and target[0] == "--prefix":
+        cmd = ["docker", "exec"]
+        if interactive:
+            cmd.append("-i")
+        cmd.append(f"{target[1]}{service}")
+        return cmd
+
+    files = [target] if isinstance(target, str) else target
+    cmd = ["docker", "compose"]
+    for f in files:
+        cmd.extend(["-f", f])
+    cmd.extend(["exec", "-T"])
+    if interactive:
+        cmd.append("-i")
+    cmd.append(service)
+    return cmd
+
+
+def docker_exec(compose_file: str | list[str], service: str, cmd: str, check: bool = True) -> str:
     res = subprocess.run(
-        ["docker", "compose", "-f", compose_file, "exec", "-T", service, "sh", "-c", cmd],
+        [*_exec_cmd(compose_file, service), "sh", "-c", cmd],
         capture_output=True,
         text=True,
     )
@@ -45,18 +64,11 @@ def wipe_state(compose_file: str, service: str) -> None:
 class HeadlessPeer:
     """Interactive handle to `gander --headless` running inside a Docker container."""
 
-    def __init__(self, compose_file: str, service: str, args: list[str]) -> None:
+    def __init__(self, compose_file: str | list[str], service: str, args: list[str]) -> None:
         self.service = service
         self.proc = subprocess.Popen(
             [
-                "docker",
-                "compose",
-                "-f",
-                compose_file,
-                "exec",
-                "-T",
-                "-i",
-                service,
+                *_exec_cmd(compose_file, service, interactive=True),
                 "gander",
                 "--headless",
                 *args,
@@ -417,9 +429,12 @@ def scenario_6_rogue_peer_rejection(cf: str) -> None:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("Usage: driver.py <compose.yml>", file=sys.stderr)
+        print(
+            "Usage: driver.py <compose.yml> [override.yml ...] | --prefix <name->",
+            file=sys.stderr,
+        )
         return 2
-    cf = sys.argv[1]
+    cf = sys.argv[1:]
 
     scenarios = [
         scenario_1_airgapped_mdns,
