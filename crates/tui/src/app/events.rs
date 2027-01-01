@@ -235,7 +235,9 @@ impl App {
                         let _ = self
                             .p2p
                             .send_start_share(peer_id, offer.codec, offer.fps, 0, 0);
-                        let hint = if cfg!(target_os = "linux") {
+                        let hint = if cfg!(target_os = "linux")
+                            && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                        {
                             " (check Wayland screen picker if prompted)"
                         } else {
                             ""

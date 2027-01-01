@@ -299,6 +299,26 @@ impl App {
                         }
                     }
                 },
+                DomainOptionPicker::X11Monitor {
+                    state,
+                    peer_id,
+                    restart_active_share,
+                } => match state.handle_key(key) {
+                    ControlOutcome::Consumed => {}
+                    ControlOutcome::Cancelled => {
+                        self.modal = ActiveModal::None;
+                    }
+                    ControlOutcome::Submitted(idx) => {
+                        let chosen = state.items.get(idx).map(|it| (it.value.clone(), it.label.clone()));
+                        let peer_id = *peer_id;
+                        let restart_active_share = *restart_active_share;
+                        self.modal = ActiveModal::None;
+                        if let Some((target, label)) = chosen {
+                            self.apply_x11_monitor_choice(target, &label, peer_id, restart_active_share)
+                                .await;
+                        }
+                    }
+                },
             },
             ActiveModal::Settings(settings) => match settings.handle_key(key) {
                 ToggleEvent::Consumed => {}
@@ -491,6 +511,52 @@ impl App {
             items,
             current,
         )));
+    }
+
+    pub(super) fn open_x11_monitor_picker(
+        &mut self,
+        monitors: Vec<X11Monitor>,
+        peer_id: Option<EndpointId>,
+        restart_active_share: bool,
+    ) {
+        let selected_idx = default_x11_monitor_index(&monitors);
+        let mut items: Vec<OptionItem<X11CaptureTarget>> = monitors
+            .into_iter()
+            .map(|m| {
+                let meta = if m.primary {
+                    Some("primary".to_string())
+                } else {
+                    None
+                };
+                OptionItem {
+                    value: X11CaptureTarget::Rect {
+                        x: m.x,
+                        y: m.y,
+                        width: m.width,
+                        height: m.height,
+                    },
+                    label: m.name,
+                    meta,
+                    description: format!("{}x{} @ ({},{})", m.width, m.height, m.x, m.y),
+                }
+            })
+            .collect();
+        items.push(OptionItem {
+            value: X11CaptureTarget::Full,
+            label: "All monitors".to_string(),
+            meta: None,
+            description: "Full X11 root desktop".to_string(),
+        });
+        self.modal = ActiveModal::OptionPicker(DomainOptionPicker::X11Monitor {
+            state: OptionPickerState::new(
+                "Select X11 Monitor",
+                ModalIntent::Media,
+                items,
+                Some(selected_idx),
+            ),
+            peer_id,
+            restart_active_share,
+        });
     }
 
     pub(super) fn open_fps_picker(&mut self) {

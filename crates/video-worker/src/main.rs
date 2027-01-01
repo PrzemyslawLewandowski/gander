@@ -9,7 +9,7 @@ mod probe;
 mod windows;
 
 use anyhow::{Context, Result, bail};
-use common::{WorkerArgs, WorkerMode};
+use common::{MonitorRect, WorkerArgs, WorkerMode, X11CaptureTarget};
 use gander_core::bitrate::{QualityPreset, TransportPath};
 use gander_core::codec::{Codec, CodecChoice, HevcProfile};
 use gander_core::paths::AppPaths;
@@ -49,6 +49,7 @@ fn print_help() {
          \n\
          USAGE:\n\
            gander-video-worker --probe\n\
+           gander-video-worker --list-monitors\n\
            gander-video-worker --bench [--duration <secs>]\n\
            gander-video-worker --mode <tx|rx> --codec <av1|hevc|h264> --hw <true|false> --socket <path> [OPTIONS]"
     );
@@ -65,6 +66,15 @@ fn main() -> Result<()> {
     if args.len() == 1 && args[0] == "--probe" {
         let caps = probe::probe_capabilities()?;
         println!("{}", serde_json::to_string(&caps)?);
+        return Ok(());
+    }
+
+    if args.len() == 1 && args[0] == "--list-monitors" {
+        #[cfg(target_os = "linux")]
+        let monitors = linux::list_x11_monitors();
+        #[cfg(not(target_os = "linux"))]
+        let monitors: Vec<()> = Vec::new();
+        println!("{}", serde_json::to_string(&monitors)?);
         return Ok(());
     }
 
@@ -109,7 +119,7 @@ fn main() -> Result<()> {
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = worker_args;
-            bail!("gander-video-worker only supports Linux (Wayland), macOS, and Windows 11");
+            bail!("gander-video-worker only supports Linux (Wayland/X11), macOS, and Windows 11");
         }
     };
 
@@ -127,6 +137,32 @@ fn parse_bool_flag(flag: &str, val: &str) -> Result<bool> {
     }
 }
 
+fn parse_x11_capture(val: &str) -> Result<X11CaptureTarget> {
+    if val.eq_ignore_ascii_case("auto") {
+        return Ok(X11CaptureTarget::Auto);
+    }
+    if val.eq_ignore_ascii_case("full") {
+        return Ok(X11CaptureTarget::Full);
+    }
+    let parts: Vec<&str> = val.split(',').collect();
+    if parts.len() != 4 {
+        bail!("invalid --x11-capture '{val}' (expected auto, full, or x,y,w,h)");
+    }
+    let x: i32 = parts[0].parse().context("invalid --x11-capture x")?;
+    let y: i32 = parts[1].parse().context("invalid --x11-capture y")?;
+    let width: u32 = parts[2].parse().context("invalid --x11-capture width")?;
+    let height: u32 = parts[3].parse().context("invalid --x11-capture height")?;
+    if width == 0 || height == 0 {
+        bail!("--x11-capture width and height must be positive");
+    }
+    Ok(X11CaptureTarget::Rect(MonitorRect {
+        x,
+        y,
+        width,
+        height,
+    }))
+}
+
 fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
     let mut mode: Option<WorkerMode> = None;
     let mut codec: Option<Codec> = None;
@@ -140,6 +176,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
     let mut max_height: Option<u32> = None;
     let mut threads: u32 = 2;
     let mut hevc_profile: Option<HevcProfile> = None;
+    let mut x11_capture = X11CaptureTarget::Auto;
 
     let mut i = 0;
     while i < args.len() {
@@ -171,6 +208,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
             "--max-height" => max_height = Some(next.parse().context("invalid --max-height")?),
             "--threads" => threads = next.parse().context("invalid --threads")?,
             "--hevc-profile" => hevc_profile = Some(HevcProfile::from_str(next)?),
+            "--x11-capture" => x11_capture = parse_x11_capture(next)?,
             other => bail!("unknown argument '{other}'"),
         }
         i += 2;
@@ -190,6 +228,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerArgs> {
         max_height,
         threads,
         hevc_profile,
+        x11_capture,
     })
 }
 

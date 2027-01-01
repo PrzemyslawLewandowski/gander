@@ -41,6 +41,25 @@ pub enum WorkerMode {
     Rx,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum X11CaptureTarget {
+    /// Default to the primary XRandR monitor when multiple monitors are detected, else full root desktop.
+    #[default]
+    Auto,
+    /// Capture the entire X11 root desktop.
+    Full,
+    /// Capture a specific rectangle in root-window coordinates.
+    Rect(MonitorRect),
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerArgs {
     pub mode: WorkerMode,
@@ -53,6 +72,8 @@ pub struct WorkerArgs {
     pub threads: u32,
     /// Negotiated HEVC profile for HW TX encoding (defaults to `Main` / 4:2:0 when unset).
     pub hevc_profile: Option<HevcProfile>,
+    /// Optional X11 capture region (ignored on Wayland, macOS, and Windows).
+    pub x11_capture: X11CaptureTarget,
 }
 
 /// Preferred raw pixel format before a HW encoder for a given codec + negotiated HEVC profile.

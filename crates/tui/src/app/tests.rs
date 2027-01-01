@@ -56,6 +56,7 @@ async fn test_app(tmp: &TempDir) -> App {
         last_worker_error: None,
         session_quality: QualityPreset::Auto,
         session_fps: None,
+        x11_monitors_override: None,
         pending_fps_switch: None,
         fps_cap_notified_gen: None,
         tx_stream_info: None,
@@ -2003,6 +2004,152 @@ async fn accept_share_offer_skips_known_failed_local_hw_decoder() {
             .is_some_and(|s| s.viewer_open && s.codec == CodecChoice::hw(Codec::Hevc)),
         "peer_share must keep viewer_open=true so sender's fallback StartShare opens the viewer"
     );
+
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn x11_share_opens_monitor_picker_with_primary_preselected_and_esc_cancels() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    app.switch_to_contact(alice);
+    app.x11_monitors_override = Some(vec![
+        X11Monitor {
+            name: "HDMI-1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 1024,
+            primary: false,
+        },
+        X11Monitor {
+            name: "DP-1".into(),
+            x: 1280,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        },
+    ]);
+
+    app.execute_input("/share").await;
+    assert!(
+        app.outgoing_share_offer.is_none(),
+        "offer must wait until user chooses a monitor"
+    );
+    match &app.modal {
+        ActiveModal::OptionPicker(DomainOptionPicker::X11Monitor {
+            state,
+            peer_id,
+            restart_active_share,
+        }) => {
+            assert_eq!(*peer_id, Some(alice));
+            assert!(!restart_active_share);
+            assert_eq!(state.items.len(), 3);
+            assert_eq!(state.list.selected, 1, "primary monitor must be pre-selected");
+            assert_eq!(state.items[1].label, "DP-1");
+            assert_eq!(state.items[2].label, "All monitors");
+        }
+        other => panic!("expected X11Monitor picker, got {other:?}"),
+    }
+
+    // Esc cancels cleanly without sending an offer.
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await;
+    assert!(app.modal.is_none());
+    assert!(app.outgoing_share_offer.is_none());
+
+    // Re-open and press Enter -> sends OfferShare with primary monitor rect.
+    app.execute_input("/share").await;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    assert!(app.modal.is_none());
+    assert_eq!(app.outgoing_share_offer.map(|o| o.peer_id), Some(alice));
+    assert_eq!(
+        app.worker.x11_capture_for_test(),
+        Some(&X11CaptureTarget::Rect {
+            x: 1280,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        })
+    );
+
+    app.p2p.shutdown().await;
+}
+
+#[tokio::test]
+async fn x11_single_or_missing_monitor_skips_picker_and_pick_screen_reopens_it() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = test_app(&tmp).await;
+    let alice = add_test_contact(&mut app, "alice", ConnState::DirectP2p);
+    app.switch_to_contact(alice);
+
+    // 1. Single monitor -> skips picker, offers immediately with that monitor's rect.
+    app.x11_monitors_override = Some(vec![X11Monitor {
+        name: "VGA-1".into(),
+        x: 0,
+        y: 0,
+        width: 1024,
+        height: 768,
+        primary: true,
+    }]);
+    app.execute_input("/share").await;
+    assert!(app.modal.is_none());
+    assert_eq!(app.outgoing_share_offer.map(|o| o.peer_id), Some(alice));
+    assert_eq!(
+        app.worker.x11_capture_for_test(),
+        Some(&X11CaptureTarget::Rect {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 768,
+        })
+    );
+    app.cancel_outgoing_offer(false, "reset").await;
+
+    // 2. Empty monitor list (e.g., xrandr missing / Xvfb) -> skips picker, falls back to Full.
+    app.x11_monitors_override = Some(Vec::new());
+    app.execute_input("/share").await;
+    assert!(app.modal.is_none());
+    assert_eq!(
+        app.worker.x11_capture_for_test(),
+        Some(&X11CaptureTarget::Full)
+    );
+    app.cancel_outgoing_offer(false, "reset").await;
+
+    // 3. `/pick-screen` with 2 monitors opens picker without sending an offer.
+    app.x11_monitors_override = Some(vec![
+        X11Monitor {
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        },
+        X11Monitor {
+            name: "HDMI-1".into(),
+            x: 1920,
+            y: 0,
+            width: 1280,
+            height: 1024,
+            primary: false,
+        },
+    ]);
+    app.execute_input("/pick-screen").await;
+    match &app.modal {
+        ActiveModal::OptionPicker(DomainOptionPicker::X11Monitor {
+            peer_id,
+            restart_active_share,
+            ..
+        }) => {
+            assert_eq!(*peer_id, None);
+            assert!(!restart_active_share);
+        }
+        other => panic!("expected X11Monitor picker, got {other:?}"),
+    }
 
     app.p2p.shutdown().await;
 }
