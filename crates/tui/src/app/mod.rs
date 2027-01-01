@@ -23,7 +23,12 @@ use crate::platform::{
     unregister_url_handler,
 };
 use crate::ui;
-use crate::worker::{ShareMode, VideoWorkerManager, WorkerEvent, probe_capabilities};
+#[cfg(not(test))]
+use crate::worker::{is_x11_session, list_x11_monitors};
+use crate::worker::{
+    ShareMode, VideoWorkerManager, WorkerEvent, X11CaptureTarget, X11Monitor,
+    default_x11_monitor_index, probe_capabilities,
+};
 use anyhow::{Context, Result};
 use crossterm::cursor;
 use crossterm::event::{
@@ -239,6 +244,8 @@ pub struct App {
     pub last_worker_error: Option<(u64, String)>,
     pub session_quality: QualityPreset,
     pub session_fps: Option<u32>,
+    #[cfg(test)]
+    pub(super) x11_monitors_override: Option<Vec<X11Monitor>>,
     pub pending_fps_switch: Option<PendingFpsSwitch>,
     pub fps_cap_notified_gen: Option<u64>,
     pub tx_stream_info: Option<StreamInfo>,
@@ -744,6 +751,8 @@ pub async fn run_tui(paths: AppPaths, startup_uri_invites: Vec<String>) -> Resul
         last_worker_error: None,
         session_quality: QualityPreset::Auto,
         session_fps: None,
+        #[cfg(test)]
+        x11_monitors_override: None,
         pending_fps_switch: None,
         fps_cap_notified_gen: None,
         tx_stream_info: None,

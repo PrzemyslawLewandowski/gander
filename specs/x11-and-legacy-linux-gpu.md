@@ -1,6 +1,6 @@
 # X11 Screen Sharing & Legacy 32-bit Linux GPU Support (GeForce4 MX 440 / VPE 1)
 
-- **Status**: `Investigating`
+- **Status**: `In Progress` (Phase 1 X11 TX/RX + monitor picker implemented; Phase 2 32-bit/MPEG-2 and Phase 3 `nouveau` VPE 1 remain)
 - **Related Crates**: `gander-core`, `gander-tui`, `gander-video-worker` (plus external Linux kernel `nouveau` / VA-API work for VPE 1)
 
 ## Problem / Challenge
@@ -28,8 +28,8 @@ On legacy GPUs like the GeForce4 MX 440:
 
 ## Open Questions
 
-1. **X11 screen/window selection UX**: Since X11 lacks an OS portal picker dialog, should `/screen` on X11 capture the full root desktop by default, capture the primary monitor, or present an interactive TUI monitor/window picker backed by XRandR/EWMH?
-2. **X11 sink preference**: Should X11 RX always prefer `xvimagesink -> ximagesink` for broad compatibility, or try `glimagesink` first only on OpenGL 2.0+ drivers with runtime fallback to `xvimagesink -> ximagesink`?
+1. **X11 screen/window selection UX (resolved for Phase 1)**: On `/share` and `/pick-screen` under X11 (`WAYLAND_DISPLAY` unset, `DISPLAY` set), Gander queries monitors via `gander-video-worker --list-monitors` (`xrandr --listmonitors` CLI, zero new deps). When 2+ monitors exist, it opens an `OptionPickerState` modal with the primary monitor pre-selected (falling back to `(0,0)` or index `0` if unmarked) plus `"All monitors"` (full root desktop). With 1 monitor or when `xrandr` is unavailable (e.g., `Xvfb`), it skips the picker and defaults directly to that monitor or the full root desktop.
+2. **X11 sink preference (resolved for Phase 1)**: X11 RX uses `xvimagesink` → `ximagesink` (with `vapostproc ! videoconvert` for VA-API decoders and `videoconvert` otherwise), avoiding OpenGL 2.0+ shader failures on legacy GPUs.
 3. **Receiver-side resolution caps**: Should receivers on very weak CPUs be able to advertise or request a lower max decode height over the wire (e.g., via `Capabilities` or `ShareTuning`), or rely on manual sender configuration?
 4. **MPEG-2 tier wire compatibility**: If a lightweight MPEG-2 fallback tier is added, should it be negotiated as an opt-in capability extension or via a breaking ALPN bump?
 5. **Non-SSE2 32-bit CPUs**: Do target retro machines include non-SSE2 CPUs (Pentium III / Athlon XP, requiring `i586` / `-sse2` builds and verifying crypto/SIMD crate support) or SSE2-capable 32-bit CPUs (Pentium 4+)?

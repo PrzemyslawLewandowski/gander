@@ -143,6 +143,106 @@ pub async fn probe_capabilities() -> Capabilities {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct X11Monitor {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X11CaptureTarget {
+    Full,
+    Rect {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl X11CaptureTarget {
+    pub fn as_cli_arg(&self) -> String {
+        match self {
+            Self::Full => "full".to_string(),
+            Self::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => format!("{x},{y},{width},{height}"),
+        }
+    }
+}
+
+#[cfg(not(test))]
+pub fn is_x11_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        !has_wayland && has_x11
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub fn default_x11_monitor_index(monitors: &[X11Monitor]) -> usize {
+    monitors
+        .iter()
+        .position(|m| m.primary)
+        .or_else(|| monitors.iter().position(|m| m.x == 0 && m.y == 0))
+        .unwrap_or(0)
+}
+
+/// Query X11 monitors via `gander-video-worker --list-monitors` (3s timeout).
+/// Returns an empty list on non-X11 sessions or when discovery fails.
+#[cfg(not(test))]
+pub async fn list_x11_monitors() -> Vec<X11Monitor> {
+    if !is_x11_session() {
+        return Vec::new();
+    }
+    let bin = resolve_worker_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--list-monitors")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    apply_worker_env(&mut cmd);
+
+    match tokio::time::timeout(Duration::from_secs(3), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            match serde_json::from_slice::<Vec<X11Monitor>>(&output.stdout) {
+                Ok(monitors) => monitors,
+                Err(e) => {
+                    warn!("failed to parse gander-video-worker --list-monitors JSON: {e}");
+                    Vec::new()
+                }
+            }
+        }
+        Ok(Ok(output)) => {
+            warn!(
+                "gander-video-worker --list-monitors exited with {}",
+                output.status
+            );
+            Vec::new()
+        }
+        Ok(Err(e)) => {
+            warn!("failed to run gander-video-worker --list-monitors: {e}");
+            Vec::new()
+        }
+        Err(_) => {
+            warn!("gander-video-worker --list-monitors timed out after 3s");
+            Vec::new()
+        }
+    }
+}
+
 /// Manages at most one ephemeral `gander-video-worker` process communicating over a private IPC channel.
 pub struct VideoWorkerManager {
     paths: AppPaths,
@@ -150,6 +250,7 @@ pub struct VideoWorkerManager {
     active_choice: Option<CodecChoice>,
     active_fps: Option<u32>,
     active_gen: u64,
+    x11_capture: Option<X11CaptureTarget>,
     socket_path: Option<PathBuf>,
     child: Option<Child>,
     ipc_tx: Option<mpsc::Sender<IpcMessage>>,
@@ -167,6 +268,7 @@ impl VideoWorkerManager {
                 active_choice: None,
                 active_fps: None,
                 active_gen: 0,
+                x11_capture: None,
                 socket_path: None,
                 child: None,
                 ipc_tx: None,
@@ -206,6 +308,15 @@ impl VideoWorkerManager {
 
     pub fn is_current_gen(&self, worker_gen: u64) -> bool {
         self.active_gen == worker_gen
+    }
+
+    pub fn set_x11_capture(&mut self, target: Option<X11CaptureTarget>) {
+        self.x11_capture = target;
+    }
+
+    #[cfg(test)]
+    pub fn x11_capture_for_test(&self) -> Option<&X11CaptureTarget> {
+        self.x11_capture.as_ref()
     }
 
     /// Spawn `gander-video-worker` in TX or RX mode, automatically stopping any existing worker
@@ -326,6 +437,11 @@ impl VideoWorkerManager {
             let profile = hevc_profile.unwrap_or(HevcProfile::Main);
             cmd.args(["--hevc-profile", profile.as_str()]);
             tracing::info!("negotiated HEVC TX profile: {profile}");
+        }
+        if mode == ShareMode::Sharing
+            && let Some(target) = &self.x11_capture
+        {
+            cmd.args(["--x11-capture", &target.as_cli_arg()]);
         }
         apply_worker_env(&mut cmd);
         let child = match cmd.spawn() {

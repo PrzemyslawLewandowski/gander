@@ -1,6 +1,6 @@
 use crate::common::{
-    AdaptiveBitrateController, PipelineRunOpts, PipelineStopReason, PipelineTelemetry,
-    TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode, attach_appsink_counted_telemetry,
+    AdaptiveBitrateController, MonitorRect, PipelineRunOpts, PipelineStopReason, PipelineTelemetry,
+    TX_PRE_ENC_QUEUE, WorkerArgs, WorkerMode, X11CaptureTarget, attach_appsink_counted_telemetry,
     attach_appsink_telemetry, attach_rx_probes, attach_tx_probes, configure_hw_rate_control,
     get_appsrc, parser_element, preferred_tx_raw_format, preferred_va_tx_raw_format,
     run_ipc_pipeline_loop_with_telemetry, run_pipeline_on_ipc, set_i32_prop_if_matching,
@@ -16,7 +16,9 @@ use gander_core::ipc::{IpcMessage, IpcReader, StreamInfo, write_ipc_msg};
 use gander_core::paths::{AppPaths, write_private_file};
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixStream;
@@ -31,6 +33,262 @@ use tokio::sync::mpsc;
 const PIPEWIRE_PAUSED_SETTLE: Duration = Duration::from_millis(120);
 const PIPEWIRE_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(300);
 const MAX_PIPEWIRE_STARTUP_RETRIES: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxDisplaySession {
+    Wayland,
+    X11,
+    None,
+}
+
+pub(crate) fn detect_display_session(
+    wayland_display: Option<&OsStr>,
+    display: Option<&OsStr>,
+) -> LinuxDisplaySession {
+    if wayland_display.is_some_and(|v| !v.is_empty()) {
+        LinuxDisplaySession::Wayland
+    } else if display.is_some_and(|v| !v.is_empty()) {
+        LinuxDisplaySession::X11
+    } else {
+        LinuxDisplaySession::None
+    }
+}
+
+fn current_display_session() -> LinuxDisplaySession {
+    let wl = std::env::var_os("WAYLAND_DISPLAY");
+    let x11 = std::env::var_os("DISPLAY");
+    detect_display_session(wl.as_deref(), x11.as_deref())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct X11Monitor {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+fn parse_signed_coord(s: &str) -> Option<(i32, &str)> {
+    // Some XRandR versions emit `+-1920+0` for negative offsets.
+    let s = s.strip_prefix('+').filter(|r| r.starts_with('-')).unwrap_or(s);
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'+' => (1i32, &s[1..]),
+        b'-' => (-1i32, &s[1..]),
+        _ => return None,
+    };
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let mag: i32 = rest[..end].parse().ok()?;
+    Some((sign.saturating_mul(mag), &rest[end..]))
+}
+
+fn parse_xrandr_geometry(geom: &str) -> Option<(i32, i32, u32, u32)> {
+    let (w_part, rest) = geom.split_once('x')?;
+    let w_digits_end = w_part
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(w_part.len());
+    let width: u32 = w_part[..w_digits_end].parse().ok()?;
+
+    let h_end = rest.find(['+', '-']).unwrap_or(rest.len());
+    let h_part = &rest[..h_end];
+    let h_digits_end = h_part
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(h_part.len());
+    let height: u32 = h_part[..h_digits_end].parse().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let (x, after_x) = parse_signed_coord(&rest[h_end..])?;
+    let (y, after_y) = parse_signed_coord(after_x)?;
+    if !after_y.is_empty() {
+        return None;
+    }
+    Some((x, y, width, height))
+}
+
+pub(crate) fn parse_xrandr_listmonitors(output: &str) -> Vec<X11Monitor> {
+    let mut monitors = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some((idx_part, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if idx_part.is_empty() || !idx_part.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let flags = tokens[0];
+        let geom = tokens[1];
+        let name = tokens[2];
+        let Some((x, y, width, height)) = parse_xrandr_geometry(geom) else {
+            continue;
+        };
+        monitors.push(X11Monitor {
+            name: name.to_string(),
+            x,
+            y,
+            width,
+            height,
+            primary: flags.contains('*'),
+        });
+    }
+    monitors
+}
+
+pub(crate) fn pick_default_monitor_index(monitors: &[X11Monitor]) -> Option<usize> {
+    if monitors.is_empty() {
+        return None;
+    }
+    monitors
+        .iter()
+        .position(|m| m.primary)
+        .or_else(|| monitors.iter().position(|m| m.x == 0 && m.y == 0))
+        .or(Some(0))
+}
+
+pub fn list_x11_monitors() -> Vec<X11Monitor> {
+    if current_display_session() != LinuxDisplaySession::X11 {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("xrandr").arg("--listmonitors").output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_xrandr_listmonitors(&stdout)
+}
+
+fn resolve_x11_capture_rect(
+    target: X11CaptureTarget,
+    monitors: &[X11Monitor],
+) -> Result<Option<MonitorRect>> {
+    match target {
+        X11CaptureTarget::Full => Ok(None),
+        X11CaptureTarget::Rect(rect) => {
+            if monitors.is_empty() {
+                return Ok(Some(rect));
+            }
+            let max_x = monitors
+                .iter()
+                .map(|m| (m.x as i64).saturating_add(m.width as i64))
+                .max()
+                .unwrap_or(0);
+            let max_y = monitors
+                .iter()
+                .map(|m| (m.y as i64).saturating_add(m.height as i64))
+                .max()
+                .unwrap_or(0);
+            let x0 = (rect.x as i64).max(0);
+            let y0 = (rect.y as i64).max(0);
+            let x1 = (rect.x as i64)
+                .saturating_add(rect.width as i64)
+                .min(max_x);
+            let y1 = (rect.y as i64)
+                .saturating_add(rect.height as i64)
+                .min(max_y);
+            // Refuse completely off-desktop rects instead of letting `ximagesrc` silently fall
+            // back to capturing the entire root desktop when a chosen monitor is unplugged.
+            if x1 - x0 < 2 || y1 - y0 < 2 {
+                bail!(
+                    "selected X11 monitor region {}x{}@({},{}) is outside the active desktop ({}x{}); run /pick-screen",
+                    rect.width,
+                    rect.height,
+                    rect.x,
+                    rect.y,
+                    max_x,
+                    max_y
+                );
+            }
+            Ok(Some(MonitorRect {
+                x: x0.min(i32::MAX as i64) as i32,
+                y: y0.min(i32::MAX as i64) as i32,
+                width: (x1 - x0).min(i32::MAX as i64) as u32,
+                height: (y1 - y0).min(i32::MAX as i64) as u32,
+            }))
+        }
+        X11CaptureTarget::Auto => {
+            if monitors.len() < 2 {
+                return Ok(None);
+            }
+            Ok(pick_default_monitor_index(monitors).map(|idx| {
+                let m = &monitors[idx];
+                MonitorRect {
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
+                }
+            }))
+        }
+    }
+}
+
+fn format_ximagesrc(rect: Option<MonitorRect>) -> Result<String> {
+    let Some(r) = rect else {
+        return Ok("ximagesrc name=capsrc use-damage=false show-pointer=true".to_string());
+    };
+    let startx = (r.x as i64).clamp(0, i32::MAX as i64);
+    let starty = (r.y as i64).clamp(0, i32::MAX as i64);
+    let endx = (r.x as i64)
+        .saturating_add(r.width as i64)
+        .saturating_sub(1);
+    let endy = (r.y as i64)
+        .saturating_add(r.height as i64)
+        .saturating_sub(1);
+    // `ximagesrc` treats endx=0 / endy=0 as "bottom right of screen", so reject regions that
+    // collapse to 0 or 1 pixel instead of silently sharing the full desktop.
+    if endx <= startx || endy <= starty {
+        bail!(
+            "X11 capture rect {}x{}@({},{}) collapses to an invalid/empty region",
+            r.width,
+            r.height,
+            r.x,
+            r.y
+        );
+    }
+    let endx = endx.min(i32::MAX as i64);
+    let endy = endy.min(i32::MAX as i64);
+    Ok(format!(
+        "ximagesrc name=capsrc use-damage=false show-pointer=true startx={startx} starty={starty} endx={endx} endy={endy}"
+    ))
+}
+
+pub(crate) fn x11_rx_sink_candidates(has_xv: bool, has_ximage: bool) -> Result<Vec<&'static str>> {
+    let mut sinks = Vec::with_capacity(2);
+    if has_xv {
+        sinks.push("xvimagesink");
+    }
+    if has_ximage {
+        sinks.push("ximagesink");
+    }
+    if sinks.is_empty() {
+        bail!("neither xvimagesink nor ximagesink GStreamer plugin is installed");
+    }
+    Ok(sinks)
+}
+
+pub(crate) fn is_xv_unavailable_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("could not open") || lower.contains("failed to open") {
+        return false;
+    }
+    lower.contains("no xv port available")
+        || lower.contains("could not initialise xv output")
+        || lower.contains("could not initialize xv output")
+        || (lower.contains("xvimagesink") && lower.contains("no xv"))
+}
 
 pub async fn run_linux(args: WorkerArgs) -> Result<()> {
     gst::init()?;
@@ -95,18 +353,13 @@ async fn sleep_or_stop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn format_linux_hw_tx_pipeline(
-    fd: i32,
-    node_id: u32,
+fn format_linux_hw_tx_pre_enc(
     enc: &str,
-    parse: &str,
-    fps_cap: LinuxFpsCap,
     max_height: u32,
     has_cuda_convertscale: bool,
     raw_format: Option<&str>,
 ) -> String {
-    let pre_enc = if enc.starts_with("va") {
+    if enc.starts_with("va") {
         let mut fields = Vec::new();
         if let Some(fmt) = raw_format {
             fields.push(format!("format={fmt}"));
@@ -143,7 +396,21 @@ fn format_linux_hw_tx_pipeline(
         } else {
             base
         }
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_linux_hw_tx_pipeline(
+    fd: i32,
+    node_id: u32,
+    enc: &str,
+    parse: &str,
+    fps_cap: LinuxFpsCap,
+    max_height: u32,
+    has_cuda_convertscale: bool,
+    raw_format: Option<&str>,
+) -> String {
+    let pre_enc = format_linux_hw_tx_pre_enc(enc, max_height, has_cuda_convertscale, raw_format);
     let cap_str = format_pipewire_fps_cap(fps_cap);
 
     format!(
@@ -151,6 +418,116 @@ fn format_linux_hw_tx_pipeline(
          {cap_str}{pre_enc} ! {TX_PRE_ENC_QUEUE} ! \
          {enc} name=enc ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8"
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_x11_hw_tx_pipeline(
+    rect: Option<MonitorRect>,
+    fps: u32,
+    enc: &str,
+    parse: &str,
+    max_height: u32,
+    has_cuda_convertscale: bool,
+    raw_format: Option<&str>,
+) -> Result<String> {
+    let src = format_ximagesrc(rect)?;
+    let pre_enc = format_linux_hw_tx_pre_enc(enc, max_height, has_cuda_convertscale, raw_format);
+    Ok(format!(
+        "{src} ! video/x-raw,framerate={fps}/1 ! {pre_enc} ! {TX_PRE_ENC_QUEUE} ! \
+         {enc} name=enc ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=8"
+    ))
+}
+
+fn format_x11_sw_tx_pipeline(
+    rect: Option<MonitorRect>,
+    fps: u32,
+    max_height: u32,
+    enc: &str,
+    parse: &str,
+) -> Result<String> {
+    let src = format_ximagesrc(rect)?;
+    let scale_caps = sw_scale_caps(max_height);
+    Ok(format!(
+        "{src} ! video/x-raw,framerate={fps}/1 ! videoscale ! {scale_caps} ! videoconvert ! \
+         {TX_PRE_ENC_QUEUE} ! {enc} ! {parse} name=parse ! appsink name=sink sync=false drop=true max-buffers=2"
+    ))
+}
+
+async fn run_x11_tx(args: WorkerArgs) -> Result<()> {
+    if !has_element("ximagesrc") {
+        bail!("ximagesrc GStreamer plugin is not installed (needed for X11 screen capture)");
+    }
+    let current_path = args.transport_path;
+    let current_quality = args.quality;
+    let monitors = list_x11_monitors();
+    let rect = resolve_x11_capture_rect(args.x11_capture, &monitors)?;
+    tracing::info!("X11 capture rect: {rect:?} (requested={:?})", args.x11_capture);
+
+    let parse = parser_element(args.choice.codec);
+    let pipeline_str = if args.choice.tx_hw {
+        let enc = pick_linux_hw_encoder(args.choice.codec)
+            .ok_or_else(|| anyhow::anyhow!("no Linux HW encoder found for {}", args.choice.codec))?;
+        let effective_max_height = if !args.choice.rx_hw {
+            if args.max_height > 0 {
+                args.max_height
+            } else {
+                1080
+            }
+        } else {
+            args.max_height
+        };
+        let has_cuda_convertscale = has_element("cudaupload") && has_element("cudaconvertscale");
+        let raw_format = if enc.starts_with("va") {
+            preferred_va_tx_raw_format(args.choice.codec, args.hevc_profile)
+        } else {
+            preferred_tx_raw_format(args.choice.codec, args.hevc_profile)
+        };
+        format_x11_hw_tx_pipeline(
+            rect,
+            args.fps,
+            enc,
+            parse,
+            effective_max_height,
+            has_cuda_convertscale,
+            raw_format,
+        )?
+    } else {
+        let initial_plan = compute_bitrate(BitrateInput {
+            width: rect.map(|r| r.width).unwrap_or(0),
+            height: rect.map(|r| r.height).unwrap_or(0),
+            fps: args.fps,
+            codec: args.choice,
+            path: current_path,
+            quality: current_quality,
+        });
+        let sw_max_height = if args.max_height > 0 {
+            args.max_height
+        } else {
+            1080
+        };
+        let enc = sw_encoder_element(initial_plan.target_kbps, args.fps, args.threads)?;
+        format_x11_sw_tx_pipeline(rect, args.fps, sw_max_height, &enc, parse)?
+    };
+
+    let (pipeline, bitrate_controller, stream_info_rx) =
+        build_tx_pipeline(&args, current_path, current_quality, &pipeline_str)?;
+    let telemetry = Arc::new(PipelineTelemetry::new_tx());
+    attach_tx_probes(&pipeline, &telemetry);
+    let (tx, rx) = mpsc::channel(32);
+    let appsink =
+        attach_appsink_telemetry(&pipeline, args.choice.codec, tx, Arc::clone(&telemetry))?;
+    run_ipc_pipeline_loop_with_telemetry(
+        &args.socket,
+        pipeline,
+        Some(appsink),
+        None,
+        rx,
+        None,
+        bitrate_controller,
+        stream_info_rx,
+        Some(telemetry),
+    )
+    .await
 }
 
 async fn run_tx(args: WorkerArgs) -> Result<()> {
@@ -209,6 +586,14 @@ async fn run_tx(args: WorkerArgs) -> Result<()> {
             Some(telemetry),
         )
         .await;
+    }
+
+    match current_display_session() {
+        LinuxDisplaySession::Wayland => {}
+        LinuxDisplaySession::X11 => return run_x11_tx(args).await,
+        LinuxDisplaySession::None => {
+            bail!("neither WAYLAND_DISPLAY nor DISPLAY is set; cannot capture Linux screen")
+        }
     }
 
     let paths = AppPaths::resolve()?;
@@ -566,14 +951,28 @@ pub(crate) fn is_wayland_window_closed_error(err: &str) -> bool {
     lower.contains("output window was closed") || lower.contains("on_window_closed")
 }
 
+#[cfg(test)]
 fn format_linux_rx_pipeline(parse: &str, dec: &str, has_vapostproc: bool) -> String {
+    format_linux_rx_pipeline_with_sink(parse, dec, has_vapostproc, "waylandsink")
+}
+
+fn format_linux_rx_pipeline_with_sink(
+    parse: &str,
+    dec: &str,
+    has_vapostproc: bool,
+    sink: &str,
+) -> String {
     let post_dec = if dec.starts_with("va") && has_vapostproc {
-        "vapostproc"
+        if sink == "waylandsink" {
+            "vapostproc"
+        } else {
+            "vapostproc ! videoconvert"
+        }
     } else {
         "videoconvert"
     };
     format!(
-        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! {post_dec} ! waylandsink name=vsink sync=false"
+        "appsrc name=src ! {parse} name=parse ! {dec} name=dec ! {post_dec} ! {sink} name=vsink sync=false"
     )
 }
 
@@ -590,48 +989,71 @@ async fn run_rx(args: WorkerArgs) -> Result<()> {
         sw_decoder_element(args.threads)?
     };
 
-    let pipeline_str = format_linux_rx_pipeline(parse, &dec, has_element("vapostproc"));
-    tracing::info!("linux RX pipeline: {pipeline_str}");
-    let pipeline = gst::parse::launch(&pipeline_str)?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
+    let sinks = match current_display_session() {
+        LinuxDisplaySession::Wayland => vec!["waylandsink"],
+        LinuxDisplaySession::X11 => {
+            x11_rx_sink_candidates(has_element("xvimagesink"), has_element("ximagesink"))?
+        }
+        LinuxDisplaySession::None => {
+            bail!("neither WAYLAND_DISPLAY nor DISPLAY is set; cannot open Linux viewer")
+        }
+    };
+    let has_vapostproc = has_element("vapostproc");
 
-    let telemetry = Arc::new(PipelineTelemetry::new_rx());
-    attach_rx_probes(&pipeline, &telemetry);
-    let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
-    let (_tx, rx) = mpsc::channel(1);
     let stream = UnixStream::connect(&args.socket)
         .await
         .with_context(|| format!("failed to connect to UDS {}", args.socket.display()))?;
     let (read_half, mut writer) = stream.into_split();
     let mut reader = IpcReader::new(read_half);
 
-    let reason = run_pipeline_on_ipc(
-        &mut reader,
-        &mut writer,
-        pipeline,
-        PipelineRunOpts {
-            appsink: None,
-            appsrc: Some(appsrc),
-            out_rx: rx,
-            extra_stop_rx: None,
-            tx_frame_counter: None,
-            bitrate_controller: None,
-            stream_info_rx: None,
-            paused_settle: None,
-            telemetry: Some(telemetry),
-        },
-    )
-    .await?;
+    for (idx, sink) in sinks.iter().enumerate() {
+        let pipeline_str = format_linux_rx_pipeline_with_sink(parse, &dec, has_vapostproc, sink);
+        tracing::info!("linux RX pipeline: {pipeline_str}");
+        let pipeline = gst::parse::launch(&pipeline_str)?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow::anyhow!("expected GstPipeline"))?;
 
-    if let PipelineStopReason::Error { message, .. } = reason {
-        if is_wayland_window_closed_error(&message) {
-            tracing::info!("Wayland viewer window closed by user");
-            let _ = write_ipc_msg(&mut writer, &IpcMessage::ViewerClosed).await;
-        } else {
-            tracing::error!("{message}");
-            let _ = write_ipc_msg(&mut writer, &IpcMessage::Error(message)).await;
+        let telemetry = Arc::new(PipelineTelemetry::new_rx());
+        attach_rx_probes(&pipeline, &telemetry);
+        let appsrc = get_appsrc(&pipeline, args.choice.codec)?;
+        let (_tx, rx) = mpsc::channel(1);
+
+        let reason = run_pipeline_on_ipc(
+            &mut reader,
+            &mut writer,
+            pipeline,
+            PipelineRunOpts {
+                appsink: None,
+                appsrc: Some(appsrc),
+                out_rx: rx,
+                extra_stop_rx: None,
+                tx_frame_counter: None,
+                bitrate_controller: None,
+                stream_info_rx: None,
+                paused_settle: None,
+                telemetry: Some(telemetry),
+            },
+        )
+        .await?;
+
+        if let PipelineStopReason::Error { message, .. } = reason {
+            let has_fallback = idx + 1 < sinks.len();
+            if *sink == "xvimagesink" && has_fallback && is_xv_unavailable_error(&message) {
+                tracing::warn!(
+                    "xvimagesink unavailable ({message}); falling back to {}",
+                    sinks[idx + 1]
+                );
+                continue;
+            }
+            if is_wayland_window_closed_error(&message) {
+                tracing::info!("viewer window closed by user");
+                let _ = write_ipc_msg(&mut writer, &IpcMessage::ViewerClosed).await;
+            } else {
+                tracing::error!("{message}");
+                let _ = write_ipc_msg(&mut writer, &IpcMessage::Error(message)).await;
+            }
         }
+        break;
     }
     Ok(())
 }
@@ -900,5 +1322,259 @@ mod tests {
 
         let nv_rx = format_linux_rx_pipeline("h265parse", "nvh265dec", true);
         assert!(nv_rx.contains("nvh265dec name=dec ! videoconvert ! waylandsink"));
+    }
+
+    #[test]
+    fn detects_linux_display_session_without_xwayland_fallback() {
+        assert_eq!(
+            detect_display_session(Some(OsStr::new("wayland-0")), Some(OsStr::new(":0"))),
+            LinuxDisplaySession::Wayland
+        );
+        assert_eq!(
+            detect_display_session(Some(OsStr::new("")), Some(OsStr::new(":0"))),
+            LinuxDisplaySession::X11
+        );
+        assert_eq!(
+            detect_display_session(None, Some(OsStr::new(":0"))),
+            LinuxDisplaySession::X11
+        );
+        assert_eq!(
+            detect_display_session(None, Some(OsStr::new(""))),
+            LinuxDisplaySession::None
+        );
+        assert_eq!(
+            detect_display_session(None, None),
+            LinuxDisplaySession::None
+        );
+    }
+
+    #[test]
+    fn parses_xrandr_listmonitors_and_picks_primary() {
+        let dual = "\
+Monitors: 2
+ 0: +*DP-1 1920/527x1080/296+1920+0  DP-1
+ 1: +HDMI-1 1280/340x1024/270+0+0  HDMI-1
+";
+        let monitors = parse_xrandr_listmonitors(dual);
+        assert_eq!(monitors.len(), 2);
+        assert_eq!(
+            monitors[0],
+            X11Monitor {
+                name: "DP-1".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            }
+        );
+        assert_eq!(
+            monitors[1],
+            X11Monitor {
+                name: "HDMI-1".into(),
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 1024,
+                primary: false,
+            }
+        );
+        assert_eq!(pick_default_monitor_index(&monitors), Some(0));
+        assert_eq!(
+            resolve_x11_capture_rect(X11CaptureTarget::Auto, &monitors).unwrap(),
+            Some(MonitorRect {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        assert_eq!(
+            resolve_x11_capture_rect(X11CaptureTarget::Full, &monitors).unwrap(),
+            None
+        );
+        // Out-of-bounds monitor rect (e.g., unplugged monitor) must fail instead of leaking root.
+        assert!(
+            resolve_x11_capture_rect(
+                X11CaptureTarget::Rect(MonitorRect {
+                    x: 4000,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                }),
+                &monitors
+            )
+            .is_err()
+        );
+        // Partially out-of-bounds rect clamps to the active desktop bounding box (3840x1080).
+        assert_eq!(
+            resolve_x11_capture_rect(
+                X11CaptureTarget::Rect(MonitorRect {
+                    x: 3500,
+                    y: 500,
+                    width: 640,
+                    height: 800,
+                }),
+                &monitors
+            )
+            .unwrap(),
+            Some(MonitorRect {
+                x: 3500,
+                y: 500,
+                width: 340,
+                height: 580,
+            })
+        );
+
+        let plus_minus = "\
+Monitors: 1
+ 0: +*DP-1 1920/527x1080/296+-1920+0  DP-1
+";
+        let pm = parse_xrandr_listmonitors(plus_minus);
+        assert_eq!(pm.len(), 1);
+        assert_eq!(pm[0].x, -1920);
+        assert_eq!(pm[0].y, 0);
+
+        let no_primary = "\
+Monitors: 2
+ 0: +VGA-0 1024x768+1280+0  VGA-0
+ 1: +DVI-0 1280x1024+0+0  DVI-0
+";
+        let parsed = parse_xrandr_listmonitors(no_primary);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(pick_default_monitor_index(&parsed), Some(1));
+
+        let single = "\
+Monitors: 1
+ 0: +*eDP-1 1920/344x1080/193+0+0  eDP-1
+";
+        assert_eq!(
+            resolve_x11_capture_rect(X11CaptureTarget::Auto, &parse_xrandr_listmonitors(single))
+                .unwrap(),
+            None
+        );
+        assert!(parse_xrandr_listmonitors("Can't open display\n").is_empty());
+    }
+
+    #[test]
+    fn formats_x11_tx_and_rx_pipelines_and_picks_sink() {
+        let rect = MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 1280,
+            height: 1024,
+        };
+        let sw_tx = format_x11_sw_tx_pipeline(Some(rect), 15, 720, "x264enc", "h264parse").unwrap();
+        assert!(sw_tx.starts_with(
+            "ximagesrc name=capsrc use-damage=false show-pointer=true startx=1920 starty=0 endx=3199 endy=1023 ! video/x-raw,framerate=15/1 !"
+        ));
+        assert!(sw_tx.contains("x264enc ! h264parse name=parse ! appsink name=sink sync=false drop=true max-buffers=2"));
+
+        let full_tx =
+            format_x11_hw_tx_pipeline(None, 30, "vah264enc", "h264parse", 0, false, Some("NV12"))
+                .unwrap();
+        assert!(full_tx.starts_with(
+            "ximagesrc name=capsrc use-damage=false show-pointer=true ! video/x-raw,framerate=30/1 ! videoconvert ! vapostproc !"
+        ));
+        assert!(!full_tx.contains("startx="));
+
+        // 1x1 and u32::MAX must be rejected rather than wrapping to endx=0 (full screen).
+        assert!(
+            format_ximagesrc(Some(MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }))
+            .is_err()
+        );
+        let huge = format_ximagesrc(Some(MonitorRect {
+            x: 0,
+            y: 0,
+            width: u32::MAX,
+            height: 480,
+        }))
+        .unwrap();
+        assert!(huge.contains("endx=2147483647"));
+
+        assert_eq!(
+            x11_rx_sink_candidates(true, true).unwrap(),
+            vec!["xvimagesink", "ximagesink"]
+        );
+        assert_eq!(
+            x11_rx_sink_candidates(false, true).unwrap(),
+            vec!["ximagesink"]
+        );
+        assert_eq!(
+            x11_rx_sink_candidates(true, false).unwrap(),
+            vec!["xvimagesink"]
+        );
+        assert!(x11_rx_sink_candidates(false, false).is_err());
+
+        assert!(is_xv_unavailable_error(
+            "GStreamer error: Could not initialise Xv output (../sys/xvimage/xvimagesink.c(1947): gst_xv_image_sink_open (): No Xv Port available)"
+        ));
+        assert!(is_xv_unavailable_error("Could not initialize Xv output"));
+        assert!(!is_xv_unavailable_error("Output window was closed"));
+        assert!(!is_xv_unavailable_error("Could not open X display for reading"));
+
+        let va_x11_rx = format_linux_rx_pipeline_with_sink("h264parse", "vah264dec", true, "xvimagesink");
+        assert_eq!(
+            va_x11_rx,
+            "appsrc name=src ! h264parse name=parse ! vah264dec name=dec ! vapostproc ! videoconvert ! xvimagesink name=vsink sync=false"
+        );
+        let sw_x11_rx = format_linux_rx_pipeline_with_sink("h264parse", "avdec_h264", true, "ximagesink");
+        assert_eq!(
+            sw_x11_rx,
+            "appsrc name=src ! h264parse name=parse ! avdec_h264 name=dec ! videoconvert ! ximagesink name=vsink sync=false"
+        );
+    }
+
+    #[test]
+    fn x11_window_closed_error_matches_xv_and_ximage_sinks() {
+        assert!(is_wayland_window_closed_error(
+            "GStreamer error: Output window was closed (xvimagesink)"
+        ));
+        assert!(is_wayland_window_closed_error(
+            "Output window was closed (gstximagesink.c)"
+        ));
+    }
+
+    #[test]
+    fn x11_sw_tx_and_rx_pipelines_parse_when_plugins_exist() {
+        gst::init().unwrap();
+        if !has_element("ximagesrc") || !has_element("ximagesink") || !has_element("x264enc") {
+            return;
+        }
+        let enc = sw_encoder_element(1200, 15, 2).unwrap();
+        let tx = format_x11_sw_tx_pipeline(
+            Some(MonitorRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            }),
+            15,
+            480,
+            &enc,
+            "h264parse",
+        )
+        .unwrap();
+        gst::parse::launch(&tx).expect("X11 SW TX pipeline must parse");
+
+        if has_element("avdec_h264") {
+            let rx_ximage =
+                format_linux_rx_pipeline_with_sink("h264parse", "avdec_h264", true, "ximagesink");
+            gst::parse::launch(&rx_ximage).expect("X11 ximagesink RX pipeline must parse");
+            if has_element("xvimagesink") {
+                let rx_xv = format_linux_rx_pipeline_with_sink(
+                    "h264parse",
+                    "avdec_h264",
+                    true,
+                    "xvimagesink",
+                );
+                gst::parse::launch(&rx_xv).expect("X11 xvimagesink RX pipeline must parse");
+            }
+        }
     }
 }

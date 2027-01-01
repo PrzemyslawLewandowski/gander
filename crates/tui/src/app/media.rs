@@ -53,27 +53,22 @@ impl App {
         self.set_toast(format!("Share offer {reason}"));
     }
 
-    /// Call-style screen sharing initiation / stop:
-    /// - Currently sharing -> stops sharing & notifies active video peer.
-    /// - Outgoing ring active -> cancels ring & notifies peer.
-    /// - Otherwise -> sends `OfferShare` to active contact and waits for `AcceptShare`.
-    pub(super) async fn toggle_screen_share(&mut self) {
-        if self.worker.mode() == ShareMode::Sharing {
-            self.stop_active_video(true).await;
-            return;
+    async fn query_x11_monitors(&self) -> Option<Vec<X11Monitor>> {
+        #[cfg(test)]
+        {
+            self.x11_monitors_override.clone()
         }
-        if self.outgoing_share_offer.is_some() {
-            self.cancel_outgoing_offer(true, "cancelled").await;
-            return;
+        #[cfg(not(test))]
+        {
+            if is_x11_session() {
+                Some(list_x11_monitors().await)
+            } else {
+                None
+            }
         }
+    }
 
-        let Some(peer_id) = self.active_contact else {
-            self.push_notice(
-                NoticeLevel::Warning,
-                "Select a contact first via `/to` before sharing your screen.",
-            );
-            return;
-        };
+    pub(super) fn send_share_offer_to(&mut self, peer_id: EndpointId) {
         let Some(view) = self.contacts.get(&peer_id) else {
             return;
         };
@@ -106,6 +101,125 @@ impl App {
         );
         self.set_toast(format!("Ringing {alias}..."));
         self.set_active_scroll_from_bottom(0);
+    }
+
+    pub(super) async fn apply_x11_monitor_choice(
+        &mut self,
+        target: X11CaptureTarget,
+        label: &str,
+        peer_id: Option<EndpointId>,
+        restart_active_share: bool,
+    ) {
+        self.worker.set_x11_capture(Some(target));
+        if let Some(target_peer) = peer_id {
+            self.send_share_offer_to(target_peer);
+            return;
+        }
+        if restart_active_share
+            && self.worker.mode() == ShareMode::Sharing
+            && let Some(video_peer) = self.active_video_peer
+            && let Some((tx_codec, conn_state)) = self
+                .contacts
+                .get(&video_peer)
+                .and_then(|c| c.codecs.tx.map(|tx| (tx, c.conn_state)))
+        {
+            let fps = self.effective_tx_fps(tx_codec);
+            let hevc_profile = self.negotiated_tx_hevc_profile(video_peer);
+            self.tx_stream_info = None;
+            self.worker_stats = None;
+            self.reset_worker_progress();
+            match self
+                .worker
+                .start(
+                    ShareMode::Sharing,
+                    tx_codec,
+                    Some(fps),
+                    &self.config.video,
+                    TransportPath::from(conn_state),
+                    self.session_quality,
+                    hevc_profile,
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.set_toast(format!("Switched capture to {label}"));
+                }
+                Err(e) => {
+                    self.active_video_peer = None;
+                    let _ = self.p2p.send_stop_share(video_peer);
+                    self.push_notice_for_peer(
+                        video_peer,
+                        NoticeLevel::Error,
+                        format!("Failed switching X11 monitor: {e}"),
+                    );
+                    self.set_toast("Screen share stopped");
+                }
+            }
+        } else {
+            self.push_notice(
+                NoticeLevel::Info,
+                format!("Selected X11 capture: {label} (used on next /share)."),
+            );
+            self.set_toast(format!("Capture set: {label}"));
+        }
+        self.set_active_scroll_from_bottom(0);
+    }
+
+    /// Call-style screen sharing initiation / stop:
+    /// - Currently sharing -> stops sharing & notifies active video peer.
+    /// - Outgoing ring active -> cancels ring & notifies peer.
+    /// - Otherwise -> on multi-monitor X11 opens the monitor picker with primary pre-selected;
+    ///   otherwise sends `OfferShare` immediately.
+    pub(super) async fn toggle_screen_share(&mut self) {
+        if self.worker.mode() == ShareMode::Sharing {
+            self.stop_active_video(true).await;
+            return;
+        }
+        if self.outgoing_share_offer.is_some() {
+            self.cancel_outgoing_offer(true, "cancelled").await;
+            return;
+        }
+
+        let Some(peer_id) = self.active_contact else {
+            self.push_notice(
+                NoticeLevel::Warning,
+                "Select a contact first via `/to` before sharing your screen.",
+            );
+            return;
+        };
+        let Some(view) = self.contacts.get(&peer_id) else {
+            return;
+        };
+        if view.conn_state == ConnState::Offline {
+            self.push_notice(NoticeLevel::Warning, "Cannot share screen while offline.");
+            return;
+        }
+        if view.codecs.tx.is_none() {
+            self.push_notice(
+                NoticeLevel::Error,
+                "No common TX video codec available with peer. Install hardware (or SW fallback) GStreamer codecs.",
+            );
+            return;
+        }
+
+        if let Some(monitors) = self.query_x11_monitors().await {
+            if monitors.len() >= 2 {
+                self.open_x11_monitor_picker(monitors, Some(peer_id), false);
+                return;
+            }
+            let target = monitors
+                .first()
+                .map(|m| X11CaptureTarget::Rect {
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
+                })
+                .unwrap_or(X11CaptureTarget::Full);
+            self.worker.set_x11_capture(Some(target));
+        }
+
+        self.send_share_offer_to(peer_id);
     }
 
     pub(super) fn negotiated_tx_hevc_profile(&self, peer_id: EndpointId) -> Option<HevcProfile> {
@@ -875,6 +989,30 @@ impl App {
     }
 
     pub(super) async fn pick_screen(&mut self) {
+        if let Some(monitors) = self.query_x11_monitors().await {
+            if monitors.len() >= 2 {
+                let restart = self.worker.mode() == ShareMode::Sharing;
+                self.open_x11_monitor_picker(monitors, None, restart);
+            } else {
+                let target = monitors
+                    .first()
+                    .map(|m| X11CaptureTarget::Rect {
+                        x: m.x,
+                        y: m.y,
+                        width: m.width,
+                        height: m.height,
+                    })
+                    .unwrap_or(X11CaptureTarget::Full);
+                self.worker.set_x11_capture(Some(target));
+                self.push_notice(
+                    NoticeLevel::Info,
+                    "Only one X11 monitor detected (or xrandr unavailable); sharing full desktop.",
+                );
+                self.set_active_scroll_from_bottom(0);
+            }
+            return;
+        }
+
         let token_path = self.paths.wayland_token_path();
         if let Err(e) = std::fs::remove_file(&token_path)
             && e.kind() != std::io::ErrorKind::NotFound

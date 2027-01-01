@@ -85,6 +85,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             DomainOptionPicker::Quality(state) => state.render(frame, chunks[1], &theme),
             DomainOptionPicker::Fps(state) => state.render(frame, chunks[1], &theme),
             DomainOptionPicker::Theme { state, .. } => state.render(frame, chunks[1], &theme),
+            DomainOptionPicker::X11Monitor { state, .. } => {
+                state.render(frame, chunks[1], &theme)
+            }
         },
         ActiveModal::Settings(settings) => {
             settings.render(frame, chunks[1], &theme);

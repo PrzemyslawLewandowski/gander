@@ -147,3 +147,15 @@ $env:XDG_CONFIG_HOME = "$env:TEMP\gander-b"; $env:XDG_DATA_HOME = "$env:TEMP\gan
 .\target\release\gander.exe --add $ID_A alice
 ```
 Then launch each profile in its own Windows Terminal window and verify chat, offline outbox, clipboard (`Ctrl+Y`), Windows Toast notifications, screen sharing (`Ctrl+S`), and fullscreen toggle (`F`) / close (`Esc`) in the Win32 viewer.
+
+---
+
+## 5. Live X11 `Xvfb` Video Round-Trip (Docker)
+
+Runs a real `gander-video-worker` TX → Unix-socket IPC → RX session against a headless `Xvfb :99` display (`1280x720x24`, `WAYLAND_DISPLAY` unset) inside a self-contained Debian Bookworm container (no host `xvfb` install required):
+
+```bash
+./tests/docker/run_xvfb.sh
+```
+
+Covers `--list-monitors` on `Xvfb`, cropped `0,0,640,480` capture, full `1280x720` capture, automatic `xvimagesink` → `ximagesink` fallback when no Xv port is available, `StreamInfo` / `WorkerStats` verification, and ICCCM `WM_DELETE_WINDOW` → `IpcMessage::ViewerClosed`.

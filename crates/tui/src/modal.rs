@@ -4,6 +4,7 @@ use crate::ds::confirm::{ConfirmDialogState, ConfirmItem};
 use crate::ds::form::FormModalState;
 use crate::ds::list::SelectableListState;
 use crate::ds::option_picker::OptionPickerState;
+use crate::worker::X11CaptureTarget;
 use crate::ds::text_input::TextInputState;
 use crate::ds::theme::Theme;
 use crate::ds::toggle_list::ToggleListState;
@@ -407,6 +408,11 @@ pub enum DomainOptionPicker {
     Theme {
         original: ThemeName,
         state: OptionPickerState<ThemeName>,
+    },
+    X11Monitor {
+        state: OptionPickerState<X11CaptureTarget>,
+        peer_id: Option<EndpointId>,
+        restart_active_share: bool,
     },
 }
 
