@@ -9,6 +9,11 @@ license.workspace = true
 name = "gander"
 path = "src/main.rs"
 
+[features]
+default = ["crypto-ring"]
+crypto-ring = ["gander-core/crypto-ring"]
+crypto-openssl = ["gander-core/crypto-openssl"]
+
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true

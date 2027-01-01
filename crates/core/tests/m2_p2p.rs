@@ -4,7 +4,7 @@ use gander_core::codec::{Capabilities, Codec, CodecChoice};
 use gander_core::config::VideoConfig;
 use gander_core::net::{
     ConnState, InviteVerifier, NetEvent, P2pConfig, P2pNode, PeerDialSpec, RedeemedInvite,
-    frame_flags,
+    endpoint_builder, frame_flags,
 };
 use gander_core::paths::AppPaths;
 use gander_core::protocol::{
@@ -13,8 +13,7 @@ use gander_core::protocol::{
 };
 use gander_core::Uuid;
 use gander_core::storage::ChatStore;
-use iroh::endpoint::presets;
-use iroh::{Endpoint, SecretKey};
+use iroh::SecretKey;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -366,7 +365,7 @@ async fn unknown_peer_peek_does_not_leak_hello_and_blocked_peer_drops_at_quic() 
     .unwrap();
 
     // 1. Permanently blocked peer is dropped immediately at QUIC accept with zero streams read.
-    let blocked_ep = Endpoint::builder(presets::Minimal)
+    let blocked_ep = endpoint_builder(false)
         .secret_key(blocked_key)
         .alpns(vec![ALPN.to_vec()])
         .bind()
@@ -390,7 +389,7 @@ async fn unknown_peer_peek_does_not_leak_hello_and_blocked_peer_drops_at_quic() 
 
     // 2. Unknown non-blocked peer sends PeerHello -> A emits ContactRequest with display_name
     //    and closes connection WITHOUT ever sending its own PeerHello back.
-    let stranger_ep = Endpoint::builder(presets::Minimal)
+    let stranger_ep = endpoint_builder(false)
         .secret_key(SecretKey::generate())
         .alpns(vec![ALPN.to_vec()])
         .bind()
@@ -748,7 +747,7 @@ async fn malformed_unknown_peer_does_not_emit_contact_request() {
     .unwrap();
 
     // Unknown peer connects and sends invalid stream tag instead of PeerHello.
-    let scanner_ep = Endpoint::builder(presets::Minimal)
+    let scanner_ep = endpoint_builder(false)
         .secret_key(SecretKey::generate())
         .alpns(vec![ALPN.to_vec()])
         .bind()
@@ -898,7 +897,7 @@ async fn clean_video_stream_eof_keeps_control_session_alive() {
     .await
     .unwrap();
 
-    let raw_ep = Endpoint::builder(presets::Minimal)
+    let raw_ep = endpoint_builder(false)
         .secret_key(key_raw)
         .alpns(vec![ALPN.to_vec()])
         .bind()
@@ -1157,7 +1156,7 @@ async fn oversized_unknown_peer_hello_rejected_without_contact_request() {
     .await
     .unwrap();
 
-    let rogue_ep = Endpoint::builder(presets::Minimal)
+    let rogue_ep = endpoint_builder(false)
         .secret_key(SecretKey::generate())
         .alpns(vec![ALPN.to_vec()])
         .bind()

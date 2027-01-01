@@ -1,0 +1,7 @@
+services:
+  peer-a:
+    build:
+      context: ../..
+      dockerfile: tests/docker/i586.Dockerfile
+    environment:
+      QEMU_CPU: ${QEMU_CPU:-athlon,-sse,-sse2}
