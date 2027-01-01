@@ -37,12 +37,12 @@ Gander's default `iroh` configuration enables `tls-ring-ml-kem`, which pulls in 
 ## Verification
 
 - **Completed**:
-  - `cargo tree -p gander-tui --no-default-features --features crypto-openssl -i ring` is empty.
+  - `cargo tree -p gander-tui --no-default-features --features crypto-openssl -i ring` and `cargo tree -p gander-video-worker --no-default-features --features crypto-openssl -i ring` are empty.
   - `cargo test -p gander-core --no-default-features --features crypto-openssl` passes (including unit tests for cipher order and multipath `*_for_path` round-trip / `path_id` binding).
   - `cargo clippy -p gander-core -p gander-tui --no-default-features --features crypto-openssl --all-targets -- -D warnings` passes.
-  - `QEMU_CPU=both ./tests/docker/run_i586_scenarios.sh` passes all 6 mixed-provider scenarios on both `athlon,-sse,-sse2` and `pentium2` with both `SIGILL` canaries exiting `132`.
+  - `QEMU_CPU=both ./tests/docker/run_i586_scenarios.sh` passes all 6 mixed-provider scenarios on both `athlon,-sse,-sse2` and `pentium2` with both `SIGILL` canaries exiting `132` (re-verified post-rebase on `6fb251b`).
+  - Public `n0` smoke test under `qemu-i386-static -cpu athlon,-sse,-sse2` (`gander --headless --no-mdns`, no `--no-n0`): acquired `https://use1-1.relay.n0.iroh.link./`, discovered an `x86_64` `crypto-ring` peer purely by `EndpointId`, and exchanged bidirectional chat messages with zero TLS/DNS/relay errors.
+  - `./tests/docker/run_i586_xvfb.sh` cross-compiles `gander-video-worker` for `i586-unknown-linux-gnu` (`crypto-openssl`), passes both `SIGILL (132)` canaries (with `--init`), and passes live `Xvfb` `crop` (`640x480`) and `full` (`1280x720`) round-trips plus `WM_DELETE_WINDOW` → `ViewerClosed` under `-cpu athlon,-sse,-sse2` with zero `SIGILL`. (Includes a narrow `XSetErrorHandler` guard in `crates/video-worker/src/linux.rs` for Debian 12's GStreamer `1.22.0` `ximagesink` `XISelectEvents` bug, fixed upstream in `1.22.12` / `1.24.3`.)
 - **Remaining**:
-  - Smoke-test public `n0` (`dns.iroh.link` / HTTPS/WSS/QUIC relays) under `crypto-openssl` + `qemu-i386-static` to exercise `CaTlsConfig` WebPKI verification.
-  - Cross-compile and verify `gander-video-worker` on `i586` (once X11 support lands separately).
-  - Verify on real pre-SSE2 Athlon hardware (Debian 12 i386 or antiX 32-bit; check OpenSSL soname / `vendored` option if deploying to antiX).
+  - Verify on real pre-SSE2 Athlon hardware (Debian 12 i386 or antiX 32-bit; check `/proc/cpuinfo`, OpenSSL soname / `vendored` option if deploying to antiX, real-GPU `xvimagesink`, and `x264enc`/`avdec_h264` CPU load for Phase 2 MPEG-2 evaluation).
   - Report the missing `PacketKey::{encrypt,decrypt}_in_place_for_path` methods upstream to `tofay/rustls-openssl`.

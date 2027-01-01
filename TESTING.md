@@ -188,3 +188,13 @@ QEMU_CPU=both ./tests/docker/run_i586_scenarios.sh
 - Runs negative `SIGILL` canary binaries (`canary-sse2` and `canary-sse1`) under the exact same `qemu-i386-static -cpu` invocation before running the 6 network scenarios in `tests/docker/driver.py`.
 - Note: on Debian Bookworm's QEMU 7.2, `-cpu pentium3` / `-cpu athlon` let `xorpd` execute unless `-sse` is explicitly disabled; `athlon,-sse,-sse2` and `pentium2` both trap SSE1 and SSE2 with `SIGILL` (exit code `132`).
 - Headless only: `i586.Dockerfile` uses a placeholder `gander-video-worker` and does not measure real Athlon CPU performance or XVideo (`xvimagesink`).
+
+For `gander-video-worker` (`i586` + `crypto-openssl` + live `Xvfb` TX/RX round-trip under `qemu-i386-static`, including `SIGILL (132)` canaries run with `--init` so QEMU is not PID 1):
+
+```bash
+./tests/docker/run_i586_xvfb.sh
+```
+
+- Verifies `ximagesrc`, `x264enc`, `h264parse`, `avdec_h264`, `ximagesink`, and ICCCM `WM_DELETE_WINDOW` → `ViewerClosed` under `-cpu athlon,-sse,-sse2` with `GST_REGISTRY_FORK=no`.
+- Debian 12 ships `gstreamer1.0-x 1.22.0`, which has an upstream uninitialized `XISelectEvents` mask bug (fixed in `1.22.12` / `1.24.3`); `crates/video-worker/src/linux.rs` installs a narrow `XSetErrorHandler` guard for affected versions (lazy `dlopen("libX11.so.6")`) so `ximagesink` does not abort while preserving `WM_DELETE_WINDOW` and `Expose`.
+- Does not measure real Athlon CPU performance or test XVideo (`xvimagesink`).
